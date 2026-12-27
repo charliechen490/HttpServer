@@ -35,3 +35,17 @@
 1. **渐进式读取**：按 `AGENTS.md` → `docs/INDEX.md` → 具体文档/目标参考文件的顺序读取，只加载当前任务所需的上下文。
 2. **同步维护导航指针**：每次新增自研模块、重要设计文档（如未来的 `docs/design/`）或调整目录结构时，同步更新 `AGENTS.md` 与 `docs/INDEX.md` 中的导航指针。
 3. **跨平台提醒**：`Kama-HTTPServer/` 依赖 Linux 专属的 `muduo`（基于 `epoll`/`eventfd`/`timerfd`）以及硬编码的 Linux MySQL 头文件路径（`/usr/include/mysql-cppconn-8`、`/usr/include/mysql`）。当前开发宿主机为 macOS，在设计自研网络层与构建系统前，必须先与用户确认目标运行平台（macOS 本地 / Linux / 跨平台抽象）。
+
+## Agent skills
+
+### Issue tracker
+
+Local markdown files under `.scratch/<feature-slug>/`. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default five canonical roles (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context layout (`GLOSSARY.md` + `docs/adr/` at repo root). See `docs/agents/domain.md`.

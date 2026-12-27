@@ -9,6 +9,9 @@
 ### 现有文档
 
 - `../AGENTS.md`：Agent 全局铁律、工作区结构与一级导航入口。
+- `agents/issue-tracker.md`：本地 Markdown 任务与 spec 追踪约定（`.scratch/<feature-slug>/`）。
+- `agents/triage-labels.md`：五个标准 triage 角色标签映射。
+- `agents/domain.md`：单领域文档结构与消费规则（`GLOSSARY.md` + `docs/adr/`）。
 - `reference/kama-architecture.md`：参考仓库技术栈、端到端请求生命周期与七个子模块的详细结构指针。
 - `reference/kama-pitfalls.md`：参考仓库已核实的缺陷、线程安全隐患、内存泄漏风险与自研重构避坑清单。
 
