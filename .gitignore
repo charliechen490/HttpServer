@@ -1,0 +1,16 @@
+# 只读参考仓库（独立 Git 仓库，不纳入本仓库提交）
+Kama-HTTPServer/
+
+# macOS
+.DS_Store
+
+# 构建产物与 IDE 配置（为后续自研 C++ 项目预留）
+build/
+cmake-build-*/
+.vscode/
+.idea/
+compile_commands.json
+*.o
+*.a
+*.so
+*.dylib

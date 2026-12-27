@@ -1,0 +1,90 @@
+# 全局导航指针总索引（INDEX）
+
+本文件为工作区的二级导航中枢，聚合所有文档指针、参考模块矩阵、核心符号到文件的直接映射以及请求处理链路跳转。
+
+> **约束提醒**：`Kama-HTTPServer/` 为只读参考仓库，严禁修改其内部任何文件；详细规则见 `../AGENTS.md`。
+
+## 1. 文档地图
+
+### 现有文档
+
+- `../AGENTS.md`：Agent 全局铁律、工作区结构与一级导航入口。
+- `reference/kama-architecture.md`：参考仓库技术栈、端到端请求生命周期与七个子模块的详细结构指针。
+- `reference/kama-pitfalls.md`：参考仓库已核实的缺陷、线程安全隐患、内存泄漏风险与自研重构避坑清单。
+
+### 预留自研目录指针（尚未创建）
+
+- `docs/design/`：后续自研 HTTP 服务框架的架构设计、模块接口规范、协议/并发方案文档。
+- 工作区根目录自研代码（如 `CMakeLists.txt`、`include/`、`src/`、`tests/`、`examples/`）：按模块逐步构建后在此处补充对应入口指针。
+
+## 2. 参考模块总览与指针矩阵
+
+| 模块名 | 核心职责 | 参考头文件入口 | 参考实现入口 | 架构详解锚点 | 避坑重点 |
+| --- | --- | --- | --- | --- | --- |
+| HTTP 核心与报文解析 | TCP 连接接入、HTTP 状态机解析、请求/响应对象封装与分发 | `Kama-HTTPServer/HttpServer/include/http/` | `Kama-HTTPServer/HttpServer/src/http/` | `reference/kama-architecture.md#1-http-核心与报文解析模块` | `swap()` 漏字段、缺 `HEAD`、`stoi` 无校验、Header 大小写敏感、响应状态行默认值 |
+| 路由模块 (`router`) | 静态路由哈希匹配、正则动态路由匹配与参数提取、对象/回调双模式处理器 | `Kama-HTTPServer/HttpServer/include/router/` | `Kama-HTTPServer/HttpServer/src/router/` | `reference/kama-architecture.md#2-路由模块-router` | `regexCallbacks_` 传错 `req`、参数名写死为 `param1`、线性扫描正则 |
+| 中间件模块 (`middleware`) | 请求前置/响应后置拦截链与 CORS 跨域及预检处理 | `Kama-HTTPServer/HttpServer/include/middleware/` | `Kama-HTTPServer/HttpServer/src/middleware/` | `reference/kama-architecture.md#3-中间件模块-middleware` | `throw response` 控流、预检响应缺版本/状态文本、`Origin` 未动态回显 |
+| 会话管理 (`session`) | Cookie 会话 ID 生成/提取、会话生命周期与内存存储 | `Kama-HTTPServer/HttpServer/include/session/` | `Kama-HTTPServer/HttpServer/src/session/` | `reference/kama-architecture.md#4-会话管理模块-session` | 多线程无锁竞争、非密码学安全随机数、过期清理空实现、Cookie 解析脆弱 |
+| SSL/TLS 安全通信 (`ssl`) | OpenSSL 上下文配置、证书加载、内存 BIO 握手与加解密包装 | `Kama-HTTPServer/HttpServer/include/ssl/` | `Kama-HTTPServer/HttpServer/src/ssl/` | `reference/kama-architecture.md#5-ssltls-安全通信模块-ssl` | `sslConns_` 无锁、响应未加密、`setupProtocol()` 选项反转、`!MDS` 拼写、BIO 读写缺失 |
+| 数据库连接池与工具 (`utils`) | MySQL 连接池、预处理语句、文件读取与 JSON 别名 | `Kama-HTTPServer/HttpServer/include/utils/` | `Kama-HTTPServer/HttpServer/src/utils/db/` | `reference/kama-architecture.md#6-数据库连接池与工具模块-utils` | 裸指针 `ResultSet*` 泄漏、局部 `stmt` 生命周期、`detach()` 悬空线程、硬编码业务路径 |
+| 示例应用与客户端 | 五子棋 Web 服务（8 个 Handler + 5 个 HTML）与 HTTPS 测试客户端 | `Kama-HTTPServer/WebApps/GomokuServer/include/` | `Kama-HTTPServer/WebApps/GomokuServer/src/` | `reference/kama-architecture.md#7-示例应用与客户端-webapps--examples` | 业务层依赖 Linux 路径、查询结果未释放、`LogoutHandler.h` 对应 `Loginout.cpp` |
+
+## 3. 关键符号速查指针（Symbol → File Pointer）
+
+### HTTP 核心
+
+- `http::HttpServer` → `Kama-HTTPServer/HttpServer/include/http/HttpServer.h` / `Kama-HTTPServer/HttpServer/src/http/HttpServer.cpp`
+- `http::HttpContext` → `Kama-HTTPServer/HttpServer/include/http/HttpContext.h` / `Kama-HTTPServer/HttpServer/src/http/HttpContext.cpp`
+- `http::HttpRequest` → `Kama-HTTPServer/HttpServer/include/http/HttpRequest.h` / `Kama-HTTPServer/HttpServer/src/http/HttpRequest.cpp`
+- `http::HttpResponse` → `Kama-HTTPServer/HttpServer/include/http/HttpResponse.h` / `Kama-HTTPServer/HttpServer/src/http/HttpResponse.cpp`
+
+### 路由模块
+
+- `http::router::Router` → `Kama-HTTPServer/HttpServer/include/router/Router.h` / `Kama-HTTPServer/HttpServer/src/router/Router.cpp`
+- `http::router::RouterHandler` → `Kama-HTTPServer/HttpServer/include/router/RouterHandler.h`
+
+### 中间件模块
+
+- `http::middleware::Middleware` → `Kama-HTTPServer/HttpServer/include/middleware/Middleware.h`
+- `http::middleware::MiddlewareChain` → `Kama-HTTPServer/HttpServer/include/middleware/MiddlewareChain.h` / `Kama-HTTPServer/HttpServer/src/middleware/MiddlewareChain.cpp`
+- `http::middleware::CorsConfig` → `Kama-HTTPServer/HttpServer/include/middleware/cors/CorsConfig.h`
+- `http::middleware::CorsMiddleware` → `Kama-HTTPServer/HttpServer/include/middleware/cors/CorsMiddleware.h` / `Kama-HTTPServer/HttpServer/src/middleware/cors/CorsMiddleware.cpp`
+
+### 会话管理
+
+- `http::session::Session` → `Kama-HTTPServer/HttpServer/include/session/Session.h` / `Kama-HTTPServer/HttpServer/src/session/Session.cpp`
+- `http::session::SessionManager` → `Kama-HTTPServer/HttpServer/include/session/SessionManager.h` / `Kama-HTTPServer/HttpServer/src/session/SessionManager.cpp`
+- `http::session::SessionStorage` → `Kama-HTTPServer/HttpServer/include/session/SessionStorage.h`
+- `http::session::MemorySessionStorage` → `Kama-HTTPServer/HttpServer/include/session/SessionStorage.h` / `Kama-HTTPServer/HttpServer/src/session/SessionStorage.cpp`
+
+### SSL/TLS 模块
+
+- `ssl::SSLVersion` / `ssl::SSLError` / `ssl::SSLState` → `Kama-HTTPServer/HttpServer/include/ssl/SslTypes.h`
+- `ssl::SslConfig` → `Kama-HTTPServer/HttpServer/include/ssl/SslConfig.h` / `Kama-HTTPServer/HttpServer/src/ssl/SslConfig.cpp`
+- `ssl::SslContext` → `Kama-HTTPServer/HttpServer/include/ssl/SslContext.h` / `Kama-HTTPServer/HttpServer/src/ssl/SslContext.cpp`
+- `ssl::SslConnection` → `Kama-HTTPServer/HttpServer/include/ssl/SslConnection.h` / `Kama-HTTPServer/HttpServer/src/ssl/SslConnection.cpp`
+
+### 数据库与工具
+
+- `http::db::DbConnectionPool` → `Kama-HTTPServer/HttpServer/include/utils/db/DbConnectionPool.h` / `Kama-HTTPServer/HttpServer/src/utils/db/DbConnectionPool.cpp`
+- `http::db::DbConnection` → `Kama-HTTPServer/HttpServer/include/utils/db/DbConnection.h` / `Kama-HTTPServer/HttpServer/src/utils/db/DbConnection.cpp`
+- `http::db::DbException` → `Kama-HTTPServer/HttpServer/include/utils/db/DbException.h`
+- `http::MysqlUtil` → `Kama-HTTPServer/HttpServer/include/utils/MysqlUtil.h`
+- `FileUtil` → `Kama-HTTPServer/HttpServer/include/utils/FileUtil.h`
+- `json` (`nlohmann::json`) → `Kama-HTTPServer/HttpServer/include/utils/JsonUtil.h`
+
+### 示例应用与客户端
+
+- `GomokuServer` → `Kama-HTTPServer/WebApps/GomokuServer/include/GomokuServer.h` / `Kama-HTTPServer/WebApps/GomokuServer/src/GomokuServer.cpp`
+- `AiGame` → `Kama-HTTPServer/WebApps/GomokuServer/include/AiGame.h` / `Kama-HTTPServer/WebApps/GomokuServer/src/AiGame.cpp`
+- `HttpsClient` → `Kama-HTTPServer/HttpServer/examples/test_client.cc`
+
+## 4. 请求处理链路快速跳转
+
+1. **TCP 连接建立与 SSL 初始化**：`Kama-HTTPServer/HttpServer/src/http/HttpServer.cpp` — `HttpServer::onConnection()`（若 `useSSL_` 为真，创建 `ssl::SslConnection` 并调用 `startHandshake()`；否则/同时绑定 `HttpContext`）。
+2. **字节流接收与（可选）TLS 解密**：`Kama-HTTPServer/HttpServer/src/http/HttpServer.cpp` — `HttpServer::onMessage()` → `Kama-HTTPServer/HttpServer/src/ssl/SslConnection.cpp` — `SslConnection::onRead()`。
+3. **HTTP 报文状态机解析**：`Kama-HTTPServer/HttpServer/src/http/HttpContext.cpp` — `HttpContext::parseRequest()` / `HttpContext::processRequestLine()`。
+4. **连接级长短连接判断与响应封装入口**：`Kama-HTTPServer/HttpServer/src/http/HttpServer.cpp` — `HttpServer::onRequest()`。
+5. **前置中间件链执行**：`Kama-HTTPServer/HttpServer/src/http/HttpServer.cpp` — `HttpServer::handleRequest()` → `Kama-HTTPServer/HttpServer/src/middleware/MiddlewareChain.cpp` — `MiddlewareChain::processBefore()`。
+6. **路由分发与业务处理器执行**：`Kama-HTTPServer/HttpServer/src/router/Router.cpp` — `Router::route()`（静态 Handler → 静态 Callback → 正则 Handler → 正则 Callback）→ 示例业务见 `Kama-HTTPServer/WebApps/GomokuServer/src/handlers/`。
+7. **后置中间件逆序执行、序列化发送与连接重置**：`Kama-HTTPServer/HttpServer/src/middleware/MiddlewareChain.cpp` — `MiddlewareChain::processAfter()` → `Kama-HTTPServer/HttpServer/src/http/HttpResponse.cpp` — `HttpResponse::appendToBuffer()` → `HttpServer::onRequest()` 中 `conn->send()`、`shutdown()` 或 `context->reset()`。
