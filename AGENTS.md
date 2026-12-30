@@ -17,6 +17,7 @@
 - `CMakeLists.txt` / `CMakePresets.json` / `cmake/`：自研 C++17 构建系统、四套 Ninja+Clang 预设（`debug`、`release`、`asan-ubsan`、`tsan`）及备用 `gcc-release` 预设。
 - `docker/Dockerfile` / `scripts/dev-container.sh` / `scripts/verify-sanitizers.sh`：Ubuntu 24.04 Linux 开发容器与 Sanitizer 自动化验证脚本。
 - `include/httpserver/` / `src/` / `examples/` / `tests/`：自研核心静态库 `httpserver_core`（别名 `httpserver::core`）、示例服务入口与 `unit`/`integration` 双层 GoogleTest 套件。
+- `benchmarks/`：只读 Linux 裸机预检脚本（`preflight.sh`）、6 场景压测脚本（`scripts/`）、一键压测运行器（`run-benchmarks.sh`）与正式压测报告模板（`REPORT_TEMPLATE.md`）；原始结果目录 `benchmarks/results/` 已纳入 `.gitignore`。
 - `Kama-HTTPServer/`：只读参考仓库（基于 Muduo + OpenSSL + MySQL Connector/C++ + nlohmann/json 的 HTTP 服务框架及五子棋示例）。
 
 ## 一级导航指针
@@ -32,6 +33,7 @@
 | 数据库连接池与工具 (`DbConnectionPool` / `DbConnection` / `MysqlUtil` / `FileUtil` / `JsonUtil`) | `docs/reference/kama-architecture.md#6-数据库连接池与工具模块-utils` | `Kama-HTTPServer/HttpServer/include/utils/` |
 | 业务应用接入示例 (`GomokuServer` + Handlers + 静态资源 + HTTPS 测试客户端) | `docs/reference/kama-architecture.md#7-示例应用与客户端-webapps--examples` | `Kama-HTTPServer/WebApps/GomokuServer/` |
 | 自研设计前必读避坑清单 | `docs/reference/kama-pitfalls.md` | — |
+| Linux 裸机预检、6 场景压测套件与报告模板 | `benchmarks/REPORT_TEMPLATE.md` | `benchmarks/preflight.sh`、`benchmarks/run-benchmarks.sh`、`benchmarks/scripts/` |
 
 ## Agent 协作与导航维护规范
 

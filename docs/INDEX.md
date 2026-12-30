@@ -38,11 +38,11 @@
 - `../include/httpserver/metrics/metrics.h` / `../src/metrics/metrics.cpp` / `../include/httpserver/metrics/metrics_handler.h` / `../src/metrics/metrics_handler.cpp` / `../src/metrics/loop_metrics.h`：缓存行对齐的固定槽位单写者 `LoopMetrics`（`store(load(relaxed) + 1, relaxed)`）、独立 `alignas(64)` 全局实时水位、纯值 `Server::metricsSnapshot()` 及零 JSON 依赖的 Prometheus 纯文本 `MetricsHandler`（`text/plain; version=0.0.4; charset=utf-8`）。
 - `../examples/demo_server/main.cpp`：完整端到端示例服务 `httpserver_demo`（`nlohmann/json` 严格隔离于示例目标；覆盖 `/ping`、`/api/items/:id` + `/api/echo`、Session + CORS 生命周期、WorkerPool 静态资源、支持 `sleep`/`cpu` 与协作取消的 `/api/slow`、零 JSON `/metrics` 6 组端点；标准化 CLI、`--version`、`SignalBridge` 优雅停机与最外层 RAII `AsyncLogger`，TLS 模式下 Session Cookie `Secure` 自动为 `true`）。
 - `../tests/unit/` / `../tests/integration/`：按 `unit` 与 `integration` CTest 标签分层的 GoogleTest 测试集（含 `demo_server_e2e_test.cpp` 端到端 HTTP/HTTPS 进程验收）。
+- `../benchmarks/preflight.sh` / `../benchmarks/run-benchmarks.sh` / `../benchmarks/scripts/` / `../benchmarks/REPORT_TEMPLATE.md`：只读 Linux 裸机预检（含 `--version` 与 `nm`/`readelf` Sanitizer 符号防呆）、覆盖 6 组核心场景的 `wrk` Lua 与慢客户端/在线 `SIGTERM` 脚本（`keepalive_ping.lua`、`short_conn.lua`、`slow_mixed.lua`、`session_mix.lua`、`slow_client_and_sigterm.sh`）、支持 `taskset` 核隔离与双机 `--target-url` 的一键运行器（归档命令行、原始输出、`/metrics` 增量、CPU % 与多轮 `VmRSS` 到忽略入库的 `benchmarks/results/<timestamp>/`）及正式压测报告模板。
 
 ### 预留自研目录指针（尚未创建）
 
 - `docs/design/`：后续自研 HTTP 服务框架的架构设计、模块接口规范、协议/并发方案文档。
-- `benchmarks/`：后续真实 Linux 裸机压测脚本与报告模板。
 
 ## 2. 参考模块总览与指针矩阵
 
