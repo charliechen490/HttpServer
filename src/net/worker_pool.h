@@ -109,9 +109,6 @@ public:
     // an external lifecycle thread while EventLoops remain alive.
     void join();
 
-    std::size_t threadCount() const noexcept { return threadCount_; }
-    std::size_t maxOutstandingTasks() const noexcept { return maxOutstandingTasks_; }
-
 private:
     bool tryAcquireQuota() noexcept;
     void workerMain();

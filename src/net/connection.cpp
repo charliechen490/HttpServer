@@ -129,10 +129,38 @@ void Connection::handleContinuation() {
     if (state_ == State::kOpen || state_ == State::kDrainingOutput) {
         driveOutbound(true);
     }
+    // advanceLocalInbound() only drains already-buffered user-space/TLS bytes
+    // (never reads from the socket), so it does not depend on socket readPaused_.
     if (runInbound && !closed_ && state_ == State::kOpen && !inFlightWorker_.has_value() &&
-        !readPaused_ && transport_->isHandshakeComplete()) {
+        transport_->isHandshakeComplete()) {
         advanceLocalInbound();
     }
+}
+
+TransportStatus Connection::pumpWireInput(bool& abortedOrClosed) {
+    abortedOrClosed = false;
+    const bool wasHandshakeDone = transport_->isHandshakeComplete();
+    const bool wasOutboundEmpty = (totalOutboundPending() == 0);
+    const TransportStatus ioStatus =
+        transport_->onWireInput(wireInputBuffer_, appInputBuffer_, wireOutputBuffer_);
+    if (!wasHandshakeDone && transport_->isHandshakeComplete()) {
+        handshakeDeadline_.reset();
+    }
+    if (ioStatus == TransportStatus::kError) {
+        closeNow();
+        abortedOrClosed = true;
+        return ioStatus;
+    }
+
+    if (totalOutboundPending() > 0) {
+        driveOutbound(wasOutboundEmpty, ioStatus == TransportStatus::kWantRead);
+        if (closed_) {
+            abortedOrClosed = true;
+            return ioStatus;
+        }
+    }
+
+    return ioStatus;
 }
 
 void Connection::advanceLocalInbound() {
@@ -141,22 +169,10 @@ void Connection::advanceLocalInbound() {
     }
 
     if (!wireInputBuffer_.empty() || transport_->pendingInboundBytes() > 0) {
-        const bool wasHandshakeDone = transport_->isHandshakeComplete();
-        const bool wasOutboundEmpty = (totalOutboundPending() == 0);
-        const TransportStatus ioStatus =
-            transport_->onWireInput(wireInputBuffer_, appInputBuffer_, wireOutputBuffer_);
-        if (!wasHandshakeDone && transport_->isHandshakeComplete()) {
-            handshakeDeadline_.reset();
-        }
-        if (ioStatus == TransportStatus::kError) {
-            closeNow();
+        bool aborted = false;
+        const TransportStatus ioStatus = pumpWireInput(aborted);
+        if (aborted) {
             return;
-        }
-        if (totalOutboundPending() > 0) {
-            driveOutbound(wasOutboundEmpty, ioStatus == TransportStatus::kWantRead);
-            if (closed_) {
-                return;
-            }
         }
         if (appInputBuffer_.readableBytes() > maxAppInputBytes_) {
             closeNow();
@@ -226,23 +242,10 @@ void Connection::handleRead() {
         loopMetrics_.totalBytesIn.add(static_cast<std::uint64_t>(res.bytesRead));
         idleDeadline_.reset();
 
-        const bool wasHandshakeDone = transport_->isHandshakeComplete();
-        const bool wasOutboundEmpty = (totalOutboundPending() == 0);
-        const TransportStatus ioStatus =
-            transport_->onWireInput(wireInputBuffer_, appInputBuffer_, wireOutputBuffer_);
-        if (!wasHandshakeDone && transport_->isHandshakeComplete()) {
-            handshakeDeadline_.reset();
-        }
-        if (ioStatus == TransportStatus::kError) {
-            closeNow();
+        bool aborted = false;
+        const TransportStatus ioStatus = pumpWireInput(aborted);
+        if (aborted) {
             return;
-        }
-
-        if (totalOutboundPending() > 0) {
-            driveOutbound(wasOutboundEmpty, ioStatus == TransportStatus::kWantRead);
-            if (closed_) {
-                return;
-            }
         }
 
         if (state_ == State::kDrainingOutput) {
@@ -289,6 +292,37 @@ void Connection::handleRead() {
             updateProtocolTimers(Clock::now());
         }
     }
+}
+
+bool Connection::finalizeAndSendResponse(HttpResponse& response,
+                                         HttpMethod requestMethod,
+                                         bool requestKeepAlive,
+                                         bool peerClosed) {
+    if (peerClosed || loop_.isDraining()) {
+        response.setCloseConnection(true);
+    }
+
+    const HttpStatus respStatus = response.status();
+    const bool shouldClose =
+        peerClosed || !requestKeepAlive || response.closeConnection() || loop_.isDraining();
+
+    Buffer serialized;
+    response.serializeTo(serialized, requestMethod, !shouldClose);
+    if (send(serialized.readableView())) {
+        loopMetrics_.recordResponse(respStatus);
+    }
+    if (closed_) {
+        return true;
+    }
+    if (shouldClose) {
+        if (peerClosed) {
+            // Discard any further pipelined bytes after the single admitted request.
+            appInputBuffer_.retrieveAll();
+        }
+        beginGracefulClose();
+        return true;
+    }
+    return false;
 }
 
 void Connection::processAppInput(bool peerClosed) {
@@ -455,29 +489,7 @@ void Connection::processAppInput(bool peerClosed) {
         }
 
         middlewareChain_.execute(ctx, *terminalHandler);
-        const HttpStatus respStatus = ctx.response.status();
-
-        if (peerClosed || loop_.isDraining()) {
-            ctx.response.setCloseConnection(true);
-        }
-
-        const bool shouldClose =
-            peerClosed || !reqKeepAlive || ctx.response.closeConnection() || loop_.isDraining();
-
-        Buffer serialized;
-        ctx.response.serializeTo(serialized, reqMethod, !shouldClose);
-        if (send(serialized.readableView())) {
-            loopMetrics_.recordResponse(respStatus);
-        }
-        if (closed_) {
-            return;
-        }
-        if (shouldClose) {
-            if (peerClosed) {
-                // Discard any further pipelined bytes after the single admitted request.
-                appInputBuffer_.retrieveAll();
-            }
-            beginGracefulClose();
+        if (finalizeAndSendResponse(ctx.response, reqMethod, reqKeepAlive, peerClosed)) {
             return;
         }
 
@@ -503,13 +515,8 @@ void Connection::onWorkerResult(WorkerResult&& result) {
     const Clock::time_point now = Clock::now();
     if (inFlightWorker_->workerDeadline.has_value() &&
         now >= *inFlightWorker_->workerDeadline) {
-        const HttpMethod reqMethod = inFlightWorker_->serializeCtx.requestMethod;
-        cancelAndClearInFlightWorker();
         result.quotaLease.release();
-        loopMetrics_.workerTimeouts.inc();
-        if (state_ == State::kOpen) {
-            sendErrorAndClose(HttpStatus::kServiceUnavailable, reqMethod);
-        }
+        expireInFlightWorker();
         return;
     }
 
@@ -530,28 +537,10 @@ void Connection::onWorkerResult(WorkerResult&& result) {
     }
 
     const bool peerClosedNow = peerHalfClosed_ || serializeCtx.admittedWithPeerClosed;
-    if (peerClosedNow || loop_.isDraining()) {
-        result.response.setCloseConnection(true);
-    }
-
-    const HttpStatus respStatus = result.response.status();
-    const bool shouldClose = peerClosedNow || !serializeCtx.requestKeepAlive ||
-                             result.response.closeConnection() || loop_.isDraining();
-
-    Buffer serialized;
-    result.response.serializeTo(serialized, serializeCtx.requestMethod, !shouldClose);
-    if (send(serialized.readableView())) {
-        // Sole LoopMetrics write site for offloaded requests (strictly single-writer).
-        loopMetrics_.recordResponse(respStatus);
-    }
-    if (closed_) {
-        return;
-    }
-    if (shouldClose) {
-        if (peerClosedNow) {
-            appInputBuffer_.retrieveAll();
-        }
-        beginGracefulClose();
+    if (finalizeAndSendResponse(result.response,
+                                serializeCtx.requestMethod,
+                                serializeCtx.requestKeepAlive,
+                                peerClosedNow)) {
         return;
     }
 
@@ -968,6 +957,18 @@ void Connection::cancelAndClearInFlightWorker() noexcept {
     }
 }
 
+void Connection::expireInFlightWorker() {
+    if (!inFlightWorker_.has_value()) {
+        return;
+    }
+    const HttpMethod reqMethod = inFlightWorker_->serializeCtx.requestMethod;
+    cancelAndClearInFlightWorker();
+    loopMetrics_.workerTimeouts.inc();
+    if (state_ == State::kOpen) {
+        sendErrorAndClose(HttpStatus::kServiceUnavailable, reqMethod);
+    }
+}
+
 void Connection::onTimerExpired(Clock::time_point now) {
     if (closed_) {
         return;
@@ -988,12 +989,7 @@ void Connection::onTimerExpired(Clock::time_point now) {
     }
     if (inFlightWorker_.has_value() && inFlightWorker_->workerDeadline.has_value() &&
         now >= *inFlightWorker_->workerDeadline) {
-        const HttpMethod reqMethod = inFlightWorker_->serializeCtx.requestMethod;
-        cancelAndClearInFlightWorker();
-        loopMetrics_.workerTimeouts.inc();
-        if (state_ == State::kOpen) {
-            sendErrorAndClose(HttpStatus::kServiceUnavailable, reqMethod);
-        }
+        expireInFlightWorker();
         return;
     }
     if (headerDeadline_ && now >= *headerDeadline_) {

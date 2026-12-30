@@ -93,10 +93,11 @@ private:
     Router router_;
     MiddlewareChain middlewareChain_;
     std::shared_ptr<detail::SharedServerState> sharedState_;
-    // Declared before EventLoops so teardown joins WorkerPool while loops stay alive.
-    std::unique_ptr<detail::WorkerPool> workerPool_;
     std::unique_ptr<detail::EventLoop> mainLoop_;
     std::vector<std::unique_ptr<detail::EventLoop>> subLoops_;
+    // Declared after EventLoops so reverse destruction order destroys WorkerPool
+    // while loops remain alive (in addition to explicit ordering in wait()).
+    std::unique_ptr<detail::WorkerPool> workerPool_;
     mutable std::mutex lifecycleMutex_;
     std::thread mainThread_;
     std::vector<std::thread> subThreads_;

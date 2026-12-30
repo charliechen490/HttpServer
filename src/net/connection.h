@@ -114,9 +114,14 @@ private:
     void handleRead();
     void handleClosingDiscard();
     void handleWrite();
+    TransportStatus pumpWireInput(bool& abortedOrClosed);
     void driveOutbound(bool allowFastPath, bool waitForWireRead = false);
     std::size_t flushWireOutput(std::size_t budget);
     void processAppInput(bool peerClosed);
+    bool finalizeAndSendResponse(HttpResponse& response,
+                                 HttpMethod requestMethod,
+                                 bool requestKeepAlive,
+                                 bool peerClosed);
     void advanceLocalInbound();
     void onPeerClose(bool isTcpEof);
     void sendErrorAndClose(HttpStatus status, HttpMethod requestMethod = HttpMethod::kGet);
@@ -127,6 +132,7 @@ private:
     void scheduleInboundContinuation();
     bool hasLocalInboundToAdvance() const noexcept;
     void cancelAndClearInFlightWorker() noexcept;
+    void expireInFlightWorker();
 
     bool needsMoreInputToProgress() const noexcept;
     void clearRequestDeadlines() noexcept;

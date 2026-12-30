@@ -64,8 +64,8 @@ bool WorkerPool::trySubmit(WorkerTask&& task) noexcept {
             // lease destructor releases quota slot immediately.
             return false;
         }
-        task.quotaLease = std::move(lease);
         queue_.push_back(std::move(task));
+        queue_.back().quotaLease = std::move(lease);
     } catch (...) {
         return false;
     }
