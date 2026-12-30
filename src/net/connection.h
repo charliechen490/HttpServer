@@ -1,8 +1,10 @@
 #pragma once
 
 #include "httpserver/http/http_parser.h"
+#include "httpserver/middleware/middleware.h"
 #include "httpserver/net/buffer.h"
 #include "httpserver/net/types.h"
+#include "httpserver/router/router.h"
 #include "httpserver/transport/transport.h"
 #include "net/unique_fd.h"
 
@@ -33,7 +35,8 @@ public:
                std::unique_ptr<Transport> transport,
                std::uint32_t initialEvents,
                const ServerConfig& config,
-               const RequestHandler& requestHandler);
+               const Router& router,
+               const MiddlewareChain& middlewareChain);
 
     ~Connection() = default;
 
@@ -121,7 +124,8 @@ private:
     Buffer appInputBuffer_;
     Buffer wireOutputBuffer_;
     HttpParser parser_;
-    const RequestHandler& requestHandler_;
+    const Router& router_;
+    const MiddlewareChain& middlewareChain_;
 
     std::size_t perRoundReadBudget_ = 65536;
     std::size_t perRoundWriteBudget_ = 65536;

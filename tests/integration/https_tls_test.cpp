@@ -201,35 +201,27 @@ private:
     bool peerCloseNotify_ = false;
 };
 
-void httpsTestHandler(const httpserver::HttpRequest& req, httpserver::HttpResponse& resp) {
-    if ((req.method() == httpserver::HttpMethod::kGet ||
-         req.method() == httpserver::HttpMethod::kHead) &&
-        req.rawPath() == "/ping") {
-        resp.setStatus(httpserver::HttpStatus::kOk);
-        (void)resp.setHeader("Content-Type", "text/plain");
-        resp.setBody("pong");
-        return;
-    }
-    if (req.method() == httpserver::HttpMethod::kPost && req.rawPath() == "/echo") {
-        resp.setStatus(httpserver::HttpStatus::kOk);
-        (void)resp.setHeader("Content-Type", "application/octet-stream");
-        resp.setBody(std::string(req.body()));
-        return;
-    }
-    if (req.method() == httpserver::HttpMethod::kGet && req.rawPath() == "/large256k") {
-        resp.setStatus(httpserver::HttpStatus::kOk);
-        (void)resp.setHeader("Content-Type", "application/octet-stream");
-        resp.setBody(std::string(256 * 1024, 'T'));
-        return;
-    }
-    if (req.method() == httpserver::HttpMethod::kGet && req.rawPath() == "/blob2m") {
-        resp.setStatus(httpserver::HttpStatus::kOk);
-        (void)resp.setHeader("Content-Type", "application/octet-stream");
-        resp.setBody(std::string(2 * 1024 * 1024, 'S'));
-        return;
-    }
-    resp.setStatus(httpserver::HttpStatus::kNotFound);
-    resp.setBody("not found");
+void registerHttpsTestRoutes(Server& server) {
+    ASSERT_TRUE(server.Get("/ping", [](httpserver::RequestContext& ctx) {
+        ctx.response.setStatus(httpserver::HttpStatus::kOk);
+        (void)ctx.response.setHeader("Content-Type", "text/plain");
+        ctx.response.setBody("pong");
+    }));
+    ASSERT_TRUE(server.Post("/echo", [](httpserver::RequestContext& ctx) {
+        ctx.response.setStatus(httpserver::HttpStatus::kOk);
+        (void)ctx.response.setHeader("Content-Type", "application/octet-stream");
+        ctx.response.setBody(std::string(ctx.request.body()));
+    }));
+    ASSERT_TRUE(server.Get("/large256k", [](httpserver::RequestContext& ctx) {
+        ctx.response.setStatus(httpserver::HttpStatus::kOk);
+        (void)ctx.response.setHeader("Content-Type", "application/octet-stream");
+        ctx.response.setBody(std::string(256 * 1024, 'T'));
+    }));
+    ASSERT_TRUE(server.Get("/blob2m", [](httpserver::RequestContext& ctx) {
+        ctx.response.setStatus(httpserver::HttpStatus::kOk);
+        (void)ctx.response.setHeader("Content-Type", "application/octet-stream");
+        ctx.response.setBody(std::string(2 * 1024 * 1024, 'S'));
+    }));
 }
 
 ServerConfig makeTlsServerConfig(const TempTlsCertFiles& certs,
@@ -321,7 +313,7 @@ TEST(HttpsTlsTest, Tls12EndToEndKeepAliveLargeResponseAndGracefulClose) {
     // Force multiple continuation rounds for the 256 KiB response.
     cfg.perRoundWriteBudget = 16384;
     Server server(cfg);
-    server.setRequestHandler(httpsTestHandler);
+    registerHttpsTestRoutes(server);
     ASSERT_TRUE(server.start());
     const std::uint16_t port = server.boundPort();
     ASSERT_GT(port, 0);
@@ -382,7 +374,7 @@ TEST(HttpsTlsTest, Tls13EndToEndKeepAliveHalfCloseAndMultiLoopDrain) {
     ServerConfig cfg = makeTlsServerConfig(certs, TlsVersion::kTls1_3, 2);
     cfg.perRoundWriteBudget = 16384;
     Server server(cfg);
-    server.setRequestHandler(httpsTestHandler);
+    registerHttpsTestRoutes(server);
     ASSERT_TRUE(server.start());
     const std::uint16_t port = server.boundPort();
     ASSERT_GT(port, 0);
@@ -451,7 +443,7 @@ TEST(HttpsTlsTest, EnforcesHandshakeTimeoutWriteStallTimeoutAndUnexpectedEof) {
     cfg.bodyTimeout = std::chrono::milliseconds(5000);
 
     Server server(cfg);
-    server.setRequestHandler(httpsTestHandler);
+    registerHttpsTestRoutes(server);
     ASSERT_TRUE(server.start());
     const std::uint16_t port = server.boundPort();
 

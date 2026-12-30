@@ -33,72 +33,56 @@ httpserver::ServerConfig makeComplianceConfig(std::size_t ioThreads = 2) {
     return cfg;
 }
 
-void complianceHandler(const httpserver::HttpRequest& req, httpserver::HttpResponse& resp) {
-    if (req.method() == httpserver::HttpMethod::kOptions && req.rawTarget() == "*") {
-        resp.setStatus(httpserver::HttpStatus::kNoContent);
-        (void)resp.setHeader("Allow", "GET, HEAD, POST, PUT, DELETE, OPTIONS, PATCH");
-        return;
-    }
-    if (req.rawPath() == "/echo") {
-        resp.setStatus(httpserver::HttpStatus::kOk);
-        (void)resp.setHeader("Content-Type", "application/octet-stream");
-        resp.setBody(std::string(req.body()));
-        return;
-    }
-    if (req.rawPath() == "/echo-meta") {
-        std::string out = "body_len=" + std::to_string(req.body().size());
-        out += ";has_trailer=" + std::string(req.headers().has("x-trailer") ? "1" : "0");
-        out += ";method=" + std::string(httpserver::httpMethodToString(req.method()));
-        resp.setStatus(httpserver::HttpStatus::kOk);
-        resp.setBody(std::move(out));
-        return;
-    }
-    if (req.rawPath() == "/a+b") {
-        std::string out = "rawPath=" + std::string(req.rawPath());
-        out += ";q=" + std::string(req.queryParam("q").value_or(""));
-        resp.setStatus(httpserver::HttpStatus::kOk);
-        resp.setBody(std::move(out));
-        return;
-    }
-    if (req.rawPath() == "/204") {
-        resp.setStatus(httpserver::HttpStatus::kNoContent);
-        (void)resp.setHeader("Content-Length", "50");
-        resp.setBody("ignored");
-        return;
-    }
-    if (req.rawPath() == "/304") {
-        resp.setStatus(httpserver::HttpStatus::kNotModified);
-        return;
-    }
-    if (req.rawPath() == "/304-len") {
-        resp.setStatus(httpserver::HttpStatus::kNotModified);
-        (void)resp.setHeader("Content-Length", "1234");
-        return;
-    }
-    if (req.rawPath() == "/force-close") {
-        resp.setStatus(httpserver::HttpStatus::kOk);
-        resp.setCloseConnection(true);
-        resp.setCloseConnection(false);
-        resp.setBody("closing");
-        return;
-    }
-    if (req.rawPath() == "/blob1m") {
-        resp.setStatus(httpserver::HttpStatus::kOk);
-        resp.setBody(std::string(1024 * 1024, 'B'));
-        return;
-    }
-    if (req.rawPath() == "/blob3m") {
-        resp.setStatus(httpserver::HttpStatus::kOk);
-        resp.setBody(std::string(3 * 1024 * 1024, 'S'));
-        return;
-    }
-    if (req.rawPath() == "/ping") {
-        resp.setStatus(httpserver::HttpStatus::kOk);
-        resp.setBody("pong");
-        return;
-    }
-    resp.setStatus(httpserver::HttpStatus::kNotFound);
-    resp.setBody("not found");
+void registerComplianceRoutes(httpserver::Server& server) {
+    ASSERT_TRUE(server.Post("/echo", [](httpserver::RequestContext& ctx) {
+        ctx.response.setStatus(httpserver::HttpStatus::kOk);
+        (void)ctx.response.setHeader("Content-Type", "application/octet-stream");
+        ctx.response.setBody(std::string(ctx.request.body()));
+    }));
+    ASSERT_TRUE(server.Post("/echo-meta", [](httpserver::RequestContext& ctx) {
+        std::string out = "body_len=" + std::to_string(ctx.request.body().size());
+        out += ";has_trailer=" +
+               std::string(ctx.request.headers().has("x-trailer") ? "1" : "0");
+        out += ";method=" + std::string(httpserver::httpMethodToString(ctx.request.method()));
+        ctx.response.setStatus(httpserver::HttpStatus::kOk);
+        ctx.response.setBody(std::move(out));
+    }));
+    ASSERT_TRUE(server.Get("/a+b", [](httpserver::RequestContext& ctx) {
+        std::string out = "rawPath=" + std::string(ctx.request.rawPath());
+        out += ";q=" + std::string(ctx.request.queryParam("q").value_or(""));
+        ctx.response.setStatus(httpserver::HttpStatus::kOk);
+        ctx.response.setBody(std::move(out));
+    }));
+    ASSERT_TRUE(server.Get("/204", [](httpserver::RequestContext& ctx) {
+        ctx.response.setStatus(httpserver::HttpStatus::kNoContent);
+        (void)ctx.response.setHeader("Content-Length", "50");
+        ctx.response.setBody("ignored");
+    }));
+    ASSERT_TRUE(server.Get("/304", [](httpserver::RequestContext& ctx) {
+        ctx.response.setStatus(httpserver::HttpStatus::kNotModified);
+    }));
+    ASSERT_TRUE(server.Get("/304-len", [](httpserver::RequestContext& ctx) {
+        ctx.response.setStatus(httpserver::HttpStatus::kNotModified);
+        (void)ctx.response.setHeader("Content-Length", "1234");
+    }));
+    ASSERT_TRUE(server.Get("/force-close", [](httpserver::RequestContext& ctx) {
+        ctx.response.setStatus(httpserver::HttpStatus::kOk);
+        ctx.response.setCloseConnection(true);
+        ctx.response.setCloseConnection(false);
+        ctx.response.setBody("closing");
+    }));
+    ASSERT_TRUE(server.Get("/blob1m", [](httpserver::RequestContext& ctx) {
+        ctx.response.setStatus(httpserver::HttpStatus::kOk);
+        ctx.response.setBody(std::string(1024 * 1024, 'B'));
+    }));
+    ASSERT_TRUE(server.Get("/blob3m", [](httpserver::RequestContext& ctx) {
+        ctx.response.setStatus(httpserver::HttpStatus::kOk);
+        ctx.response.setBody(std::string(3 * 1024 * 1024, 'S'));
+    }));
+    ASSERT_TRUE(server.Get("/ping", [](httpserver::RequestContext& ctx) {
+        ctx.response.setStatus(httpserver::HttpStatus::kOk);
+        ctx.response.setBody("pong");
+    }));
 }
 
 bool readExact(int fd, std::string& carry, std::string_view expectedPrefix) {
@@ -122,7 +106,7 @@ TEST(Http11ComplianceIntegrationTest, StreamsLargeBodiesBeyondMaxAppInputBytesVi
     httpserver::ServerConfig cfg = makeComplianceConfig(2);
     ASSERT_EQ(cfg.maxAppInputBytes, 1024U * 1024U);
     httpserver::Server server(cfg);
-    server.setRequestHandler(complianceHandler);
+    registerComplianceRoutes(server);
     ASSERT_TRUE(server.start());
     const std::uint16_t port = server.boundPort();
 
@@ -195,7 +179,7 @@ TEST(Http11ComplianceIntegrationTest, HandlesFragmentedChunkedTrailersLimitsAndK
     cfg.parserLimits.maxHeaderBytes = 256;
     cfg.parserLimits.maxBodyBytes = 64;
     httpserver::Server server(cfg);
-    server.setRequestHandler(complianceHandler);
+    registerComplianceRoutes(server);
     ASSERT_TRUE(server.start());
     const std::uint16_t port = server.boundPort();
 
@@ -284,7 +268,7 @@ TEST(Http11ComplianceIntegrationTest, HandlesFragmentedChunkedTrailersLimitsAndK
 
 TEST(Http11ComplianceIntegrationTest, EnforcesAntiSmugglingResponsesAndConnectionConflictClose) {
     httpserver::Server server(makeComplianceConfig(2));
-    server.setRequestHandler(complianceHandler);
+    registerComplianceRoutes(server);
     ASSERT_TRUE(server.start());
     const std::uint16_t port = server.boundPort();
 
@@ -348,7 +332,7 @@ TEST(Http11ComplianceIntegrationTest, HandlesExpect100ContinueFifoOrderingAndBod
     cfg.idleTimeout = std::chrono::milliseconds(5000);
     cfg.parserLimits.maxBodyBytes = 1024;
     httpserver::Server server(cfg);
-    server.setRequestHandler(complianceHandler);
+    registerComplianceRoutes(server);
     ASSERT_TRUE(server.start());
     const std::uint16_t port = server.boundPort();
 
@@ -520,7 +504,7 @@ TEST(Http11ComplianceIntegrationTest, IdleTimeoutWaitsForOutboundDrainAndHardCap
         cfg.idleTimeout = std::chrono::milliseconds(150);
         cfg.writeStallTimeout = std::chrono::milliseconds(5000);
         httpserver::Server server(cfg);
-        server.setRequestHandler(complianceHandler);
+        registerComplianceRoutes(server);
         ASSERT_TRUE(server.start());
 
         ScopedFd client(connectLoopback(server.boundPort(), 4096));
@@ -569,7 +553,7 @@ TEST(Http11ComplianceIntegrationTest, IdleTimeoutWaitsForOutboundDrainAndHardCap
         cfg.writeStallTimeout = std::chrono::milliseconds(5000);
         cfg.idleTimeout = std::chrono::milliseconds(5000);
         httpserver::Server server(cfg);
-        server.setRequestHandler(complianceHandler);
+        registerComplianceRoutes(server);
         ASSERT_TRUE(server.start());
 
         // Malformed request -> 400 exceeds maxWriteBufferBytes -> immediate close.
@@ -629,7 +613,7 @@ TEST(Http11ComplianceIntegrationTest, FailsFastOnInvalidCrossLayerThresholdsAndS
 
     // Wire-level OPTIONS *, rawPath '+' vs query '+' -> ' ', and 4-tier responses.
     httpserver::Server server(makeComplianceConfig(2));
-    server.setRequestHandler(complianceHandler);
+    registerComplianceRoutes(server);
     ASSERT_TRUE(server.start());
     const std::uint16_t port = server.boundPort();
 

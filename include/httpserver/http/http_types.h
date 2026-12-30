@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string_view>
 
 namespace httpserver {
@@ -47,8 +49,13 @@ enum class HttpStatus : std::uint16_t {
     kHttpVersionNotSupported = 505,
 };
 
+inline constexpr std::size_t kHttpMethodCount = 7;
+
 HttpMethod parseHttpMethod(std::string_view text) noexcept;
 std::string_view httpMethodToString(HttpMethod method) noexcept;
+std::optional<std::size_t> httpMethodIndex(HttpMethod method) noexcept;
+HttpMethod httpMethodFromIndex(std::size_t index) noexcept;
+std::string_view allSupportedMethodsAllowHeader() noexcept;
 std::string_view httpVersionToString(HttpVersion version) noexcept;
 std::string_view defaultReasonPhrase(HttpStatus status) noexcept;
 bool isInformationalStatus(HttpStatus status) noexcept;

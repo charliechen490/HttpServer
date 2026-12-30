@@ -19,11 +19,91 @@ Server::~Server() {
     wait();
 }
 
-void Server::setRequestHandler(RequestHandler handler) {
-    requestHandler_ = std::move(handler);
+bool Server::addRoute(HttpMethod method,
+                      std::string_view pattern,
+                      Handler handler,
+                      ExecMode execMode,
+                      std::string* errorOut) {
+    std::lock_guard<std::mutex> lock(lifecycleMutex_);
+    if (started_.load(std::memory_order_acquire)) {
+        if (errorOut != nullptr) {
+            *errorOut = "cannot register route after server has started";
+        }
+        return false;
+    }
+    return router_.addRoute(method, pattern, std::move(handler), execMode, errorOut);
+}
+
+bool Server::Get(std::string_view pattern,
+                 Handler handler,
+                 ExecMode execMode,
+                 std::string* errorOut) {
+    return addRoute(HttpMethod::kGet, pattern, std::move(handler), execMode, errorOut);
+}
+
+bool Server::Head(std::string_view pattern,
+                  Handler handler,
+                  ExecMode execMode,
+                  std::string* errorOut) {
+    return addRoute(HttpMethod::kHead, pattern, std::move(handler), execMode, errorOut);
+}
+
+bool Server::Post(std::string_view pattern,
+                  Handler handler,
+                  ExecMode execMode,
+                  std::string* errorOut) {
+    return addRoute(HttpMethod::kPost, pattern, std::move(handler), execMode, errorOut);
+}
+
+bool Server::Put(std::string_view pattern,
+                 Handler handler,
+                 ExecMode execMode,
+                 std::string* errorOut) {
+    return addRoute(HttpMethod::kPut, pattern, std::move(handler), execMode, errorOut);
+}
+
+bool Server::Delete(std::string_view pattern,
+                    Handler handler,
+                    ExecMode execMode,
+                    std::string* errorOut) {
+    return addRoute(HttpMethod::kDelete, pattern, std::move(handler), execMode, errorOut);
+}
+
+bool Server::Options(std::string_view pattern,
+                     Handler handler,
+                     ExecMode execMode,
+                     std::string* errorOut) {
+    return addRoute(HttpMethod::kOptions, pattern, std::move(handler), execMode, errorOut);
+}
+
+bool Server::Patch(std::string_view pattern,
+                   Handler handler,
+                   ExecMode execMode,
+                   std::string* errorOut) {
+    return addRoute(HttpMethod::kPatch, pattern, std::move(handler), execMode, errorOut);
+}
+
+bool Server::use(std::shared_ptr<Middleware> middleware) {
+    std::lock_guard<std::mutex> lock(lifecycleMutex_);
+    if (started_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    return middlewareChain_.use(std::move(middleware));
+}
+
+bool Server::use(MiddlewareFn fn) {
+    std::lock_guard<std::mutex> lock(lifecycleMutex_);
+    if (started_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    return middlewareChain_.use(std::move(fn));
 }
 
 bool Server::validateConfig() const noexcept {
+    if (router_.hasWorkerPoolRoutes() && config_.workerThreads == 0) {
+        return false;
+    }
+
     if (config_.maxConnections == 0 || config_.perRoundAcceptBudget == 0 ||
         config_.perRoundReadBudget == 0 || config_.perRoundWriteBudget == 0 ||
         config_.maxWriteBufferBytes == 0 || config_.acceptBackoff.count() <= 0) {
@@ -73,6 +153,9 @@ bool Server::start() {
     if (!validateConfig()) {
         return false;
     }
+    if (!middlewareChain_.validate()) {
+        return false;
+    }
 
     std::shared_ptr<const TlsContext> tlsContext;
     if (config_.tls.has_value()) {
@@ -92,7 +175,7 @@ bool Server::start() {
 
     for (std::size_t i = 0; i < config_.ioThreads; ++i) {
         auto sub = std::make_unique<detail::EventLoop>(
-            detail::LoopRole::kSub, config_, requestHandler_, sharedState_, tlsContext);
+            detail::LoopRole::kSub, config_, router_, middlewareChain_, sharedState_, tlsContext);
         std::uint16_t ignoredPort = 0;
         if (!sub->init(ignoredPort)) {
             return false;
@@ -104,12 +187,20 @@ bool Server::start() {
     auto mainLoop = std::make_unique<detail::EventLoop>(
         detail::LoopRole::kMain,
         config_,
-        requestHandler_,
+        router_,
+        middlewareChain_,
         sharedState_,
         tlsContext,
         std::move(subLoopPtrs));
     std::uint16_t port = 0;
     if (!mainLoop->init(port)) {
+        return false;
+    }
+
+    // Freeze routing trie and global middleware chain before spawning any I/O threads
+    // so thread creation establishes a happens-before barrier for lock-free reads.
+    router_.freeze();
+    if (!middlewareChain_.freeze()) {
         return false;
     }
 

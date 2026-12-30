@@ -11,13 +11,15 @@ namespace httpserver::detail {
 
 EventLoop::EventLoop(LoopRole role,
                      ServerConfig config,
-                     RequestHandler requestHandler,
+                     const Router& router,
+                     const MiddlewareChain& middlewareChain,
                      std::shared_ptr<SharedServerState> sharedState,
                      std::shared_ptr<const TlsContext> tlsContext,
                      std::vector<EventLoop*> subLoops)
     : role_(role),
       config_(std::move(config)),
-      requestHandler_(std::move(requestHandler)),
+      router_(router),
+      middlewareChain_(middlewareChain),
       sharedState_(std::move(sharedState)),
       tlsContext_(std::move(tlsContext)),
       subLoops_(std::move(subLoops)) {}
@@ -293,7 +295,8 @@ void EventLoop::adoptConnection(PendingConnection pending) {
         std::move(transport),
         kInitialEvents,
         config_,
-        requestHandler_);
+        router_,
+        middlewareChain_);
     connections_.emplace(connId, conn);
     conn->start();
 }

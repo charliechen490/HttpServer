@@ -16,23 +16,17 @@ using httpserver::test_util::ScopedFd;
 using httpserver::test_util::sendAll;
 using httpserver::test_util::waitForEof;
 
-void pingHandler(const httpserver::HttpRequest& req, httpserver::HttpResponse& resp) {
-    if ((req.method() == httpserver::HttpMethod::kGet ||
-         req.method() == httpserver::HttpMethod::kHead) &&
-        req.rawPath() == "/ping") {
-        resp.setStatus(httpserver::HttpStatus::kOk);
-        (void)resp.setHeader("Content-Type", "text/plain");
-        resp.setBody("pong");
-        return;
-    }
-    if (req.method() == httpserver::HttpMethod::kGet && req.rawPath() == "/large") {
-        resp.setStatus(httpserver::HttpStatus::kOk);
-        (void)resp.setHeader("Content-Type", "application/octet-stream");
-        resp.setBody(std::string(256 * 1024, 'L'));
-        return;
-    }
-    resp.setStatus(httpserver::HttpStatus::kNotFound);
-    resp.setBody("not found");
+void registerPingRoutes(httpserver::Server& server) {
+    ASSERT_TRUE(server.Get("/ping", [](httpserver::RequestContext& ctx) {
+        ctx.response.setStatus(httpserver::HttpStatus::kOk);
+        (void)ctx.response.setHeader("Content-Type", "text/plain");
+        ctx.response.setBody("pong");
+    }));
+    ASSERT_TRUE(server.Get("/large", [](httpserver::RequestContext& ctx) {
+        ctx.response.setStatus(httpserver::HttpStatus::kOk);
+        (void)ctx.response.setHeader("Content-Type", "application/octet-stream");
+        ctx.response.setBody(std::string(256 * 1024, 'L'));
+    }));
 }
 
 httpserver::ServerConfig makeTestConfig() {
@@ -46,7 +40,7 @@ httpserver::ServerConfig makeTestConfig() {
 
 TEST(SingleLoopHttpTest, ServesKeepAliveGetAndHeadPingOnEphemeralPort) {
     httpserver::Server server(makeTestConfig());
-    server.setRequestHandler(pingHandler);
+    registerPingRoutes(server);
     ASSERT_TRUE(server.start());
     ASSERT_GT(server.boundPort(), 0);
 
@@ -95,7 +89,7 @@ TEST(SingleLoopHttpTest, ServesKeepAliveGetAndHeadPingOnEphemeralPort) {
 
 TEST(SingleLoopHttpTest, ServesPipelinedGetHeadAndLargeResponseOnOneConnection) {
     httpserver::Server server(makeTestConfig());
-    server.setRequestHandler(pingHandler);
+    registerPingRoutes(server);
     ASSERT_TRUE(server.start());
 
     ScopedFd client(connectLoopback(server.boundPort()));
@@ -134,7 +128,7 @@ TEST(SingleLoopHttpTest, ServesPipelinedGetHeadAndLargeResponseOnOneConnection) 
 
 TEST(SingleLoopHttpTest, RejectsMalformedHeaderAndCompletesPeerHalfClose) {
     httpserver::Server server(makeTestConfig());
-    server.setRequestHandler(pingHandler);
+    registerPingRoutes(server);
     ASSERT_TRUE(server.start());
 
     // Malformed header (whitespace before colon) -> 400 + close.

@@ -48,47 +48,37 @@ struct NofileRestoreGuard {
     NofileRestoreGuard& operator=(const NofileRestoreGuard&) = delete;
 };
 
-void testHandler(const httpserver::HttpRequest& req, httpserver::HttpResponse& resp) {
-    if ((req.method() == httpserver::HttpMethod::kGet ||
-         req.method() == httpserver::HttpMethod::kHead) &&
-        req.rawPath() == "/ping") {
-        resp.setStatus(httpserver::HttpStatus::kOk);
-        (void)resp.setHeader("Content-Type", "text/plain");
-        resp.setBody("pong");
-        return;
-    }
-    if (req.method() == httpserver::HttpMethod::kPost && req.rawPath() == "/echo") {
-        resp.setStatus(httpserver::HttpStatus::kOk);
-        (void)resp.setHeader("Content-Type", "application/octet-stream");
-        resp.setBody(std::string(req.body()));
-        return;
-    }
-    if (req.method() == httpserver::HttpMethod::kGet && req.rawPath() == "/large256k") {
-        resp.setStatus(httpserver::HttpStatus::kOk);
-        (void)resp.setHeader("Content-Type", "application/octet-stream");
-        resp.setBody(std::string(256 * 1024, 'L'));
-        return;
-    }
-    if (req.method() == httpserver::HttpMethod::kGet && req.rawPath() == "/blob1m") {
-        resp.setStatus(httpserver::HttpStatus::kOk);
-        (void)resp.setHeader("Content-Type", "application/octet-stream");
-        resp.setBody(std::string(1024 * 1024, 'B'));
-        return;
-    }
-    if (req.method() == httpserver::HttpMethod::kGet && req.rawPath() == "/blob2m") {
-        resp.setStatus(httpserver::HttpStatus::kOk);
-        (void)resp.setHeader("Content-Type", "application/octet-stream");
-        resp.setBody(std::string(2 * 1024 * 1024, 'W'));
-        return;
-    }
-    if (req.method() == httpserver::HttpMethod::kGet && req.rawPath() == "/blob3m") {
-        resp.setStatus(httpserver::HttpStatus::kOk);
-        (void)resp.setHeader("Content-Type", "application/octet-stream");
-        resp.setBody(std::string(3 * 1024 * 1024, 'S'));
-        return;
-    }
-    resp.setStatus(httpserver::HttpStatus::kNotFound);
-    resp.setBody("not found");
+void registerMultiLoopRoutes(httpserver::Server& server) {
+    ASSERT_TRUE(server.Get("/ping", [](httpserver::RequestContext& ctx) {
+        ctx.response.setStatus(httpserver::HttpStatus::kOk);
+        (void)ctx.response.setHeader("Content-Type", "text/plain");
+        ctx.response.setBody("pong");
+    }));
+    ASSERT_TRUE(server.Post("/echo", [](httpserver::RequestContext& ctx) {
+        ctx.response.setStatus(httpserver::HttpStatus::kOk);
+        (void)ctx.response.setHeader("Content-Type", "application/octet-stream");
+        ctx.response.setBody(std::string(ctx.request.body()));
+    }));
+    ASSERT_TRUE(server.Get("/large256k", [](httpserver::RequestContext& ctx) {
+        ctx.response.setStatus(httpserver::HttpStatus::kOk);
+        (void)ctx.response.setHeader("Content-Type", "application/octet-stream");
+        ctx.response.setBody(std::string(256 * 1024, 'L'));
+    }));
+    ASSERT_TRUE(server.Get("/blob1m", [](httpserver::RequestContext& ctx) {
+        ctx.response.setStatus(httpserver::HttpStatus::kOk);
+        (void)ctx.response.setHeader("Content-Type", "application/octet-stream");
+        ctx.response.setBody(std::string(1024 * 1024, 'B'));
+    }));
+    ASSERT_TRUE(server.Get("/blob2m", [](httpserver::RequestContext& ctx) {
+        ctx.response.setStatus(httpserver::HttpStatus::kOk);
+        (void)ctx.response.setHeader("Content-Type", "application/octet-stream");
+        ctx.response.setBody(std::string(2 * 1024 * 1024, 'W'));
+    }));
+    ASSERT_TRUE(server.Get("/blob3m", [](httpserver::RequestContext& ctx) {
+        ctx.response.setStatus(httpserver::HttpStatus::kOk);
+        (void)ctx.response.setHeader("Content-Type", "application/octet-stream");
+        ctx.response.setBody(std::string(3 * 1024 * 1024, 'S'));
+    }));
 }
 
 httpserver::ServerConfig makeMultiLoopConfig(std::size_t ioThreads = 2) {
@@ -102,7 +92,7 @@ httpserver::ServerConfig makeMultiLoopConfig(std::size_t ioThreads = 2) {
 
 TEST(MultiLoopReactorTest, HandlesHighConcurrencyAcrossFourSubLoops) {
     httpserver::Server server(makeMultiLoopConfig(4));
-    server.setRequestHandler(testHandler);
+    registerMultiLoopRoutes(server);
     ASSERT_TRUE(server.start());
     const std::uint16_t port = server.boundPort();
     ASSERT_GT(port, 0);
@@ -268,7 +258,7 @@ TEST(MultiLoopReactorTest, RecoversFromRealEmfileExhaustionViaAcceptBackoff) {
     cfg.acceptBackoff = std::chrono::milliseconds(50);
 
     httpserver::Server server(cfg);
-    server.setRequestHandler(testHandler);
+    registerMultiLoopRoutes(server);
     ASSERT_TRUE(server.start());
     const std::uint16_t port = server.boundPort();
 
@@ -333,7 +323,7 @@ TEST(MultiLoopReactorTest, EnforcesHeaderBodyAndIdleTimeouts) {
     cfg.shutdownTimeout = std::chrono::milliseconds(200);
 
     httpserver::Server server(cfg);
-    server.setRequestHandler(testHandler);
+    registerMultiLoopRoutes(server);
     ASSERT_TRUE(server.start());
     const std::uint16_t port = server.boundPort();
 
@@ -385,7 +375,7 @@ TEST(MultiLoopReactorTest, WriteStallTimeoutFiresWithoutProgressAndSlidesOnRealS
     cfg.bodyTimeout = std::chrono::milliseconds(5000);
 
     httpserver::Server server(cfg);
-    server.setRequestHandler(testHandler);
+    registerMultiLoopRoutes(server);
     ASSERT_TRUE(server.start());
     const std::uint16_t port = server.boundPort();
 
@@ -455,7 +445,7 @@ TEST(MultiLoopReactorTest, DisconnectsSlowClientExceedingFourMiBOutboundHardCap)
     cfg.idleTimeout = std::chrono::milliseconds(5000);
 
     httpserver::Server server(cfg);
-    server.setRequestHandler(testHandler);
+    registerMultiLoopRoutes(server);
     ASSERT_TRUE(server.start());
 
     ScopedFd client(connectLoopback(server.boundPort(), 4096));
@@ -482,7 +472,7 @@ TEST(MultiLoopReactorTest, AllowsProgressPastReadHighWaterMarkAndEnforcesAppInpu
     // 1. Body larger than 256 KiB readHighWaterMark must never deadlock.
     {
         httpserver::Server server(makeMultiLoopConfig(2));
-        server.setRequestHandler(testHandler);
+        registerMultiLoopRoutes(server);
         ASSERT_TRUE(server.start());
 
         ScopedFd client(connectLoopback(server.boundPort()));
@@ -519,7 +509,7 @@ TEST(MultiLoopReactorTest, AllowsProgressPastReadHighWaterMarkAndEnforcesAppInpu
         cfg.perRoundReadBudget = 65536;
 
         httpserver::Server server(cfg);
-        server.setRequestHandler(testHandler);
+        registerMultiLoopRoutes(server);
         ASSERT_TRUE(server.start());
 
         ScopedFd client(connectLoopback(server.boundPort()));
@@ -553,7 +543,7 @@ TEST(MultiLoopReactorTest, HandlesHalfCloseFatalRstAndRfc9112GracefulCloseDiscar
     cfg.idleTimeout = std::chrono::milliseconds(5000);
 
     httpserver::Server server(cfg);
-    server.setRequestHandler(testHandler);
+    registerMultiLoopRoutes(server);
     ASSERT_TRUE(server.start());
     const std::uint16_t port = server.boundPort();
 

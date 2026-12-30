@@ -1,6 +1,8 @@
 #pragma once
 
+#include "httpserver/middleware/middleware.h"
 #include "httpserver/net/types.h"
+#include "httpserver/router/router.h"
 #include "httpserver/transport/tls_context.h"
 #include "net/connection.h"
 #include "net/epoll_poller.h"
@@ -35,7 +37,8 @@ public:
 
     EventLoop(LoopRole role,
               ServerConfig config,
-              RequestHandler requestHandler,
+              const Router& router,
+              const MiddlewareChain& middlewareChain,
               std::shared_ptr<SharedServerState> sharedState,
               std::shared_ptr<const TlsContext> tlsContext = nullptr,
               std::vector<EventLoop*> subLoops = {});
@@ -85,7 +88,8 @@ private:
 
     LoopRole role_;
     ServerConfig config_;
-    RequestHandler requestHandler_;
+    const Router& router_;
+    const MiddlewareChain& middlewareChain_;
     std::shared_ptr<SharedServerState> sharedState_;
     std::shared_ptr<const TlsContext> tlsContext_;
     std::vector<EventLoop*> subLoops_;

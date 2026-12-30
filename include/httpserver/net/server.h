@@ -1,12 +1,16 @@
 #pragma once
 
+#include "httpserver/middleware/middleware.h"
 #include "httpserver/net/types.h"
+#include "httpserver/router/router.h"
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -27,10 +31,47 @@ public:
     Server(Server&&) = delete;
     Server& operator=(Server&&) = delete;
 
-    void setRequestHandler(RequestHandler handler);
+    // Route registration (must happen before start(); rejected after freeze).
+    [[nodiscard]] bool addRoute(HttpMethod method,
+                                std::string_view pattern,
+                                Handler handler,
+                                ExecMode execMode = ExecMode::kIoLoop,
+                                std::string* errorOut = nullptr);
+    [[nodiscard]] bool Get(std::string_view pattern,
+                           Handler handler,
+                           ExecMode execMode = ExecMode::kIoLoop,
+                           std::string* errorOut = nullptr);
+    [[nodiscard]] bool Head(std::string_view pattern,
+                            Handler handler,
+                            ExecMode execMode = ExecMode::kIoLoop,
+                            std::string* errorOut = nullptr);
+    [[nodiscard]] bool Post(std::string_view pattern,
+                            Handler handler,
+                            ExecMode execMode = ExecMode::kIoLoop,
+                            std::string* errorOut = nullptr);
+    [[nodiscard]] bool Put(std::string_view pattern,
+                           Handler handler,
+                           ExecMode execMode = ExecMode::kIoLoop,
+                           std::string* errorOut = nullptr);
+    [[nodiscard]] bool Delete(std::string_view pattern,
+                              Handler handler,
+                              ExecMode execMode = ExecMode::kIoLoop,
+                              std::string* errorOut = nullptr);
+    [[nodiscard]] bool Options(std::string_view pattern,
+                               Handler handler,
+                               ExecMode execMode = ExecMode::kIoLoop,
+                               std::string* errorOut = nullptr);
+    [[nodiscard]] bool Patch(std::string_view pattern,
+                             Handler handler,
+                             ExecMode execMode = ExecMode::kIoLoop,
+                             std::string* errorOut = nullptr);
 
-    // Binds synchronously so boundPort() is immediately valid upon returning true.
-    // Fails fast on invalid config invariants or RLIMIT_NOFILE exhaustion.
+    // Global onion middleware registration (must happen before start()).
+    [[nodiscard]] bool use(std::shared_ptr<Middleware> middleware);
+    [[nodiscard]] bool use(MiddlewareFn fn);
+
+    // Freezes router & middleware chain, validates config invariants, and binds synchronously
+    // so boundPort() is immediately valid upon returning true.
     [[nodiscard]] bool start();
 
     // Thread-safe, idempotent, asynchronous graceful stop.
@@ -46,7 +87,8 @@ private:
     bool validateConfig() const noexcept;
 
     ServerConfig config_;
-    RequestHandler requestHandler_;
+    Router router_;
+    MiddlewareChain middlewareChain_;
     std::shared_ptr<detail::SharedServerState> sharedState_;
     std::unique_ptr<detail::EventLoop> mainLoop_;
     std::vector<std::unique_ptr<detail::EventLoop>> subLoops_;

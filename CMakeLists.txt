@@ -45,7 +45,11 @@ set(HTTPSERVER_CORE_SOURCES
     src/http/http_types.cpp
     src/http/http_response.cpp
     src/http/http_parser.cpp
+    src/http/request_context.cpp
     src/http/url_codec.cpp
+    src/router/router.cpp
+    src/middleware/middleware_chain.cpp
+    src/middleware/cors_middleware.cpp
     src/transport/plain_transport.cpp
     src/transport/tls_context.cpp
     src/transport/tls_transport.cpp

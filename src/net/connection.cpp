@@ -1,6 +1,7 @@
 #include "net/connection.h"
 
 #include "httpserver/http/http_response.h"
+#include "httpserver/http/request_context.h"
 #include "net/epoll_poller.h"
 #include "net/event_loop.h"
 #include "net/socket_ops.h"
@@ -26,14 +27,16 @@ Connection::Connection(EventLoop& loop,
                        std::unique_ptr<Transport> transport,
                        std::uint32_t initialEvents,
                        const ServerConfig& config,
-                       const RequestHandler& requestHandler)
+                       const Router& router,
+                       const MiddlewareChain& middlewareChain)
     : loop_(loop),
       id_(id),
       fd_(std::move(fd)),
       transport_(std::move(transport)),
       epollEvents_(initialEvents),
       parser_(config.parserLimits),
-      requestHandler_(requestHandler),
+      router_(router),
+      middlewareChain_(middlewareChain),
       perRoundReadBudget_(config.perRoundReadBudget),
       perRoundWriteBudget_(config.perRoundWriteBudget),
       roundWriteBudgetRemaining_(config.perRoundWriteBudget),
@@ -281,23 +284,60 @@ void Connection::processAppInput(bool peerClosed) {
         parser_.reset();
         lastParseStatus_ = ParseStatus::kNeedMoreData;
 
-        HttpResponse resp;
-        if (requestHandler_) {
-            requestHandler_(req, resp);
-        } else {
-            resp.setStatus(HttpStatus::kNotFound);
-            resp.setBody("Not Found");
+        RequestContext ctx(std::move(req));
+        ctx.bindCancellationFlag(&closed_);
+
+        RouteMatch match = router_.match(reqMethod, ctx.request.rawPath());
+        Handler fallbackHandler;
+        const Handler* terminalHandler = nullptr;
+
+        switch (match.kind) {
+            case MatchKind::kMatched:
+                ctx.params = std::move(match.params);
+                terminalHandler = &match.endpoint->handler;
+                break;
+            case MatchKind::kOptionsAsterisk:
+                fallbackHandler = [allow = std::move(match.allowHeader)](RequestContext& c) {
+                    c.response.setStatus(HttpStatus::kNoContent);
+                    (void)c.response.setHeader("Allow", allow);
+                };
+                terminalHandler = &fallbackHandler;
+                break;
+            case MatchKind::kMethodNotAllowed:
+                fallbackHandler = [allow = std::move(match.allowHeader)](RequestContext& c) {
+                    c.response.setStatus(HttpStatus::kMethodNotAllowed);
+                    (void)c.response.setHeader("Allow", allow);
+                    c.response.setBody(std::string(defaultReasonPhrase(HttpStatus::kMethodNotAllowed)));
+                };
+                terminalHandler = &fallbackHandler;
+                break;
+            case MatchKind::kBadRequest:
+                fallbackHandler = [](RequestContext& c) {
+                    c.response.setStatus(HttpStatus::kBadRequest);
+                    c.response.setBody(std::string(defaultReasonPhrase(HttpStatus::kBadRequest)));
+                };
+                terminalHandler = &fallbackHandler;
+                break;
+            case MatchKind::kNotFound:
+                fallbackHandler = [](RequestContext& c) {
+                    c.response.setStatus(HttpStatus::kNotFound);
+                    c.response.setBody(std::string(defaultReasonPhrase(HttpStatus::kNotFound)));
+                };
+                terminalHandler = &fallbackHandler;
+                break;
         }
 
+        middlewareChain_.execute(ctx, *terminalHandler);
+
         if (peerClosed || loop_.isDraining()) {
-            resp.setCloseConnection(true);
+            ctx.response.setCloseConnection(true);
         }
 
         const bool shouldClose =
-            peerClosed || !reqKeepAlive || resp.closeConnection() || loop_.isDraining();
+            peerClosed || !reqKeepAlive || ctx.response.closeConnection() || loop_.isDraining();
 
         Buffer serialized;
-        resp.serializeTo(serialized, reqMethod, !shouldClose);
+        ctx.response.serializeTo(serialized, reqMethod, !shouldClose);
         send(serialized.readableView());
         if (closed_) {
             return;

@@ -1,0 +1,282 @@
+#include "httpserver/http/request_context.h"
+#include "httpserver/router/router.h"
+
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <memory>
+#include <string>
+
+namespace {
+
+using httpserver::Attributes;
+using httpserver::ExecMode;
+using httpserver::Handler;
+using httpserver::HttpMethod;
+using httpserver::HttpStatus;
+using httpserver::MatchKind;
+using httpserver::RequestContext;
+using httpserver::RouteMatch;
+using httpserver::RouteParams;
+using httpserver::Router;
+
+Handler tagHandler(std::string tag) {
+    return [tag = std::move(tag)](RequestContext& ctx) {
+        ctx.response.setStatus(HttpStatus::kOk);
+        ctx.response.setBody(tag);
+    };
+}
+
+std::string invokeMatched(const RouteMatch& m) {
+    EXPECT_EQ(m.kind, MatchKind::kMatched);
+    EXPECT_NE(m.endpoint, nullptr);
+    if (m.endpoint == nullptr || !m.endpoint->handler) {
+        return {};
+    }
+    RequestContext ctx;
+    ctx.params = m.params;
+    m.endpoint->handler(ctx);
+    return std::string(ctx.response.body());
+}
+
+TEST(RouterTest, RequestContextParamsAttributesAndCancellationBinding) {
+    RouteParams params;
+    EXPECT_TRUE(params.empty());
+    params.set("id", "42");
+    params.set("id", "99");
+    EXPECT_EQ(params.size(), 1U);
+    EXPECT_TRUE(params.has("id"));
+    EXPECT_EQ(params.get("id"), "99");
+    EXPECT_FALSE(params.has("missing"));
+    params.clear();
+    EXPECT_TRUE(params.empty());
+
+    Attributes attrs;
+    EXPECT_TRUE(attrs.empty());
+    attrs.set("trace", "abc");
+    attrs.set("user", "alice");
+    attrs.set("trace", "xyz");
+    EXPECT_EQ(attrs.size(), 2U);
+    EXPECT_EQ(attrs.get("trace"), "xyz");
+    attrs.remove("user");
+    EXPECT_FALSE(attrs.has("user"));
+    attrs.clear();
+    EXPECT_TRUE(attrs.empty());
+
+    RequestContext ctx;
+    EXPECT_FALSE(ctx.isCancelled());
+
+    bool localClosed = false;
+    ctx.bindCancellationFlag(&localClosed);
+    EXPECT_FALSE(ctx.isCancelled());
+    localClosed = true;
+    EXPECT_TRUE(ctx.isCancelled());
+
+    auto token = std::make_shared<std::atomic<bool>>(false);
+    ctx.bindCancellationToken(token);
+    // Rebinding to atomic token clears local pointer so changing localClosed has no effect.
+    EXPECT_FALSE(ctx.isCancelled());
+    localClosed = false;
+    token->store(true, std::memory_order_release);
+    EXPECT_TRUE(ctx.isCancelled());
+}
+
+TEST(RouterTest, EnforcesStaticOverParamOverWildcardPrecedence) {
+    Router router;
+    ASSERT_TRUE(router.Get("/users/me", tagHandler("static-me")));
+    ASSERT_TRUE(router.Get("/users/:id", tagHandler("param-id")));
+    ASSERT_TRUE(router.Get("/users/*rest", tagHandler("wildcard-rest")));
+    router.freeze();
+
+    EXPECT_EQ(invokeMatched(router.match(HttpMethod::kGet, "/users/me")), "static-me");
+
+    const RouteMatch paramMatch = router.match(HttpMethod::kGet, "/users/alice");
+    EXPECT_EQ(invokeMatched(paramMatch), "param-id");
+    EXPECT_EQ(paramMatch.params.get("id"), "alice");
+
+    const RouteMatch wildMatch = router.match(HttpMethod::kGet, "/users/a/b/c");
+    EXPECT_EQ(invokeMatched(wildMatch), "wildcard-rest");
+    EXPECT_EQ(wildMatch.params.get("rest"), "a/b/c");
+}
+
+TEST(RouterTest, RejectsInvalidAndConflictingRegistrationsWithoutMutatingTrie) {
+    Router router;
+    std::string err;
+
+    EXPECT_FALSE(router.addRoute(HttpMethod::kUnknown, "/a", tagHandler("x"), ExecMode::kIoLoop, &err));
+    EXPECT_FALSE(router.Get("", tagHandler("x"), ExecMode::kIoLoop, &err));
+    EXPECT_FALSE(router.Get("users", tagHandler("x"), ExecMode::kIoLoop, &err));
+    EXPECT_FALSE(router.Get("/users?q=1", tagHandler("x"), ExecMode::kIoLoop, &err));
+    EXPECT_FALSE(router.Get("/users#frag", tagHandler("x"), ExecMode::kIoLoop, &err));
+    EXPECT_FALSE(router.Get("/users", Handler{}, ExecMode::kIoLoop, &err));
+    EXPECT_FALSE(router.Get("/users/:", tagHandler("x"), ExecMode::kIoLoop, &err));
+    EXPECT_FALSE(router.Get("/users/*", tagHandler("x"), ExecMode::kIoLoop, &err));
+    EXPECT_FALSE(router.Get("/files/*filepath/extra", tagHandler("x"), ExecMode::kIoLoop, &err));
+    EXPECT_FALSE(router.Get("/a/:id/b/:id", tagHandler("x"), ExecMode::kIoLoop, &err));
+
+    ASSERT_TRUE(router.Get("/users/:id/posts", tagHandler("posts")));
+    // Duplicate (method, pattern).
+    EXPECT_FALSE(router.Get("/users/:id/posts", tagHandler("dup"), ExecMode::kIoLoop, &err));
+    // Same-level different parameter name.
+    EXPECT_FALSE(router.Get("/users/:uid/profile", tagHandler("conflict"), ExecMode::kIoLoop, &err));
+    // Failed registration must NOT have inserted orphan static node for /users/:id/profile.
+    EXPECT_EQ(router.match(HttpMethod::kGet, "/users/42/profile").kind, MatchKind::kNotFound);
+
+    ASSERT_TRUE(router.Get("/static/*filepath", tagHandler("static")));
+    EXPECT_FALSE(router.Get("/static/*path", tagHandler("conflict"), ExecMode::kIoLoop, &err));
+
+    router.freeze();
+    EXPECT_TRUE(router.isFrozen());
+    EXPECT_FALSE(router.Post("/after-freeze", tagHandler("late"), ExecMode::kIoLoop, &err));
+    EXPECT_EQ(router.match(HttpMethod::kPost, "/after-freeze").kind, MatchKind::kNotFound);
+}
+
+TEST(RouterTest, BacktracksThroughPureIntermediateNodesAndStopsAtTerminalNodesFor405) {
+    Router router;
+    // Case A: static intermediate node "me" has no registered method.
+    ASSERT_TRUE(router.Get("/users/me/settings", tagHandler("me-settings")));
+    ASSERT_TRUE(router.Get("/users/:id/profile", tagHandler("id-profile")));
+    ASSERT_TRUE(router.Post("/users/:id", tagHandler("post-id")));
+
+    // Case B: static terminal node "admin" HAS a registered GET method.
+    ASSERT_TRUE(router.Get("/users/admin", tagHandler("get-admin")));
+
+    // Case C: pure intermediate node before wildcard.
+    ASSERT_TRUE(router.Get("/assets/img/logo.png", tagHandler("logo")));
+    ASSERT_TRUE(router.Get("/assets/*filepath", tagHandler("asset-wild")));
+    router.freeze();
+
+    // /users/me/profile misses static "profile" under "me" -> backtracks to :id="me".
+    const RouteMatch m1 = router.match(HttpMethod::kGet, "/users/me/profile");
+    EXPECT_EQ(invokeMatched(m1), "id-profile");
+    EXPECT_EQ(m1.params.get("id"), "me");
+
+    // POST /users/me hits pure intermediate "me" (hasAnyMethod == false) -> backtracks to :id="me".
+    const RouteMatch m2 = router.match(HttpMethod::kPost, "/users/me");
+    EXPECT_EQ(invokeMatched(m2), "post-id");
+    EXPECT_EQ(m2.params.get("id"), "me");
+
+    // POST /users/admin hits terminal "admin" (hasAnyMethod == true) -> STOPS at 405 + Allow.
+    const RouteMatch m3 = router.match(HttpMethod::kPost, "/users/admin");
+    EXPECT_EQ(m3.kind, MatchKind::kMethodNotAllowed);
+    EXPECT_EQ(m3.allowHeader, "GET, HEAD");
+    EXPECT_EQ(m3.endpoint, nullptr);
+
+    // GET /assets/img misses static child -> backtracks to wildcard *filepath="img".
+    const RouteMatch m4 = router.match(HttpMethod::kGet, "/assets/img");
+    EXPECT_EQ(invokeMatched(m4), "asset-wild");
+    EXPECT_EQ(m4.params.get("filepath"), "img");
+}
+
+TEST(RouterTest, EnforcesExactTrailingSlashAndNonEmptyWildcard) {
+    Router router;
+    ASSERT_TRUE(router.Get("/", tagHandler("root")));
+    ASSERT_TRUE(router.Get("/users", tagHandler("users")));
+    ASSERT_TRUE(router.Get("/users/", tagHandler("users-slash")));
+    ASSERT_TRUE(router.Get("/items/:id", tagHandler("item")));
+    ASSERT_TRUE(router.Get("/static/*filepath", tagHandler("static")));
+    router.freeze();
+
+    EXPECT_EQ(invokeMatched(router.match(HttpMethod::kGet, "/")), "root");
+    EXPECT_EQ(invokeMatched(router.match(HttpMethod::kGet, "/users")), "users");
+    EXPECT_EQ(invokeMatched(router.match(HttpMethod::kGet, "/users/")), "users-slash");
+
+    // :param must never match an empty segment.
+    EXPECT_EQ(router.match(HttpMethod::kGet, "/items/").kind, MatchKind::kNotFound);
+
+    // *filepath must capture length >= 1.
+    EXPECT_EQ(router.match(HttpMethod::kGet, "/static").kind, MatchKind::kNotFound);
+    EXPECT_EQ(router.match(HttpMethod::kGet, "/static/").kind, MatchKind::kNotFound);
+
+    const RouteMatch single = router.match(HttpMethod::kGet, "/static/a.txt");
+    EXPECT_EQ(invokeMatched(single), "static");
+    EXPECT_EQ(single.params.get("filepath"), "a.txt");
+}
+
+TEST(RouterTest, DecodesParamOncePurePercentAndPassesWildcardVerbatim) {
+    Router router;
+    ASSERT_TRUE(router.Get("/items/:name", tagHandler("item")));
+    ASSERT_TRUE(router.Get("/static/*filepath", tagHandler("static")));
+    router.freeze();
+
+    // Pure percent-decoding on :name preserves '+' literally.
+    const RouteMatch ok = router.match(HttpMethod::kGet, "/items/a+b%20c%2Fd");
+    EXPECT_EQ(invokeMatched(ok), "item");
+    EXPECT_EQ(ok.params.get("name"), "a+b c/d");
+
+    // Invalid %XX, truncated %, and %00 on :name yield kBadRequest (400).
+    for (const char* bad : {"/items/%ZZ", "/items/%2", "/items/%00"}) {
+        const RouteMatch m = router.match(HttpMethod::kGet, bad);
+        EXPECT_EQ(m.kind, MatchKind::kBadRequest) << bad;
+        EXPECT_EQ(m.endpoint, nullptr) << bad;
+    }
+
+    // *filepath preserves percent-encoding and even invalid escapes verbatim for StaticFileHandler.
+    const RouteMatch w1 = router.match(HttpMethod::kGet, "/static/dir/a+b%20c.txt");
+    EXPECT_EQ(invokeMatched(w1), "static");
+    EXPECT_EQ(w1.params.get("filepath"), "dir/a+b%20c.txt");
+
+    const RouteMatch w2 = router.match(HttpMethod::kGet, "/static/%ZZ/%00");
+    EXPECT_EQ(invokeMatched(w2), "static");
+    EXPECT_EQ(w2.params.get("filepath"), "%ZZ/%00");
+}
+
+TEST(RouterTest, SupportsHeadFallbackExplicitOverrideAllowHeaderAndOptionsAsterisk) {
+    Router router;
+    ASSERT_TRUE(router.Get("/auto", tagHandler("auto-get")));
+    ASSERT_TRUE(router.Get("/override", tagHandler("override-get")));
+    ASSERT_TRUE(router.Head("/override", tagHandler("override-head")));
+    ASSERT_TRUE(router.Post("/only-post", tagHandler("only-post")));
+    ASSERT_TRUE(router.Put("/multi", tagHandler("put")));
+    ASSERT_TRUE(router.Delete("/multi", tagHandler("delete")));
+    ASSERT_TRUE(router.Patch("/multi", tagHandler("patch")));
+    ASSERT_TRUE(router.Options("/multi", tagHandler("options")));
+    // Register a root wildcard to verify OPTIONS * is handled BEFORE entering the trie.
+    ASSERT_TRUE(router.Get("/*filepath", tagHandler("root-wild")));
+    router.freeze();
+
+    // Implicit HEAD fallback to GET.
+    const RouteMatch hAuto = router.match(HttpMethod::kHead, "/auto");
+    EXPECT_EQ(invokeMatched(hAuto), "auto-get");
+    EXPECT_TRUE(hAuto.usedHeadFallback);
+
+    // Explicit HEAD overrides GET.
+    const RouteMatch hOverride = router.match(HttpMethod::kHead, "/override");
+    EXPECT_EQ(invokeMatched(hOverride), "override-head");
+    EXPECT_FALSE(hOverride.usedHeadFallback);
+
+    // Allow header includes implicit HEAD once (no duplicate).
+    const RouteMatch mAuto = router.match(HttpMethod::kPost, "/auto");
+    EXPECT_EQ(mAuto.kind, MatchKind::kMethodNotAllowed);
+    EXPECT_EQ(mAuto.allowHeader, "GET, HEAD");
+
+    const RouteMatch mOverride = router.match(HttpMethod::kPost, "/override");
+    EXPECT_EQ(mOverride.kind, MatchKind::kMethodNotAllowed);
+    EXPECT_EQ(mOverride.allowHeader, "GET, HEAD");
+
+    // POST-only route excludes HEAD from Allow.
+    const RouteMatch mPost = router.match(HttpMethod::kHead, "/only-post");
+    EXPECT_EQ(mPost.kind, MatchKind::kMethodNotAllowed);
+    EXPECT_EQ(mPost.allowHeader, "POST");
+
+    // Multi-method canonical ordering.
+    const RouteMatch mMulti = router.match(HttpMethod::kGet, "/multi");
+    EXPECT_EQ(mMulti.kind, MatchKind::kMethodNotAllowed);
+    EXPECT_EQ(mMulti.allowHeader, "PUT, DELETE, OPTIONS, PATCH");
+
+    // OPTIONS * handled before trie.
+    const RouteMatch optStar = router.match(HttpMethod::kOptions, "*");
+    EXPECT_EQ(optStar.kind, MatchKind::kOptionsAsterisk);
+    EXPECT_EQ(optStar.allowHeader, "GET, HEAD, POST, PUT, DELETE, OPTIONS, PATCH");
+}
+
+TEST(RouterTest, TracksWorkerPoolRoutes) {
+    Router router;
+    EXPECT_FALSE(router.hasWorkerPoolRoutes());
+    ASSERT_TRUE(router.Get("/fast", tagHandler("fast"), ExecMode::kIoLoop));
+    EXPECT_FALSE(router.hasWorkerPoolRoutes());
+    ASSERT_TRUE(router.Get("/slow", tagHandler("slow"), ExecMode::kWorkerPool));
+    EXPECT_TRUE(router.hasWorkerPoolRoutes());
+}
+
+} // namespace

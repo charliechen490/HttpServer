@@ -8,7 +8,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <optional>
 #include <string>
 
@@ -26,6 +25,7 @@ struct ServerConfig {
     std::string host = "127.0.0.1";
     std::uint16_t port = 0;
     std::size_t ioThreads = 0;
+    std::size_t workerThreads = 0;
     int listenBacklog = 1024;
     std::size_t maxConnections = 10000;
     std::size_t reservedFds = 64;
@@ -47,7 +47,5 @@ struct ServerConfig {
     HttpParserLimits parserLimits{};
     std::optional<TlsConfig> tls;
 };
-
-using RequestHandler = std::function<void(const HttpRequest&, HttpResponse&)>;
 
 } // namespace httpserver

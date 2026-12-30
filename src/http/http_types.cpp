@@ -10,7 +10,7 @@ struct MethodMapping {
     std::string_view name;
 };
 
-constexpr std::array<MethodMapping, 7> kMethodTable{{
+constexpr std::array<MethodMapping, kHttpMethodCount> kMethodTable{{
     {HttpMethod::kGet, "GET"},
     {HttpMethod::kHead, "HEAD"},
     {HttpMethod::kPost, "POST"},
@@ -19,6 +19,9 @@ constexpr std::array<MethodMapping, 7> kMethodTable{{
     {HttpMethod::kOptions, "OPTIONS"},
     {HttpMethod::kPatch, "PATCH"},
 }};
+
+constexpr std::string_view kAllSupportedMethodsAllowHeader =
+    "GET, HEAD, POST, PUT, DELETE, OPTIONS, PATCH";
 
 } // namespace
 
@@ -38,6 +41,26 @@ std::string_view httpMethodToString(HttpMethod method) noexcept {
         }
     }
     return "UNKNOWN";
+}
+
+std::optional<std::size_t> httpMethodIndex(HttpMethod method) noexcept {
+    for (std::size_t i = 0; i < kMethodTable.size(); ++i) {
+        if (kMethodTable[i].method == method) {
+            return i;
+        }
+    }
+    return std::nullopt;
+}
+
+HttpMethod httpMethodFromIndex(std::size_t index) noexcept {
+    if (index >= kMethodTable.size()) {
+        return HttpMethod::kUnknown;
+    }
+    return kMethodTable[index].method;
+}
+
+std::string_view allSupportedMethodsAllowHeader() noexcept {
+    return kAllSupportedMethodsAllowHeader;
 }
 
 std::string_view httpVersionToString(HttpVersion version) noexcept {
