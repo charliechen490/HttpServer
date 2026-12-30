@@ -50,6 +50,10 @@ set(HTTPSERVER_CORE_SOURCES
     src/router/router.cpp
     src/middleware/middleware_chain.cpp
     src/middleware/cors_middleware.cpp
+    src/middleware/access_log_middleware.cpp
+    src/log/async_logger.cpp
+    src/metrics/metrics.cpp
+    src/metrics/metrics_handler.cpp
     src/transport/plain_transport.cpp
     src/transport/tls_context.cpp
     src/transport/tls_transport.cpp

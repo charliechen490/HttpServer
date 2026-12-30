@@ -1,5 +1,7 @@
 #include "httpserver/net/server.h"
 
+#include "httpserver/build_info.h"
+#include "httpserver/log/async_logger.h"
 #include "httpserver/transport/tls_context.h"
 #include "net/event_loop.h"
 #include "net/shared_server_state.h"
@@ -12,7 +14,7 @@ namespace httpserver {
 
 Server::Server(ServerConfig config)
     : config_(std::move(config)),
-      sharedState_(std::make_shared<detail::SharedServerState>()) {}
+      sharedState_(std::make_shared<detail::SharedServerState>(config_.ioThreads + 1)) {}
 
 Server::~Server() {
     stop();
@@ -175,7 +177,13 @@ bool Server::start() {
 
     for (std::size_t i = 0; i < config_.ioThreads; ++i) {
         auto sub = std::make_unique<detail::EventLoop>(
-            detail::LoopRole::kSub, config_, router_, middlewareChain_, sharedState_, tlsContext);
+            detail::LoopRole::kSub,
+            config_,
+            router_,
+            middlewareChain_,
+            sharedState_,
+            sharedState_->loopMetrics[1 + i],
+            tlsContext);
         std::uint16_t ignoredPort = 0;
         if (!sub->init(ignoredPort)) {
             return false;
@@ -190,6 +198,7 @@ bool Server::start() {
         router_,
         middlewareChain_,
         sharedState_,
+        sharedState_->loopMetrics[0],
         tlsContext,
         std::move(subLoopPtrs));
     std::uint16_t port = 0;
@@ -206,6 +215,7 @@ bool Server::start() {
 
     subLoops_ = std::move(subLoops);
     mainLoop_ = std::move(mainLoop);
+    sharedState_->markStarted(detail::SharedServerState::Clock::now());
     boundPort_.store(port, std::memory_order_release);
     stopRequested_.store(false, std::memory_order_release);
     started_.store(true, std::memory_order_release);
@@ -217,6 +227,22 @@ bool Server::start() {
     }
     detail::EventLoop* mainPtr = mainLoop_.get();
     mainThread_ = std::thread([mainPtr]() { mainPtr->run(); });
+
+    if (config_.logger) {
+        std::string startupMsg = "server started | ";
+        startupMsg.append(formatBuildInfo());
+        startupMsg.append(" | listen=");
+        startupMsg.append(config_.host);
+        startupMsg.push_back(':');
+        startupMsg.append(std::to_string(port));
+        startupMsg.append(" | ioThreads=");
+        startupMsg.append(std::to_string(config_.ioThreads));
+        startupMsg.append(" | workerThreads=");
+        startupMsg.append(std::to_string(config_.workerThreads));
+        startupMsg.append(" | tls=");
+        startupMsg.append(config_.tls.has_value() ? "on" : "off");
+        config_.logger->info(startupMsg);
+    }
     return true;
 }
 
@@ -251,7 +277,42 @@ void Server::wait() {
 }
 
 std::size_t Server::activeConnections() const noexcept {
-    return sharedState_->activeConnections.load(std::memory_order_acquire);
+    return sharedState_->activeConnections.value.load(std::memory_order_acquire);
+}
+
+MetricsSnapshot Server::metricsSnapshot() const noexcept {
+    MetricsSnapshot snap;
+    for (std::size_t i = 0; i < sharedState_->loopCount; ++i) {
+        const detail::LoopMetrics& lm = sharedState_->loopMetrics[i];
+        snap.totalRequests += lm.totalRequests.load();
+        snap.totalBytesIn += lm.totalBytesIn.load();
+        snap.totalBytesOut += lm.totalBytesOut.load();
+        snap.status2xx += lm.status2xx.load();
+        snap.status3xx += lm.status3xx.load();
+        snap.status4xx += lm.status4xx.load();
+        snap.status5xx += lm.status5xx.load();
+        snap.handshakeTimeouts += lm.handshakeTimeouts.load();
+        snap.headerTimeouts += lm.headerTimeouts.load();
+        snap.bodyTimeouts += lm.bodyTimeouts.load();
+        snap.idleTimeouts += lm.idleTimeouts.load();
+        snap.writeStallTimeouts += lm.writeStallTimeouts.load();
+        snap.workerTimeouts += lm.workerTimeouts.load();
+        snap.rejected503 += lm.rejected503.load();
+        snap.emfileBackoffs += lm.emfileBackoffs.load();
+    }
+
+    snap.activeConnections = static_cast<std::uint64_t>(
+        sharedState_->activeConnections.value.load(std::memory_order_acquire));
+    snap.outstandingWorkerTasks = static_cast<std::uint64_t>(
+        sharedState_->outstandingWorkerTasks.value.load(std::memory_order_acquire));
+    snap.activeSessions = static_cast<std::uint64_t>(
+        sharedState_->activeSessions.value.load(std::memory_order_acquire));
+    snap.totalDroppedLogs =
+        config_.logger
+            ? config_.logger->totalDroppedLogs()
+            : sharedState_->totalDroppedLogs.value.load(std::memory_order_relaxed);
+    snap.uptimeMs = sharedState_->uptimeMs(detail::SharedServerState::Clock::now());
+    return snap;
 }
 
 } // namespace httpserver

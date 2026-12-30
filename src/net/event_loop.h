@@ -40,6 +40,7 @@ public:
               const Router& router,
               const MiddlewareChain& middlewareChain,
               std::shared_ptr<SharedServerState> sharedState,
+              LoopMetrics& loopMetrics,
               std::shared_ptr<const TlsContext> tlsContext = nullptr,
               std::vector<EventLoop*> subLoops = {});
     ~EventLoop() = default;
@@ -91,6 +92,7 @@ private:
     const Router& router_;
     const MiddlewareChain& middlewareChain_;
     std::shared_ptr<SharedServerState> sharedState_;
+    LoopMetrics& loopMetrics_;
     std::shared_ptr<const TlsContext> tlsContext_;
     std::vector<EventLoop*> subLoops_;
 

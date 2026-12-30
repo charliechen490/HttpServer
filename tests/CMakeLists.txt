@@ -31,6 +31,8 @@ set(HTTPSERVER_UNIT_TEST_SOURCES
     unit/http_compliance_test.cpp
     unit/router_test.cpp
     unit/middleware_cors_test.cpp
+    unit/async_logger_test.cpp
+    unit/access_log_and_metrics_test.cpp
     unit/plain_transport_test.cpp
     unit/tls_transport_test.cpp
 )
@@ -64,6 +66,7 @@ set(HTTPSERVER_INTEGRATION_TEST_SOURCES
     integration/https_tls_test.cpp
     integration/http11_compliance_test.cpp
     integration/router_middleware_cors_test.cpp
+    integration/observability_integration_test.cpp
 )
 
 add_executable(httpserver_integration_tests ${HTTPSERVER_INTEGRATION_TEST_SOURCES})

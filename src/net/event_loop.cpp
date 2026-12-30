@@ -14,6 +14,7 @@ EventLoop::EventLoop(LoopRole role,
                      const Router& router,
                      const MiddlewareChain& middlewareChain,
                      std::shared_ptr<SharedServerState> sharedState,
+                     LoopMetrics& loopMetrics,
                      std::shared_ptr<const TlsContext> tlsContext,
                      std::vector<EventLoop*> subLoops)
     : role_(role),
@@ -21,6 +22,7 @@ EventLoop::EventLoop(LoopRole role,
       router_(router),
       middlewareChain_(middlewareChain),
       sharedState_(std::move(sharedState)),
+      loopMetrics_(loopMetrics),
       tlsContext_(std::move(tlsContext)),
       subLoops_(std::move(subLoops)) {}
 
@@ -196,7 +198,7 @@ void EventLoop::closeConnection(ConnId id) {
     // 4. Close socket file descriptor, then release the connection quota slot
     // so Main Loop never observes a freed slot while the old fd is still open.
     conn->markClosedAndCloseFd();
-    sharedState_->activeConnections.fetch_sub(1, std::memory_order_acq_rel);
+    sharedState_->activeConnections.value.fetch_sub(1, std::memory_order_acq_rel);
 }
 
 void EventLoop::handleAccept() {
@@ -215,6 +217,7 @@ void EventLoop::handleAccept() {
                 continue;
             }
             if (err == EMFILE || err == ENFILE) {
+                loopMetrics_.emfileBackoffs.inc();
                 // Pause listenFd EPOLLIN and retry after acceptBackoff timer.
                 (void)poller_.remove(listenFd_.get());
                 listenPaused_ = true;
@@ -229,13 +232,14 @@ void EventLoop::handleAccept() {
             break;
         }
 
-        const std::size_t current = sharedState_->activeConnections.load(std::memory_order_acquire);
+        const std::size_t current =
+            sharedState_->activeConnections.value.load(std::memory_order_acquire);
         if (current >= config_.maxConnections) {
             // clientFd closes automatically on scope exit.
             continue;
         }
 
-        sharedState_->activeConnections.fetch_add(1, std::memory_order_acq_rel);
+        sharedState_->activeConnections.value.fetch_add(1, std::memory_order_acq_rel);
         const ConnId connId = nextConnId_++;
         PendingConnection pending(connId, std::move(clientFd), sharedState_);
 
@@ -296,7 +300,8 @@ void EventLoop::adoptConnection(PendingConnection pending) {
         kInitialEvents,
         config_,
         router_,
-        middlewareChain_);
+        middlewareChain_,
+        loopMetrics_);
     connections_.emplace(connId, conn);
     conn->start();
 }

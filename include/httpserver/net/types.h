@@ -8,10 +8,13 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 
 namespace httpserver {
+
+class AsyncLogger;
 
 using ConnId = std::uint64_t;
 
@@ -46,6 +49,7 @@ struct ServerConfig {
     std::chrono::milliseconds writeStallTimeout{15000};
     HttpParserLimits parserLimits{};
     std::optional<TlsConfig> tls;
+    std::shared_ptr<AsyncLogger> logger;
 };
 
 } // namespace httpserver

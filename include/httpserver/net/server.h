@@ -1,5 +1,6 @@
 #pragma once
 
+#include "httpserver/metrics/metrics.h"
 #include "httpserver/middleware/middleware.h"
 #include "httpserver/net/types.h"
 #include "httpserver/router/router.h"
@@ -82,6 +83,7 @@ public:
 
     std::uint16_t boundPort() const noexcept { return boundPort_.load(std::memory_order_acquire); }
     std::size_t activeConnections() const noexcept;
+    MetricsSnapshot metricsSnapshot() const noexcept;
 
 private:
     bool validateConfig() const noexcept;

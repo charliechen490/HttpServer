@@ -1,6 +1,7 @@
 #pragma once
 
 #include "httpserver/net/types.h"
+#include "metrics/loop_metrics.h"
 #include "net/unique_fd.h"
 
 #include <atomic>
@@ -16,9 +17,22 @@ namespace httpserver::detail {
 struct SharedServerState {
     using Clock = std::chrono::steady_clock;
 
-    std::atomic<std::size_t> activeConnections{0};
+    explicit SharedServerState(std::size_t totalLoops)
+        : loopCount(totalLoops),
+          loopMetrics(std::make_unique<LoopMetrics[]>(totalLoops)) {}
+
+    const std::size_t loopCount = 0;
+    // Fixed-length cache-line-aligned per-Loop slots allocated once before Server::start().
+    std::unique_ptr<LoopMetrics[]> loopMetrics;
+
+    AlignedAtomic<std::size_t> activeConnections;
+    AlignedAtomic<std::size_t> outstandingWorkerTasks;
+    AlignedAtomic<std::size_t> activeSessions;
+    AlignedAtomic<std::uint64_t> totalDroppedLogs;
+
     std::atomic<bool> draining{false};
     std::atomic<std::int64_t> drainDeadlineNs{0};
+    std::atomic<std::int64_t> startedAtNs{0};
 
     void publishDrain(Clock::time_point deadline) noexcept {
         const auto ns =
@@ -37,10 +51,36 @@ struct SharedServerState {
         return Clock::time_point(std::chrono::nanoseconds(ns));
     }
 
+    void markStarted(Clock::time_point now) noexcept {
+        const auto ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+        startedAtNs.store(ns, std::memory_order_release);
+    }
+
+    std::uint64_t uptimeMs(Clock::time_point now) const noexcept {
+        const std::int64_t startNs = startedAtNs.load(std::memory_order_acquire);
+        if (startNs <= 0) {
+            return 0;
+        }
+        const auto nowNs =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+        if (nowNs <= startNs) {
+            return 0;
+        }
+        return static_cast<std::uint64_t>((nowNs - startNs) / 1'000'000);
+    }
+
     void resetForStart() noexcept {
-        activeConnections.store(0, std::memory_order_relaxed);
+        activeConnections.value.store(0, std::memory_order_relaxed);
+        outstandingWorkerTasks.value.store(0, std::memory_order_relaxed);
+        activeSessions.value.store(0, std::memory_order_relaxed);
+        totalDroppedLogs.value.store(0, std::memory_order_relaxed);
         draining.store(false, std::memory_order_relaxed);
         drainDeadlineNs.store(0, std::memory_order_relaxed);
+        startedAtNs.store(0, std::memory_order_relaxed);
+        for (std::size_t i = 0; i < loopCount; ++i) {
+            loopMetrics[i].reset();
+        }
     }
 };
 
@@ -83,7 +123,7 @@ public:
 private:
     void releaseSlot() noexcept {
         if (state_) {
-            state_->activeConnections.fetch_sub(1, std::memory_order_acq_rel);
+            state_->activeConnections.value.fetch_sub(1, std::memory_order_acq_rel);
             state_.reset();
         }
     }

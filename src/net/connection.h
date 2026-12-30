@@ -20,6 +20,7 @@
 namespace httpserver::detail {
 
 class EventLoop;
+struct LoopMetrics;
 
 // Exclusively owned by a single EventLoop. std::shared_ptr<Connection> lives
 // strictly inside EventLoop::connections_ and the active callback stack frame.
@@ -36,7 +37,8 @@ public:
                std::uint32_t initialEvents,
                const ServerConfig& config,
                const Router& router,
-               const MiddlewareChain& middlewareChain);
+               const MiddlewareChain& middlewareChain,
+               LoopMetrics& loopMetrics);
 
     ~Connection() = default;
 
@@ -126,6 +128,7 @@ private:
     HttpParser parser_;
     const Router& router_;
     const MiddlewareChain& middlewareChain_;
+    LoopMetrics& loopMetrics_;
 
     std::size_t perRoundReadBudget_ = 65536;
     std::size_t perRoundWriteBudget_ = 65536;

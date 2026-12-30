@@ -2,6 +2,7 @@
 
 #include "httpserver/http/http_response.h"
 #include "httpserver/http/request_context.h"
+#include "metrics/loop_metrics.h"
 #include "net/epoll_poller.h"
 #include "net/event_loop.h"
 #include "net/socket_ops.h"
@@ -28,7 +29,8 @@ Connection::Connection(EventLoop& loop,
                        std::uint32_t initialEvents,
                        const ServerConfig& config,
                        const Router& router,
-                       const MiddlewareChain& middlewareChain)
+                       const MiddlewareChain& middlewareChain,
+                       LoopMetrics& loopMetrics)
     : loop_(loop),
       id_(id),
       fd_(std::move(fd)),
@@ -37,6 +39,7 @@ Connection::Connection(EventLoop& loop,
       parser_(config.parserLimits),
       router_(router),
       middlewareChain_(middlewareChain),
+      loopMetrics_(loopMetrics),
       perRoundReadBudget_(config.perRoundReadBudget),
       perRoundWriteBudget_(config.perRoundWriteBudget),
       roundWriteBudgetRemaining_(config.perRoundWriteBudget),
@@ -162,6 +165,7 @@ void Connection::handleRead() {
         }
 
         remainingBudget -= res.bytesRead;
+        loopMetrics_.totalBytesIn.add(static_cast<std::uint64_t>(res.bytesRead));
         idleDeadline_.reset();
 
         const bool wasHandshakeDone = transport_->isHandshakeComplete();
@@ -328,6 +332,7 @@ void Connection::processAppInput(bool peerClosed) {
         }
 
         middlewareChain_.execute(ctx, *terminalHandler);
+        loopMetrics_.recordResponse(ctx.response.status());
 
         if (peerClosed || loop_.isDraining()) {
             ctx.response.setCloseConnection(true);
@@ -380,6 +385,7 @@ void Connection::handleClosingDiscard() {
                 return;
             }
             remaining -= res.bytesRead;
+            loopMetrics_.totalBytesIn.add(static_cast<std::uint64_t>(res.bytesRead));
             if (transport_->discardWireInput(wireInputBuffer_) == TransportStatus::kError) {
                 closeNow();
                 return;
@@ -404,6 +410,7 @@ void Connection::handleClosingDiscard() {
             return;
         }
         remaining -= static_cast<std::size_t>(n);
+        loopMetrics_.totalBytesIn.add(static_cast<std::uint64_t>(n));
     }
 }
 
@@ -551,6 +558,7 @@ std::size_t Connection::flushWireOutput(std::size_t budget) {
             wireOutputBuffer_.retrieve(sent);
             remaining -= sent;
             totalSent += sent;
+            loopMetrics_.totalBytesOut.add(static_cast<std::uint64_t>(sent));
             continue;
         }
         if (n < 0 && (err == EAGAIN || err == EWOULDBLOCK)) {
@@ -627,6 +635,7 @@ void Connection::sendErrorAndClose(HttpStatus status) {
     resp.setBody(std::string(defaultReasonPhrase(status)));
     Buffer serialized;
     resp.serializeTo(serialized, HttpMethod::kGet, false);
+    loopMetrics_.recordResponse(status);
     send(serialized.readableView());
     if (!closed_) {
         beginGracefulClose();
@@ -727,20 +736,29 @@ void Connection::onTimerExpired(Clock::time_point now) {
         return;
     }
     if (handshakeDeadline_ && now >= *handshakeDeadline_) {
+        loopMetrics_.handshakeTimeouts.inc();
         closeNow();
         return;
     }
     if (writeStallDeadline_ && now >= *writeStallDeadline_) {
+        loopMetrics_.writeStallTimeouts.inc();
         closeNow();
         return;
     }
-    if ((headerDeadline_ && now >= *headerDeadline_) ||
-        (bodyDeadline_ && now >= *bodyDeadline_)) {
+    if (headerDeadline_ && now >= *headerDeadline_) {
+        loopMetrics_.headerTimeouts.inc();
+        clearRequestDeadlines();
+        sendErrorAndClose(HttpStatus::kRequestTimeout);
+        return;
+    }
+    if (bodyDeadline_ && now >= *bodyDeadline_) {
+        loopMetrics_.bodyTimeouts.inc();
         clearRequestDeadlines();
         sendErrorAndClose(HttpStatus::kRequestTimeout);
         return;
     }
     if (idleDeadline_ && now >= *idleDeadline_) {
+        loopMetrics_.idleTimeouts.inc();
         closeNow();
         return;
     }
