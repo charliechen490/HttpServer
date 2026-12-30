@@ -342,6 +342,16 @@ bool Router::Patch(std::string_view pattern,
     return addRoute(HttpMethod::kPatch, pattern, std::move(handler), execMode, errorOut);
 }
 
+bool Router::freeze(std::size_t workerThreads, std::string* errorOut) {
+    if (hasWorkerPoolRoutes_ && workerThreads == 0) {
+        setError(errorOut,
+                 "cannot freeze router with WorkerPool routes when workerThreads == 0");
+        return false;
+    }
+    frozen_ = true;
+    return true;
+}
+
 RouteMatch Router::finalizeTerminal(const Node& node,
                                     std::size_t methodIdx,
                                     HttpMethod method,

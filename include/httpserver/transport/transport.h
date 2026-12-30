@@ -41,6 +41,7 @@ public:
     virtual bool peerCloseReceived() const noexcept = 0;
     virtual bool allowsWriteAfterPeerClose() const noexcept = 0;
     virtual bool needsWireInput() const noexcept = 0;
+    virtual bool needsWireInputForWrite() const noexcept { return false; }
     virtual bool needsOutboundContinuation() const noexcept = 0;
     virtual std::size_t pendingInboundBytes() const noexcept = 0;
     virtual std::size_t pendingOutboundBytes() const noexcept = 0;

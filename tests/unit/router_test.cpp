@@ -293,4 +293,26 @@ TEST(RouterTest, TracksWorkerPoolRoutes) {
     EXPECT_TRUE(router.hasWorkerPoolRoutes());
 }
 
+TEST(RouterTest, FreezeFailsFastWhenWorkerRoutesLackWorkerThreads) {
+    {
+        Router ioOnly;
+        ASSERT_TRUE(ioOnly.Get("/fast", tagHandler("fast"), ExecMode::kIoLoop));
+        std::string err;
+        EXPECT_TRUE(ioOnly.freeze(0, &err));
+        EXPECT_TRUE(ioOnly.isFrozen());
+        EXPECT_TRUE(err.empty());
+    }
+    {
+        Router withWorker;
+        ASSERT_TRUE(withWorker.Get("/slow", tagHandler("slow"), ExecMode::kWorkerPool));
+        std::string err;
+        EXPECT_FALSE(withWorker.freeze(0, &err));
+        EXPECT_FALSE(withWorker.isFrozen());
+        EXPECT_FALSE(err.empty());
+
+        EXPECT_TRUE(withWorker.freeze(2, &err));
+        EXPECT_TRUE(withWorker.isFrozen());
+    }
+}
+
 } // namespace

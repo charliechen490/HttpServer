@@ -29,6 +29,7 @@ struct ServerConfig {
     std::uint16_t port = 0;
     std::size_t ioThreads = 0;
     std::size_t workerThreads = 0;
+    std::size_t maxOutstandingTasks = 1024;
     int listenBacklog = 1024;
     std::size_t maxConnections = 10000;
     std::size_t reservedFds = 64;
@@ -47,6 +48,9 @@ struct ServerConfig {
     std::chrono::milliseconds idleTimeout{60000};
     std::chrono::milliseconds shutdownTimeout{5000};
     std::chrono::milliseconds writeStallTimeout{15000};
+    // End-to-end offload timeout from TrySubmit success until owning loop accepts result.
+    // 0 disables worker timeout.
+    std::chrono::milliseconds workerTimeout{30000};
     HttpParserLimits parserLimits{};
     std::optional<TlsConfig> tls;
     // Optional outermost RAII logger; metricsSnapshot().totalDroppedLogs reads from it.

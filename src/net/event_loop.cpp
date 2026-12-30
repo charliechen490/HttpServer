@@ -16,6 +16,7 @@ EventLoop::EventLoop(LoopRole role,
                      std::shared_ptr<SharedServerState> sharedState,
                      LoopMetrics& loopMetrics,
                      std::shared_ptr<const TlsContext> tlsContext,
+                     WorkerPool* workerPool,
                      std::vector<EventLoop*> subLoops)
     : role_(role),
       config_(std::move(config)),
@@ -24,7 +25,9 @@ EventLoop::EventLoop(LoopRole role,
       sharedState_(std::move(sharedState)),
       loopMetrics_(loopMetrics),
       tlsContext_(std::move(tlsContext)),
-      subLoops_(std::move(subLoops)) {}
+      workerPool_(workerPool),
+      subLoops_(std::move(subLoops)),
+      workersJoined_(workerPool_ == nullptr) {}
 
 bool EventLoop::init(std::uint16_t& outBoundPort) {
     outBoundPort = 0;
@@ -127,6 +130,15 @@ void EventLoop::requestStop() noexcept {
     postTask([this]() { beginDrain(); });
 }
 
+void EventLoop::requestFinalExit() noexcept {
+    postTask([this]() {
+        workersJoined_ = true;
+        if (draining_ && connectionsDrained_) {
+            exitLoop_ = true;
+        }
+    });
+}
+
 void EventLoop::postTask(Task task) noexcept {
     try {
         std::lock_guard<std::mutex> lock(pendingMutex_);
@@ -137,6 +149,20 @@ void EventLoop::postTask(Task task) noexcept {
         socket_ops::notifyEventFd(wakeupFd_.get());
     } catch (...) {
         // Best-effort noexcept wakeup path.
+    }
+}
+
+void EventLoop::postWorkerResult(WorkerResult&& result) noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(pendingMutex_);
+        if (!acceptingTasks_ || !wakeupFd_) {
+            // result destructs here, releasing Offload Quota slot.
+            return;
+        }
+        pendingWorkerResults_.push_back(std::move(result));
+        socket_ops::notifyEventFd(wakeupFd_.get());
+    } catch (...) {
+        // result destructs here, releasing Offload Quota slot.
     }
 }
 
@@ -301,7 +327,8 @@ void EventLoop::adoptConnection(PendingConnection pending) {
         config_,
         router_,
         middlewareChain_,
-        loopMetrics_);
+        loopMetrics_,
+        workerPool_);
     connections_.emplace(connId, conn);
     conn->start();
 }
@@ -311,13 +338,25 @@ void EventLoop::handleWakeup() {
     // and execute outside the lock (zero lost-wakeup protocol).
     socket_ops::drainEventFd(wakeupFd_.get());
 
+    std::vector<WorkerResult> workerResults;
     std::vector<Task> tasks;
     std::vector<PendingConnection> incoming;
     {
         std::lock_guard<std::mutex> lock(pendingMutex_);
+        workerResults.swap(pendingWorkerResults_);
         tasks.swap(pendingTasks_);
         incoming.swap(pendingConnections_);
     }
+
+    for (WorkerResult& result : workerResults) {
+        const auto it = connections_.find(result.connId);
+        if (it != connections_.end()) {
+            std::shared_ptr<Connection> conn = it->second;
+            conn->onWorkerResult(std::move(result));
+        }
+        // If connId is absent, result.quotaLease destructs and returns quota.
+    }
+    workerResults.clear();
 
     for (Task& task : tasks) {
         task();
@@ -334,13 +373,19 @@ void EventLoop::beginDrain() {
     draining_ = true;
     drainDeadline_ = Clock::now() + config_.drainTimeout;
     sharedState_->publishDrain(drainDeadline_);
+    if (workerPool_ != nullptr) {
+        workerPool_->beginDrain(drainDeadline_);
+    }
     removeAndCloseListenFd();
 
     if (!subLoops_.empty()) {
         for (EventLoop* sub : subLoops_) {
             sub->postTask([sub]() { sub->onDrainRequested(); });
         }
-        exitLoop_ = true;
+        connectionsDrained_ = true;
+        if (workersJoined_) {
+            exitLoop_ = true;
+        }
         return;
     }
 
@@ -416,12 +461,15 @@ void EventLoop::processExpiredTimers(Clock::time_point now) {
 }
 
 void EventLoop::checkDrainProgress(Clock::time_point now) {
-    if (now >= drainDeadline_) {
-        closeAllRemainingConnections();
-        exitLoop_ = true;
-        return;
+    if (!connectionsDrained_) {
+        if (now >= drainDeadline_) {
+            closeAllRemainingConnections();
+            connectionsDrained_ = true;
+        } else if (connections_.empty()) {
+            connectionsDrained_ = true;
+        }
     }
-    if (connections_.empty()) {
+    if (connectionsDrained_ && workersJoined_) {
         exitLoop_ = true;
     }
 }
@@ -443,7 +491,7 @@ int EventLoop::computePollTimeoutMs(Clock::time_point now) const noexcept {
             hasDeadline = true;
         }
     }
-    if (draining_) {
+    if (draining_ && !connectionsDrained_) {
         if (!hasDeadline || drainDeadline_ < earliest) {
             earliest = drainDeadline_;
             hasDeadline = true;
@@ -485,6 +533,7 @@ void EventLoop::teardownControlFds() {
 
     std::lock_guard<std::mutex> lock(pendingMutex_);
     acceptingTasks_ = false;
+    pendingWorkerResults_.clear();
     pendingTasks_.clear();
     pendingConnections_.clear();
     if (wakeupFd_) {

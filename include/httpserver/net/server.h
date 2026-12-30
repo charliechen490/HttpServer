@@ -20,6 +20,7 @@ namespace httpserver {
 namespace detail {
 class EventLoop;
 struct SharedServerState;
+class WorkerPool;
 } // namespace detail
 
 class Server {
@@ -92,6 +93,8 @@ private:
     Router router_;
     MiddlewareChain middlewareChain_;
     std::shared_ptr<detail::SharedServerState> sharedState_;
+    // Declared before EventLoops so teardown joins WorkerPool while loops stay alive.
+    std::unique_ptr<detail::WorkerPool> workerPool_;
     std::unique_ptr<detail::EventLoop> mainLoop_;
     std::vector<std::unique_ptr<detail::EventLoop>> subLoops_;
     mutable std::mutex lifecycleMutex_;

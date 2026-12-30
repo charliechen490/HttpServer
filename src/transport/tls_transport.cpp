@@ -78,6 +78,16 @@ bool TlsTransport::needsWireInput() const noexcept {
     return false;
 }
 
+bool TlsTransport::needsWireInputForWrite() const noexcept {
+    if (fatalError_) {
+        return false;
+    }
+    if (!handshakeComplete_) {
+        return handshakeWantsRead_;
+    }
+    return pendingWriteNeed_ == PendingWriteNeed::kWantRead;
+}
+
 bool TlsTransport::needsOutboundContinuation() const noexcept {
     if (fatalError_) {
         return false;

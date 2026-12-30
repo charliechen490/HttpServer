@@ -89,6 +89,7 @@ public:
                              std::string* errorOut = nullptr);
 
     void freeze() noexcept { frozen_ = true; }
+    [[nodiscard]] bool freeze(std::size_t workerThreads, std::string* errorOut = nullptr);
     bool isFrozen() const noexcept { return frozen_; }
     bool hasWorkerPoolRoutes() const noexcept { return hasWorkerPoolRoutes_; }
 

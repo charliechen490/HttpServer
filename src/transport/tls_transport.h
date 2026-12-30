@@ -69,6 +69,7 @@ public:
     bool peerCloseReceived() const noexcept override { return peerCloseNotifyReceived_; }
     bool allowsWriteAfterPeerClose() const noexcept override;
     bool needsWireInput() const noexcept override;
+    bool needsWireInputForWrite() const noexcept override;
     bool needsOutboundContinuation() const noexcept override;
     std::size_t pendingInboundBytes() const noexcept override;
     std::size_t pendingOutboundBytes() const noexcept override;

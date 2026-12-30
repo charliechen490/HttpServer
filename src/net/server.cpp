@@ -6,6 +6,7 @@
 #include "net/event_loop.h"
 #include "net/shared_server_state.h"
 #include "net/socket_ops.h"
+#include "net/worker_pool.h"
 
 #include <limits>
 #include <utility>
@@ -105,6 +106,12 @@ bool Server::validateConfig() const noexcept {
     if (router_.hasWorkerPoolRoutes() && config_.workerThreads == 0) {
         return false;
     }
+    if (config_.workerThreads > 0 && config_.maxOutstandingTasks == 0) {
+        return false;
+    }
+    if (config_.workerTimeout.count() < 0) {
+        return false;
+    }
 
     if (config_.maxConnections == 0 || config_.perRoundAcceptBudget == 0 ||
         config_.perRoundReadBudget == 0 || config_.perRoundWriteBudget == 0 ||
@@ -170,6 +177,12 @@ bool Server::start() {
 
     sharedState_->resetForStart();
 
+    std::unique_ptr<detail::WorkerPool> workerPool;
+    if (config_.workerThreads > 0) {
+        workerPool = std::make_unique<detail::WorkerPool>(
+            config_.workerThreads, config_.maxOutstandingTasks, sharedState_);
+    }
+
     std::vector<std::unique_ptr<detail::EventLoop>> subLoops;
     std::vector<detail::EventLoop*> subLoopPtrs;
     subLoops.reserve(config_.ioThreads);
@@ -183,7 +196,8 @@ bool Server::start() {
             middlewareChain_,
             sharedState_,
             sharedState_->loopMetrics[1 + i],
-            tlsContext);
+            tlsContext,
+            workerPool.get());
         std::uint16_t ignoredPort = 0;
         if (!sub->init(ignoredPort)) {
             return false;
@@ -200,25 +214,33 @@ bool Server::start() {
         sharedState_,
         sharedState_->loopMetrics[0],
         tlsContext,
+        workerPool.get(),
         std::move(subLoopPtrs));
     std::uint16_t port = 0;
     if (!mainLoop->init(port)) {
         return false;
     }
 
-    // Freeze global middleware chain and routing trie before spawning any I/O threads
-    // so thread creation establishes a happens-before barrier for lock-free reads.
+    // Freeze global middleware chain and routing trie before spawning any I/O or worker
+    // threads so thread creation establishes a happens-before barrier for lock-free reads.
     if (!middlewareChain_.freeze()) {
         return false;
     }
-    router_.freeze();
+    if (!router_.freeze(config_.workerThreads)) {
+        return false;
+    }
 
+    workerPool_ = std::move(workerPool);
     subLoops_ = std::move(subLoops);
     mainLoop_ = std::move(mainLoop);
     sharedState_->markStarted(detail::SharedServerState::Clock::now());
     boundPort_.store(port, std::memory_order_release);
     stopRequested_.store(false, std::memory_order_release);
     started_.store(true, std::memory_order_release);
+
+    if (workerPool_) {
+        workerPool_->start();
+    }
 
     subThreads_.reserve(subLoops_.size());
     for (auto& sub : subLoops_) {
@@ -259,13 +281,34 @@ void Server::stop() noexcept {
 void Server::wait() {
     std::thread mainToJoin;
     std::vector<std::thread> subsToJoin;
+    detail::WorkerPool* poolToJoin = nullptr;
+    std::vector<detail::EventLoop*> loopsToExit;
     {
         std::lock_guard<std::mutex> lock(lifecycleMutex_);
+        if (workerPool_) {
+            poolToJoin = workerPool_.get();
+        }
         if (mainThread_.joinable()) {
             mainToJoin = std::move(mainThread_);
         }
         subsToJoin = std::move(subThreads_);
+        for (auto& sub : subLoops_) {
+            loopsToExit.push_back(sub.get());
+        }
+        if (mainLoop_) {
+            loopsToExit.push_back(mainLoop_.get());
+        }
     }
+
+    // Join WorkerPool on this external lifecycle thread WHILE all EventLoops remain
+    // alive to drain/discard late results and return remaining Offload Quota (ADR-0002).
+    if (poolToJoin != nullptr) {
+        poolToJoin->join();
+    }
+    for (detail::EventLoop* loop : loopsToExit) {
+        loop->requestFinalExit();
+    }
+
     for (std::thread& t : subsToJoin) {
         if (t.joinable()) {
             t.join();

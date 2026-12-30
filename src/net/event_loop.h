@@ -8,6 +8,7 @@
 #include "net/epoll_poller.h"
 #include "net/shared_server_state.h"
 #include "net/unique_fd.h"
+#include "net/worker_pool.h"
 
 #include <chrono>
 #include <cstddef>
@@ -42,6 +43,7 @@ public:
               std::shared_ptr<SharedServerState> sharedState,
               LoopMetrics& loopMetrics,
               std::shared_ptr<const TlsContext> tlsContext = nullptr,
+              WorkerPool* workerPool = nullptr,
               std::vector<EventLoop*> subLoops = {});
     ~EventLoop() = default;
 
@@ -57,8 +59,13 @@ public:
     // Thread-safe, idempotent, asynchronous graceful stop trigger (Main Loop).
     void requestStop() noexcept;
 
-    // Thread-safe cross-thread task and connection handoff (no atomic wakeup dedupe).
+    // Thread-safe final exit barrier invoked by the external lifecycle thread
+    // strictly after WorkerPool::join() completes.
+    void requestFinalExit() noexcept;
+
+    // Thread-safe cross-thread task, result, and connection handoff (no atomic wakeup dedupe).
     void postTask(Task task) noexcept;
+    void postWorkerResult(WorkerResult&& result) noexcept;
     void postIncomingConnection(PendingConnection&& pending) noexcept;
 
     bool isDraining() const noexcept { return draining_ || sharedState_->isDraining(); }
@@ -94,6 +101,7 @@ private:
     std::shared_ptr<SharedServerState> sharedState_;
     LoopMetrics& loopMetrics_;
     std::shared_ptr<const TlsContext> tlsContext_;
+    WorkerPool* workerPool_ = nullptr;
     std::vector<EventLoop*> subLoops_;
 
     EpollPoller poller_;
@@ -111,6 +119,7 @@ private:
     // Guarded strictly by pendingMutex_ for wakeup submission and teardown.
     std::mutex pendingMutex_;
     std::vector<Task> pendingTasks_;
+    std::vector<WorkerResult> pendingWorkerResults_;
     std::vector<PendingConnection> pendingConnections_;
     bool acceptingTasks_ = false;
 
@@ -119,6 +128,8 @@ private:
     Clock::time_point acceptBackoffDeadline_{};
 
     bool draining_ = false;
+    bool connectionsDrained_ = false;
+    bool workersJoined_ = true;
     bool exitLoop_ = false;
     Clock::time_point drainDeadline_{};
 };
