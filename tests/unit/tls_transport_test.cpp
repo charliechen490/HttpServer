@@ -1,0 +1,504 @@
+#include "httpserver/net/buffer.h"
+#include "httpserver/transport/tls_context.h"
+#include "tls_test_helpers.h"
+#include "transport/tls_transport.h"
+
+#include <gtest/gtest.h>
+
+#include <openssl/bio.h>
+#include <openssl/ssl.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <string>
+#include <string_view>
+
+namespace {
+
+using httpserver::Buffer;
+using httpserver::TlsConfig;
+using httpserver::TlsContext;
+using httpserver::TlsTransportLimits;
+using httpserver::TlsVersion;
+using httpserver::Transport;
+using httpserver::TransportStatus;
+using httpserver::detail::TlsTransport;
+using httpserver::test_util::MemoryBioTlsClient;
+using httpserver::test_util::TempTlsCertFiles;
+
+struct TlsTestPair {
+    std::shared_ptr<const TlsContext> serverCtx;
+    std::unique_ptr<Transport> serverBase;
+    TlsTransport* server = nullptr;
+    std::unique_ptr<MemoryBioTlsClient> client;
+    Buffer serverWireIn;
+    Buffer serverAppIn;
+    Buffer serverWireOut;
+    std::string clientAppIn;
+};
+
+std::string drainBuffer(Buffer& buf) {
+    std::string out(buf.readableView());
+    buf.retrieveAll();
+    return out;
+}
+
+bool createPair(const TempTlsCertFiles& certs,
+                TlsVersion serverMaxVersion,
+                int clientMinVersion,
+                int clientMaxVersion,
+                TlsTransportLimits limits,
+                TlsTestPair& pair) {
+    TlsConfig cfg;
+    cfg.certChainFile = certs.certPath();
+    cfg.privateKeyFile = certs.keyPath();
+    cfg.maxProtocolVersion = serverMaxVersion;
+    pair.serverCtx = TlsContext::create(cfg);
+    if (!pair.serverCtx) {
+        return false;
+    }
+    pair.serverBase = pair.serverCtx->createTransport(limits);
+    if (!pair.serverBase) {
+        return false;
+    }
+    pair.server = static_cast<TlsTransport*>(pair.serverBase.get());
+    pair.client = std::make_unique<MemoryBioTlsClient>(clientMinVersion, clientMaxVersion);
+    return pair.client->valid();
+}
+
+void performHandshake(TlsTestPair& pair, std::size_t maxFragmentSize = 0) {
+    for (int rounds = 0; rounds < 20000; ++rounds) {
+        if (pair.client->isHandshakeComplete() && pair.server->isHandshakeComplete()) {
+            break;
+        }
+        if (!pair.client->isHandshakeComplete()) {
+            (void)pair.client->stepHandshake();
+        }
+        std::string c2s = pair.client->drainWire();
+        if (!c2s.empty()) {
+            if (maxFragmentSize == 0) {
+                pair.serverWireIn.append(c2s);
+                const TransportStatus st = pair.server->onWireInput(
+                    pair.serverWireIn, pair.serverAppIn, pair.serverWireOut);
+                ASSERT_NE(st, TransportStatus::kError);
+            } else {
+                for (std::size_t off = 0; off < c2s.size(); off += maxFragmentSize) {
+                    const std::size_t n = std::min(maxFragmentSize, c2s.size() - off);
+                    pair.serverWireIn.append(c2s.data() + off, n);
+                    const TransportStatus st = pair.server->onWireInput(
+                        pair.serverWireIn, pair.serverAppIn, pair.serverWireOut);
+                    ASSERT_NE(st, TransportStatus::kError);
+                }
+            }
+        }
+        std::string s2c = drainBuffer(pair.serverWireOut);
+        if (!s2c.empty()) {
+            if (maxFragmentSize == 0) {
+                pair.client->feedWire(s2c);
+                if (!pair.client->isHandshakeComplete()) {
+                    (void)pair.client->stepHandshake();
+                } else {
+                    pair.clientAppIn += pair.client->readPlaintext();
+                }
+            } else {
+                for (std::size_t off = 0; off < s2c.size(); off += maxFragmentSize) {
+                    const std::size_t n = std::min(maxFragmentSize, s2c.size() - off);
+                    pair.client->feedWire(std::string_view(s2c.data() + off, n));
+                    if (!pair.client->isHandshakeComplete()) {
+                        (void)pair.client->stepHandshake();
+                    } else {
+                        pair.clientAppIn += pair.client->readPlaintext();
+                    }
+                }
+            }
+        }
+    }
+    ASSERT_TRUE(pair.client->isHandshakeComplete());
+    ASSERT_TRUE(pair.server->isHandshakeComplete());
+    // Flush any trailing TLS 1.3 post-handshake messages (e.g. NewSessionTicket).
+    std::string trailing = drainBuffer(pair.serverWireOut);
+    if (!trailing.empty()) {
+        pair.client->feedWire(trailing);
+        pair.clientAppIn += pair.client->readPlaintext();
+    }
+}
+
+struct WriteRetryInjectorState {
+    int failRemaining = 0;
+    int triggeredCount = 0;
+};
+
+WriteRetryInjectorState* gRetryState = nullptr;
+
+long failFirstWriteBioCallback(BIO* bio,
+                               int oper,
+                               const char* /*argp*/,
+                               std::size_t /*len*/,
+                               int /*argi*/,
+                               long /*argl*/,
+                               int ret,
+                               std::size_t* /*processed*/) {
+    if (oper == BIO_CB_WRITE && gRetryState != nullptr && gRetryState->failRemaining > 0) {
+        --gRetryState->failRemaining;
+        ++gRetryState->triggeredCount;
+        BIO_set_retry_write(bio);
+        return -1;
+    }
+    return ret;
+}
+
+TEST(TlsTransportTest, ValidatesTlsContextConfigurationAndOptions) {
+    TempTlsCertFiles certs;
+    ASSERT_TRUE(certs.valid());
+
+    std::string err;
+    {
+        TlsConfig cfg;
+        EXPECT_EQ(TlsContext::create(cfg, &err), nullptr);
+        EXPECT_FALSE(err.empty());
+    }
+    {
+        TlsConfig cfg;
+        cfg.certChainFile = "/nonexistent/cert.pem";
+        cfg.privateKeyFile = "/nonexistent/key.pem";
+        EXPECT_EQ(TlsContext::create(cfg, &err), nullptr);
+        EXPECT_FALSE(err.empty());
+    }
+    {
+        TlsConfig cfg;
+        cfg.certChainFile = certs.certPath();
+        cfg.privateKeyFile = certs.otherKeyPath();
+        EXPECT_EQ(TlsContext::create(cfg, &err), nullptr);
+        EXPECT_TRUE(err.find("check_private_key") != std::string::npos ||
+                    err.find("key values mismatch") != std::string::npos)
+            << err;
+    }
+
+    TlsConfig validCfg;
+    validCfg.certChainFile = certs.certPath();
+    validCfg.privateKeyFile = certs.keyPath();
+    validCfg.maxProtocolVersion = TlsVersion::kTls1_2;
+    auto ctx = TlsContext::create(validCfg, &err);
+    ASSERT_NE(ctx, nullptr) << err;
+
+    auto transportBase = ctx->createTransport();
+    ASSERT_NE(transportBase, nullptr);
+    auto* tls = static_cast<TlsTransport*>(transportBase.get());
+    SSL* ssl = tls->nativeSslForTest();
+    ASSERT_NE(ssl, nullptr);
+
+    // Verify required options and default write mode.
+    const std::uint64_t opts = SSL_get_options(ssl);
+    EXPECT_NE(opts & SSL_OP_NO_COMPRESSION, 0U);
+    EXPECT_NE(opts & SSL_OP_NO_RENEGOTIATION, 0U);
+    EXPECT_EQ(opts & SSL_OP_IGNORE_UNEXPECTED_EOF, 0U);
+
+    const long mode = SSL_get_mode(ssl);
+    EXPECT_EQ(mode & SSL_MODE_ENABLE_PARTIAL_WRITE, 0L);
+    EXPECT_EQ(mode & SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER, 0L);
+
+    // Lazy 16 KiB inflight chunk must NOT be allocated before first write.
+    EXPECT_FALSE(tls->hasInflightChunkAllocated());
+    EXPECT_FALSE(tls->isHandshakeComplete());
+
+    // Pre-handshake application write MUST fail without touching SSL*.
+    Buffer wireOut;
+    EXPECT_EQ(tls->writePlaintext("too-early", wireOut), TransportStatus::kError);
+    EXPECT_FALSE(tls->hasInflightChunkAllocated());
+}
+
+TEST(TlsTransportTest, HandshakesWithOneByteFragmentationOnTls12AndTls13) {
+    TempTlsCertFiles certs;
+    ASSERT_TRUE(certs.valid());
+
+    for (const auto& [srvMax, cliMin, cliMax, expectedVer] :
+         {std::tuple{TlsVersion::kTls1_2, TLS1_2_VERSION, TLS1_2_VERSION, TLS1_2_VERSION},
+          std::tuple{TlsVersion::kTls1_3, TLS1_3_VERSION, TLS1_3_VERSION, TLS1_3_VERSION}}) {
+        TlsTestPair pair;
+        ASSERT_TRUE(createPair(certs, srvMax, cliMin, cliMax, TlsTransportLimits{}, pair));
+
+        performHandshake(pair, 1);
+        EXPECT_EQ(pair.client->version(), expectedVer);
+        EXPECT_EQ(pair.server->negotiatedVersionForTest(), expectedVer);
+
+        const std::string request = "GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        ASSERT_TRUE(pair.client->writePlaintext(request));
+        const std::string reqWire = pair.client->drainWire();
+        for (char ch : reqWire) {
+            pair.serverWireIn.append(&ch, 1);
+            ASSERT_NE(pair.server->onWireInput(
+                          pair.serverWireIn, pair.serverAppIn, pair.serverWireOut),
+                      TransportStatus::kError);
+        }
+        EXPECT_EQ(pair.serverAppIn.readableView(), request);
+
+        const std::string response = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nworld";
+        ASSERT_EQ(pair.server->writePlaintext(response, pair.serverWireOut), TransportStatus::kOk);
+        const std::string respWire = drainBuffer(pair.serverWireOut);
+        for (char ch : respWire) {
+            pair.client->feedWire(std::string_view(&ch, 1));
+            pair.clientAppIn += pair.client->readPlaintext();
+        }
+        EXPECT_EQ(pair.clientAppIn, response);
+    }
+}
+
+TEST(TlsTransportTest, EnforcesFixedInflightChunkAddressAndRetryInvariantOnWantWrite) {
+    TempTlsCertFiles certs;
+    ASSERT_TRUE(certs.valid());
+
+    TlsTestPair pair;
+    ASSERT_TRUE(createPair(
+        certs, TlsVersion::kTls1_3, TLS1_3_VERSION, TLS1_3_VERSION, TlsTransportLimits{}, pair));
+    performHandshake(pair);
+    EXPECT_FALSE(pair.server->hasInflightChunkAllocated());
+
+    WriteRetryInjectorState state;
+    state.failRemaining = 2;
+    gRetryState = &state;
+    BIO_set_callback_ex(pair.server->nativeWbioForTest(), failFirstWriteBioCallback);
+
+    // First write allocates the 16 KiB inflight chunk and triggers WANT_WRITE retry.
+    const std::string firstPayload(20 * 1024, 'A');
+    const TransportStatus st1 = pair.server->writePlaintext(firstPayload, pair.serverWireOut);
+    EXPECT_EQ(st1, TransportStatus::kWantWrite);
+    EXPECT_GE(state.triggeredCount, 1);
+    ASSERT_TRUE(pair.server->hasInflightChunkAllocated());
+    const char* firstAddr = pair.server->inflightChunkDataForTest();
+    EXPECT_EQ(pair.server->inflightLenForTest(), TlsTransport::kInflightChunkSize);
+
+    // Appending a large payload forces pendingPlaintext_ Buffer reallocation;
+    // inflightChunk_ address and contents MUST remain unchanged.
+    const std::string secondPayload(128 * 1024, 'B');
+    const TransportStatus st2 = pair.server->writePlaintext(secondPayload, pair.serverWireOut);
+    EXPECT_EQ(st2, TransportStatus::kWantWrite);
+    EXPECT_EQ(pair.server->inflightChunkDataForTest(), firstAddr);
+    EXPECT_EQ(pair.server->inflightLenForTest(), TlsTransport::kInflightChunkSize);
+
+    // Flush until all ciphertext is delivered.
+    while (pair.server->needsOutboundContinuation() || !pair.serverWireOut.empty()) {
+        const TransportStatus fl = pair.server->flushOutbound(pair.serverWireOut);
+        ASSERT_NE(fl, TransportStatus::kError);
+        const std::string wire = drainBuffer(pair.serverWireOut);
+        if (!wire.empty()) {
+            pair.client->feedWire(wire);
+            pair.clientAppIn += pair.client->readPlaintext();
+        }
+    }
+
+    BIO_set_callback_ex(pair.server->nativeWbioForTest(), nullptr);
+    gRetryState = nullptr;
+
+    EXPECT_EQ(pair.server->inflightChunkDataForTest(), firstAddr);
+    EXPECT_EQ(pair.clientAppIn, firstPayload + secondPayload);
+}
+
+TEST(TlsTransportTest, EnforcesHeadroomOverflowProtectionInboundCapAndRefusesShutdownOnFatalError) {
+    TempTlsCertFiles certs;
+    ASSERT_TRUE(certs.valid());
+
+    // 1. Overflow in maxWriteBufferBytes + tlsWriteHeadroom MUST fail closed on drainWbio.
+    {
+        TlsTransportLimits limits;
+        limits.maxWriteBufferBytes = std::numeric_limits<std::size_t>::max() - 1024;
+        limits.tlsWriteHeadroom = 64 * 1024;
+        TlsTestPair pair;
+        ASSERT_TRUE(
+            createPair(certs, TlsVersion::kTls1_3, TLS1_3_VERSION, TLS1_3_VERSION, limits, pair));
+        (void)pair.client->stepHandshake();
+        pair.serverWireIn.append(pair.client->drainWire());
+        EXPECT_EQ(
+            pair.server->onWireInput(pair.serverWireIn, pair.serverAppIn, pair.serverWireOut),
+            TransportStatus::kError);
+        EXPECT_TRUE(pair.server->hasFatalError());
+        EXPECT_TRUE(pair.serverWireOut.empty());
+        // Fatal error MUST refuse SSL_shutdown().
+        EXPECT_EQ(pair.server->initiateShutdown(pair.serverWireOut), TransportStatus::kError);
+        EXPECT_FALSE(pair.server->isLocalShutdownQueued());
+        EXPECT_TRUE(pair.serverWireOut.empty());
+    }
+
+    // 2. Application outbound write exceeding maxWriteBufferBytes is rejected.
+    {
+        TlsTransportLimits limits;
+        limits.maxWriteBufferBytes = 4096;
+        limits.tlsWriteHeadroom = 1024;
+        TlsTestPair pair;
+        ASSERT_TRUE(
+            createPair(certs, TlsVersion::kTls1_3, TLS1_3_VERSION, TLS1_3_VERSION, limits, pair));
+        performHandshake(pair);
+        const std::string tooBig(5000, 'X');
+        EXPECT_EQ(pair.server->writePlaintext(tooBig, pair.serverWireOut), TransportStatus::kError);
+        EXPECT_TRUE(pair.serverWireOut.empty());
+    }
+
+    // 3. Inbound ciphertext exceeding maxTlsInputBytes triggers fatal error (no SSL_shutdown).
+    {
+        TlsTransportLimits limits;
+        limits.maxTlsInputBytes = 128;
+        TlsTestPair pair;
+        ASSERT_TRUE(
+            createPair(certs, TlsVersion::kTls1_3, TLS1_3_VERSION, TLS1_3_VERSION, limits, pair));
+        // Flood garbage larger than maxTlsInputBytes before handshake finishes.
+        pair.serverWireIn.append(std::string(512, '\x16'));
+        EXPECT_EQ(
+            pair.server->onWireInput(pair.serverWireIn, pair.serverAppIn, pair.serverWireOut),
+            TransportStatus::kError);
+        EXPECT_TRUE(pair.server->hasFatalError());
+        EXPECT_EQ(pair.server->initiateShutdown(pair.serverWireOut), TransportStatus::kError);
+    }
+}
+
+TEST(TlsTransportTest, RespectsCiphertextPacingWaterMarkAndSignalsContinuation) {
+    TempTlsCertFiles certs;
+    ASSERT_TRUE(certs.valid());
+
+    TlsTransportLimits limits;
+    limits.ciphertextPacingWaterMark = 64 * 1024;
+
+    TlsTestPair pair;
+    ASSERT_TRUE(
+        createPair(certs, TlsVersion::kTls1_3, TLS1_3_VERSION, TLS1_3_VERSION, limits, pair));
+    performHandshake(pair);
+
+    const std::string big(256 * 1024, 'P');
+    const TransportStatus st = pair.server->writePlaintext(big, pair.serverWireOut);
+    EXPECT_EQ(st, TransportStatus::kWantWrite);
+    // Pacing stops shortly after crossing 64 KiB watermark while plaintext remains queued.
+    EXPECT_GE(pair.serverWireOut.readableBytes(), 64U * 1024U);
+    EXPECT_LT(pair.serverWireOut.readableBytes(), 128U * 1024U);
+    EXPECT_TRUE(pair.server->needsOutboundContinuation());
+
+    // Simulate budget exhaustion draining wireOutput to empty while plaintext remains.
+    int rounds = 0;
+    while (!pair.serverWireOut.empty() || pair.server->needsOutboundContinuation()) {
+        ++rounds;
+        ASSERT_LT(rounds, 100);
+        pair.client->feedWire(drainBuffer(pair.serverWireOut));
+        pair.clientAppIn += pair.client->readPlaintext();
+        if (pair.server->needsOutboundContinuation()) {
+            ASSERT_NE(pair.server->flushOutbound(pair.serverWireOut), TransportStatus::kError);
+        }
+    }
+    EXPECT_EQ(pair.clientAppIn, big);
+}
+
+TEST(TlsTransportTest, ThreeStepEofDistinguishesCleanCloseNotifyFromUnexpectedEof) {
+    TempTlsCertFiles certs;
+    ASSERT_TRUE(certs.valid());
+
+    // 1. Clean close_notify followed by TCP EOF.
+    {
+        TlsTestPair pair;
+        ASSERT_TRUE(createPair(
+            certs, TlsVersion::kTls1_3, TLS1_3_VERSION, TLS1_3_VERSION, TlsTransportLimits{}, pair));
+        performHandshake(pair);
+
+        ASSERT_TRUE(pair.client->writePlaintext("final-bytes"));
+        (void)pair.client->shutdown();
+        pair.serverWireIn.append(pair.client->drainWire());
+
+        // Step 1-3 all inside onWireEof: trailing data + close_notify decoded cleanly.
+        EXPECT_EQ(pair.server->onWireEof(pair.serverWireIn, pair.serverAppIn, pair.serverWireOut),
+                  TransportStatus::kClosed);
+        EXPECT_EQ(pair.serverAppIn.readableView(), "final-bytes");
+        EXPECT_TRUE(pair.server->peerCloseNotifyReceived());
+        EXPECT_FALSE(pair.server->hadUnexpectedEof());
+        EXPECT_FALSE(pair.server->hasFatalError());
+    }
+
+    // 2. Bare TCP EOF without close_notify -> UNEXPECTED_EOF error.
+    {
+        TlsTestPair pair;
+        ASSERT_TRUE(createPair(
+            certs, TlsVersion::kTls1_3, TLS1_3_VERSION, TLS1_3_VERSION, TlsTransportLimits{}, pair));
+        performHandshake(pair);
+
+        ASSERT_TRUE(pair.client->writePlaintext("no-close-notify"));
+        pair.serverWireIn.append(pair.client->drainWire());
+
+        EXPECT_EQ(pair.server->onWireEof(pair.serverWireIn, pair.serverAppIn, pair.serverWireOut),
+                  TransportStatus::kError);
+        EXPECT_EQ(pair.serverAppIn.readableView(), "no-close-notify");
+        EXPECT_TRUE(pair.server->hadUnexpectedEof());
+        EXPECT_TRUE(pair.server->hasFatalError());
+        EXPECT_EQ(pair.server->initiateShutdown(pair.serverWireOut), TransportStatus::kError);
+    }
+}
+
+TEST(TlsTransportTest, DifferentiatesTls12AndTls13PassiveCloseSemantics) {
+    TempTlsCertFiles certs;
+    ASSERT_TRUE(certs.valid());
+
+    // 1. TLS 1.2 passive close when clean: discards unencrypted plaintext and replies close_notify.
+    {
+        TlsTestPair pair;
+        ASSERT_TRUE(createPair(
+            certs, TlsVersion::kTls1_2, TLS1_2_VERSION, TLS1_2_VERSION, TlsTransportLimits{}, pair));
+        performHandshake(pair);
+
+        (void)pair.client->shutdown();
+        pair.serverWireIn.append(pair.client->drainWire());
+        EXPECT_EQ(pair.server->onWireInput(pair.serverWireIn, pair.serverAppIn, pair.serverWireOut),
+                  TransportStatus::kClosed);
+        EXPECT_TRUE(pair.server->peerCloseNotifyReceived());
+        EXPECT_TRUE(pair.server->isLocalShutdownQueued());
+        EXPECT_FALSE(pair.server->allowsWriteAfterPeerClose());
+        EXPECT_FALSE(pair.serverWireOut.empty());
+
+        pair.client->feedWire(drainBuffer(pair.serverWireOut));
+        (void)pair.client->readPlaintext();
+        EXPECT_TRUE(pair.client->receivedCloseNotify());
+    }
+
+    // 2. TLS 1.2 passive close with unsent ciphertext in wireOutput -> abnormal close (no splice).
+    {
+        TlsTestPair pair;
+        ASSERT_TRUE(createPair(
+            certs, TlsVersion::kTls1_2, TLS1_2_VERSION, TLS1_2_VERSION, TlsTransportLimits{}, pair));
+        performHandshake(pair);
+
+        ASSERT_EQ(pair.server->writePlaintext("unsent-record", pair.serverWireOut),
+                  TransportStatus::kOk);
+        ASSERT_FALSE(pair.serverWireOut.empty());
+
+        (void)pair.client->shutdown();
+        pair.serverWireIn.append(pair.client->drainWire());
+        EXPECT_EQ(pair.server->onWireInput(pair.serverWireIn, pair.serverAppIn, pair.serverWireOut),
+                  TransportStatus::kError);
+        EXPECT_TRUE(pair.server->hasFatalError());
+        EXPECT_FALSE(pair.server->isLocalShutdownQueued());
+    }
+
+    // 3. TLS 1.3 passive close: allows writing admitted response BEFORE sending close_notify.
+    {
+        TlsTestPair pair;
+        ASSERT_TRUE(createPair(
+            certs, TlsVersion::kTls1_3, TLS1_3_VERSION, TLS1_3_VERSION, TlsTransportLimits{}, pair));
+        performHandshake(pair);
+
+        ASSERT_TRUE(pair.client->writePlaintext("req"));
+        (void)pair.client->shutdown();
+        pair.serverWireIn.append(pair.client->drainWire());
+        EXPECT_EQ(pair.server->onWireInput(pair.serverWireIn, pair.serverAppIn, pair.serverWireOut),
+                  TransportStatus::kClosed);
+        EXPECT_EQ(pair.serverAppIn.readableView(), "req");
+        EXPECT_TRUE(pair.server->peerCloseNotifyReceived());
+        EXPECT_FALSE(pair.server->isLocalShutdownQueued());
+        EXPECT_TRUE(pair.server->allowsWriteAfterPeerClose());
+
+        const std::string resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        ASSERT_EQ(pair.server->writePlaintext(resp, pair.serverWireOut), TransportStatus::kOk);
+        ASSERT_NE(pair.server->initiateShutdown(pair.serverWireOut), TransportStatus::kError);
+        EXPECT_TRUE(pair.server->isLocalShutdownQueued());
+
+        pair.client->feedWire(drainBuffer(pair.serverWireOut));
+        pair.clientAppIn += pair.client->readPlaintext();
+        EXPECT_EQ(pair.clientAppIn, resp);
+        EXPECT_TRUE(pair.client->receivedCloseNotify());
+    }
+}
+
+} // namespace

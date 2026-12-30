@@ -13,11 +13,13 @@ EventLoop::EventLoop(LoopRole role,
                      ServerConfig config,
                      RequestHandler requestHandler,
                      std::shared_ptr<SharedServerState> sharedState,
+                     std::shared_ptr<const TlsContext> tlsContext,
                      std::vector<EventLoop*> subLoops)
     : role_(role),
       config_(std::move(config)),
       requestHandler_(std::move(requestHandler)),
       sharedState_(std::move(sharedState)),
+      tlsContext_(std::move(tlsContext)),
       subLoops_(std::move(subLoops)) {}
 
 bool EventLoop::init(std::uint16_t& outBoundPort) {
@@ -64,11 +66,16 @@ bool EventLoop::init(std::uint16_t& outBoundPort) {
 void EventLoop::run() {
     std::vector<PollerEvent> activeEvents;
     activeEvents.reserve(64);
+    std::vector<ConnId> continuations;
+    continuations.reserve(16);
 
     while (!exitLoop_) {
         const Clock::time_point now = Clock::now();
         const int timeoutMs = computePollTimeoutMs(now);
         (void)poller_.poll(timeoutMs, activeEvents);
+
+        continuations.clear();
+        continuations.swap(deferredContinuations_);
 
         for (const PollerEvent& ev : activeEvents) {
             if (ev.id == kListenFdSentinelId) {
@@ -90,6 +97,15 @@ void EventLoop::run() {
             // Pin shared_ptr solely on the current callback stack frame.
             std::shared_ptr<Connection> conn = it->second;
             conn->handleEvent(ev.events);
+        }
+
+        for (const ConnId id : continuations) {
+            const auto it = connections_.find(id);
+            if (it == connections_.end()) {
+                continue;
+            }
+            std::shared_ptr<Connection> conn = it->second;
+            conn->handleContinuation();
         }
 
         const Clock::time_point afterEvents = Clock::now();
@@ -136,6 +152,10 @@ void EventLoop::postIncomingConnection(PendingConnection&& pending) noexcept {
 
 bool EventLoop::modifyPoller(int fd, ConnId id, std::uint32_t events) noexcept {
     return poller_.modify(fd, id, events);
+}
+
+void EventLoop::scheduleContinuation(ConnId id) {
+    deferredContinuations_.push_back(id);
 }
 
 void EventLoop::updateConnectionTimer(Connection& conn, Clock::time_point deadline) {
@@ -239,6 +259,24 @@ void EventLoop::adoptConnection(PendingConnection pending) {
         return;
     }
 
+    std::unique_ptr<Transport> transport;
+    if (tlsContext_) {
+        TlsTransportLimits tlsLimits;
+        tlsLimits.maxWriteBufferBytes = config_.maxWriteBufferBytes;
+        if (config_.tls.has_value()) {
+            tlsLimits.maxTlsInputBytes = config_.tls->maxTlsInputBytes;
+            tlsLimits.tlsWriteHeadroom = config_.tls->tlsWriteHeadroom;
+            tlsLimits.ciphertextPacingWaterMark = config_.tls->ciphertextPacingWaterMark;
+        }
+        transport = tlsContext_->createTransport(tlsLimits);
+        if (!transport) {
+            // PendingConnection destructor closes fd and releases slot quota.
+            return;
+        }
+    } else {
+        transport = std::make_unique<PlainTransport>();
+    }
+
     constexpr std::uint32_t kInitialEvents = kEventRead | kEventRdHup;
     if (!poller_.add(clientFd.get(), connId, kInitialEvents)) {
         // PendingConnection destructor releases slot quota.
@@ -248,7 +286,6 @@ void EventLoop::adoptConnection(PendingConnection pending) {
     // Slot ownership transfers from PendingConnection to connections_.
     pending.releaseSlotOwnership();
 
-    auto transport = std::make_unique<PlainTransport>();
     auto conn = std::make_shared<Connection>(
         *this,
         connId,
@@ -382,6 +419,9 @@ void EventLoop::checkDrainProgress(Clock::time_point now) {
 }
 
 int EventLoop::computePollTimeoutMs(Clock::time_point now) const noexcept {
+    if (!deferredContinuations_.empty()) {
+        return 0;
+    }
     bool hasDeadline = false;
     Clock::time_point earliest{};
 
@@ -433,6 +473,7 @@ void EventLoop::closeAllRemainingConnections() {
 
 void EventLoop::teardownControlFds() {
     removeAndCloseListenFd();
+    deferredContinuations_.clear();
 
     std::lock_guard<std::mutex> lock(pendingMutex_);
     acceptingTasks_ = false;

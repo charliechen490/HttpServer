@@ -55,6 +55,7 @@ public:
 
     void start();
     void handleEvent(std::uint32_t events);
+    void handleContinuation();
     void send(std::string_view data);
     void closeNow();
     void onTimerExpired(Clock::time_point now);
@@ -85,11 +86,15 @@ private:
     void handleRead();
     void handleClosingDiscard();
     void handleWrite();
+    void driveOutbound(bool allowFastPath, bool waitForWireRead = false);
     std::size_t flushWireOutput(std::size_t budget);
-    void onPeerHalfClose();
+    void processAppInput(bool peerClosed);
+    void onPeerClose(bool isTcpEof);
     void sendErrorAndClose(HttpStatus status);
     void beginGracefulClose();
     void enterClosingAfterOutputDrained();
+    void anchorCloseDeadline(Clock::time_point now) noexcept;
+    void scheduleContinuation();
 
     bool needsMoreInputToProgress() const noexcept;
     void clearRequestDeadlines() noexcept;
@@ -140,8 +145,12 @@ private:
     State state_ = State::kOpen;
     bool closed_ = false;
     bool peerHalfClosed_ = false;
+    bool peerTcpEof_ = false;
     bool readPaused_ = false;
     bool requestInProgress_ = false;
+    bool continuationScheduled_ = false;
+    std::uint64_t nextRequestSeq_ = 1;
+    std::uint64_t activeRequestSeq_ = 0;
     ParseStatus lastParseStatus_ = ParseStatus::kNeedMoreData;
 };
 

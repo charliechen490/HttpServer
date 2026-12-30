@@ -28,7 +28,7 @@
 - `../scripts/verify-sanitizers.sh`：串行 `asan-ubsan` + `tsan` 构建与 CTest 验证门禁脚本（含 `setarch -R` 探测与 `--repeat=N` 复跑）。
 - `../include/httpserver/build_info.h` / `../src/build_info.cpp`：核心库构建元信息与私有 OpenSSL 3 链接校验。
 - `../include/httpserver/net/` / `../src/net/`：连续 `Buffer`（含 `readv()` 零预算守卫与 `swap` 强制缩容）、纯 Linux 私有 `EpollPoller`（LT、`EPOLL_CTL_DEL(nullptr)`、`EINTR` 立即重检截止时间）与 `SocketOps`（`accept4`、`MSG_NOSIGNAL`、`eventfd`、`recvDiscard`、`getrlimit(RLIMIT_NOFILE)`）、主从多 **Sub Loop** `EventLoop` / `Connection`（`SharedServerState`、`PendingConnection`、零丢失 `eventfd` 唤醒、`EMFILE`/`ENFILE` 短退避、单 `std::multimap` 多维超时归并、每轮收发预算、入出站背压硬上限、`ConnId` 四步同步关闭与 RFC 9112 明文半关闭读弃）及 `Server`。
-- `../include/httpserver/transport/transport.h` / `../src/transport/plain_transport.cpp`：无 socket 依赖的 `Transport` 策略接口与 `PlainTransport` 直通实现。
+- `../include/httpserver/transport/transport.h` / `../include/httpserver/transport/tls_config.h` / `../include/httpserver/transport/tls_context.h` / `../src/transport/plain_transport.cpp` / `../src/transport/tls_context.cpp` / `../src/transport/tls_transport.h` / `../src/transport/tls_transport.cpp`：无 socket 依赖的 `Transport` 策略接口、`PlainTransport` 直通实现、隐藏 OpenSSL 细节的只读共享 `TlsContext` 与 OpenSSL 3 Memory BIO `TlsTransport`（固定 `16 KiB` 在途块、防溢出出站校验、三步 EOF 与 TLS 1.2/1.3 差异化被动关闭）。
 - `../include/httpserver/http/` / `../src/http/`：共享扁平 ASCII 小写 `HeaderMap`、单一方法表与状态短语 `http_types`、自持有 `HttpRequest`、四级 `Content-Length` 规则 `HttpResponse` 及基础增量 `HttpParser`。
 - `../examples/demo_server/main.cpp`：示例服务最小入口（当前支持 `--version` 自证构建元信息，`nlohmann/json` 严格隔离于示例目标）。
 - `../tests/unit/` / `../tests/integration/`：按 `unit` 与 `integration` CTest 标签分层的 GoogleTest 测试集。

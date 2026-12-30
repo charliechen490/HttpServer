@@ -87,8 +87,10 @@ void Connection::handleEvent(std::uint32_t events) {
         return;
     }
 
-    if (state_ == State::kOpen && !peerHalfClosed_ && !readPaused_ &&
-        (events & (kEventRead | kEventRdHup)) != 0) {
+    const bool canRead =
+        (state_ == State::kOpen && !peerHalfClosed_ && !readPaused_) ||
+        (state_ == State::kDrainingOutput && !peerHalfClosed_ && transport_->needsWireInput());
+    if (canRead && (events & (kEventRead | kEventRdHup)) != 0) {
         handleRead();
         if (closed_) {
             return;
@@ -107,9 +109,21 @@ void Connection::handleEvent(std::uint32_t events) {
     }
 }
 
+void Connection::handleContinuation() {
+    continuationScheduled_ = false;
+    if (closed_) {
+        return;
+    }
+    roundWriteBudgetRemaining_ = perRoundWriteBudget_;
+    if (state_ == State::kOpen || state_ == State::kDrainingOutput) {
+        driveOutbound(true);
+    }
+}
+
 void Connection::handleRead() {
     std::size_t remainingBudget = perRoundReadBudget_;
-    while (!closed_ && state_ == State::kOpen && remainingBudget > 0) {
+    while (!closed_ && (state_ == State::kOpen || state_ == State::kDrainingOutput) &&
+           remainingBudget > 0) {
         const ReadFdResult res = wireInputBuffer_.readFd(fd_.get(), remainingBudget);
         if (res.budgetZero) {
             break;
@@ -122,17 +136,62 @@ void Connection::handleRead() {
             return;
         }
         if (res.eof) {
-            transport_->onWireEof(appInputBuffer_);
-            onPeerHalfClose();
+            peerTcpEof_ = true;
+            const bool wasHandshakeDone = transport_->isHandshakeComplete();
+            const bool wasOutboundEmpty = (totalOutboundPending() == 0);
+            const TransportStatus eofStatus =
+                transport_->onWireEof(wireInputBuffer_, appInputBuffer_, wireOutputBuffer_);
+            if (!wasHandshakeDone && transport_->isHandshakeComplete()) {
+                handshakeDeadline_.reset();
+            }
+            if (eofStatus == TransportStatus::kError) {
+                closeNow();
+                return;
+            }
+            if (totalOutboundPending() > 0) {
+                driveOutbound(wasOutboundEmpty, eofStatus == TransportStatus::kWantRead);
+                if (closed_) {
+                    return;
+                }
+            }
+            onPeerClose(true);
             return;
         }
 
         remainingBudget -= res.bytesRead;
         idleDeadline_.reset();
 
-        if (transport_->onWireInput(wireInputBuffer_, appInputBuffer_) == TransportStatus::kError) {
+        const bool wasHandshakeDone = transport_->isHandshakeComplete();
+        const bool wasOutboundEmpty = (totalOutboundPending() == 0);
+        const TransportStatus ioStatus =
+            transport_->onWireInput(wireInputBuffer_, appInputBuffer_, wireOutputBuffer_);
+        if (!wasHandshakeDone && transport_->isHandshakeComplete()) {
+            handshakeDeadline_.reset();
+        }
+        if (ioStatus == TransportStatus::kError) {
             closeNow();
             return;
+        }
+
+        if (totalOutboundPending() > 0) {
+            driveOutbound(wasOutboundEmpty, ioStatus == TransportStatus::kWantRead);
+            if (closed_) {
+                return;
+            }
+        }
+
+        if (state_ == State::kDrainingOutput) {
+            // Never parse new HTTP requests while draining output.
+            appInputBuffer_.retrieveAll();
+            if (ioStatus == TransportStatus::kClosed) {
+                onPeerClose(false);
+                return;
+            }
+            if (!transport_->needsWireInput()) {
+                updateEpollEvents(epollEvents_ & ~(kEventRead | kEventRdHup));
+                break;
+            }
+            continue;
         }
 
         // Independent application-layer hard cap (abnormal close, no HTTP response).
@@ -141,63 +200,14 @@ void Connection::handleRead() {
             return;
         }
 
-        while (!closed_ && state_ == State::kOpen) {
-            if (loop_.isDraining()) {
-                if (requestInProgress_ || parser_.hasParsedRequestLine()) {
-                    sendErrorAndClose(HttpStatus::kServiceUnavailable);
-                    return;
-                }
-                break;
-            }
+        if (ioStatus == TransportStatus::kClosed) {
+            onPeerClose(false);
+            return;
+        }
 
-            const ParseOutcome outcome = parser_.parse(appInputBuffer_);
-            lastParseStatus_ = outcome.status;
-            if (outcome.status == ParseStatus::kNeedMoreData) {
-                requestInProgress_ =
-                    parser_.hasParsedRequestLine() || !appInputBuffer_.empty();
-                if (appInputBuffer_.readableBytes() >= maxAppInputBytes_) {
-                    closeNow();
-                    return;
-                }
-                break;
-            }
-            if (outcome.status == ParseStatus::kError) {
-                sendErrorAndClose(outcome.errorStatus);
-                return;
-            }
-
-            headerDeadline_.reset();
-            bodyDeadline_.reset();
-            requestInProgress_ = false;
-
-            HttpRequest req = parser_.takeRequest();
-            const HttpMethod reqMethod = req.method();
-            const bool reqKeepAlive = req.keepAlive();
-            parser_.reset();
-            lastParseStatus_ = ParseStatus::kNeedMoreData;
-
-            HttpResponse resp;
-            if (requestHandler_) {
-                requestHandler_(req, resp);
-            } else {
-                resp.setStatus(HttpStatus::kNotFound);
-                resp.setBody("Not Found");
-            }
-
-            if (loop_.isDraining()) {
-                resp.setCloseConnection(true);
-            }
-
-            const bool shouldClose = !reqKeepAlive || resp.closeConnection() || loop_.isDraining();
-
-            Buffer serialized;
-            resp.serializeTo(serialized, reqMethod, !shouldClose);
-            send(serialized.readableView());
+        if (transport_->isHandshakeComplete() && state_ == State::kOpen) {
+            processAppInput(false);
             if (closed_) {
-                return;
-            }
-            if (shouldClose) {
-                beginGracefulClose();
                 return;
             }
         }
@@ -211,14 +221,151 @@ void Connection::handleRead() {
     }
 }
 
+void Connection::processAppInput(bool peerClosed) {
+    while (!closed_ && state_ == State::kOpen) {
+        if (loop_.isDraining()) {
+            if (!peerClosed && (requestInProgress_ || parser_.hasParsedRequestLine())) {
+                sendErrorAndClose(HttpStatus::kServiceUnavailable);
+                return;
+            }
+            break;
+        }
+
+        const ParseOutcome outcome = parser_.parse(appInputBuffer_);
+        lastParseStatus_ = outcome.status;
+        if (outcome.status == ParseStatus::kNeedMoreData) {
+            if (peerClosed) {
+                // Reject any incomplete request after peer close.
+                requestInProgress_ = false;
+                appInputBuffer_.retrieveAll();
+                break;
+            }
+            requestInProgress_ =
+                parser_.hasParsedRequestLine() || !appInputBuffer_.empty();
+            if (appInputBuffer_.readableBytes() >= maxAppInputBytes_) {
+                closeNow();
+                return;
+            }
+            break;
+        }
+        if (outcome.status == ParseStatus::kError) {
+            if (peerClosed) {
+                requestInProgress_ = false;
+                appInputBuffer_.retrieveAll();
+                break;
+            }
+            sendErrorAndClose(outcome.errorStatus);
+            return;
+        }
+
+        headerDeadline_.reset();
+        bodyDeadline_.reset();
+        requestInProgress_ = false;
+
+        activeRequestSeq_ = nextRequestSeq_++;
+        HttpRequest req = parser_.takeRequest();
+        const HttpMethod reqMethod = req.method();
+        const bool reqKeepAlive = req.keepAlive();
+        parser_.reset();
+        lastParseStatus_ = ParseStatus::kNeedMoreData;
+
+        HttpResponse resp;
+        if (requestHandler_) {
+            requestHandler_(req, resp);
+        } else {
+            resp.setStatus(HttpStatus::kNotFound);
+            resp.setBody("Not Found");
+        }
+
+        if (peerClosed || loop_.isDraining()) {
+            resp.setCloseConnection(true);
+        }
+
+        const bool shouldClose =
+            peerClosed || !reqKeepAlive || resp.closeConnection() || loop_.isDraining();
+
+        Buffer serialized;
+        resp.serializeTo(serialized, reqMethod, !shouldClose);
+        send(serialized.readableView());
+        if (closed_) {
+            return;
+        }
+        if (shouldClose) {
+            if (peerClosed) {
+                // Discard any further pipelined bytes after the single admitted request.
+                appInputBuffer_.retrieveAll();
+            }
+            beginGracefulClose();
+            return;
+        }
+    }
+}
+
 void Connection::handleClosingDiscard() {
-    char discardBuf[8192];
+    if (!transport_->isEncrypted()) {
+        char discardBuf[8192];
+        std::size_t remaining = perRoundReadBudget_;
+        while (!closed_ && remaining > 0) {
+            const std::size_t toRead = std::min(remaining, sizeof(discardBuf));
+            int err = 0;
+            const ssize_t n = socket_ops::recvDiscard(fd_.get(), discardBuf, toRead, err);
+            if (n == 0) {
+                peerTcpEof_ = true;
+                peerHalfClosed_ = true;
+                closeNow();
+                return;
+            }
+            if (n < 0) {
+                if (err == EAGAIN || err == EWOULDBLOCK) {
+                    break;
+                }
+                closeNow();
+                return;
+            }
+            remaining -= static_cast<std::size_t>(n);
+        }
+        return;
+    }
+
+    // TLS active Closing:
+    // 1. Feed rbio and loop SSL_read_ex() discard until peer close_notify.
+    // 2. After peer close_notify, keep doing bounded raw recvDiscard() until real TCP EOF.
     std::size_t remaining = perRoundReadBudget_;
     while (!closed_ && remaining > 0) {
+        if (!transport_->peerCloseNotifyReceived()) {
+            const ReadFdResult res = wireInputBuffer_.readFd(fd_.get(), remaining);
+            if (res.budgetZero) {
+                break;
+            }
+            if (res.err != 0) {
+                if (res.err == EAGAIN || res.err == EWOULDBLOCK) {
+                    break;
+                }
+                closeNow();
+                return;
+            }
+            if (res.eof) {
+                peerTcpEof_ = true;
+                peerHalfClosed_ = true;
+                (void)transport_->discardWireEof(wireInputBuffer_);
+                closeNow();
+                return;
+            }
+            remaining -= res.bytesRead;
+            const TransportStatus st = transport_->discardWireInput(wireInputBuffer_);
+            if (st == TransportStatus::kError) {
+                closeNow();
+                return;
+            }
+            continue;
+        }
+
+        char discardBuf[8192];
         const std::size_t toRead = std::min(remaining, sizeof(discardBuf));
         int err = 0;
         const ssize_t n = socket_ops::recvDiscard(fd_.get(), discardBuf, toRead, err);
         if (n == 0) {
+            peerTcpEof_ = true;
             peerHalfClosed_ = true;
             closeNow();
             return;
@@ -238,6 +385,10 @@ void Connection::send(std::string_view data) {
     if (closed_ || data.empty()) {
         return;
     }
+    if (!transport_->isHandshakeComplete()) {
+        closeNow();
+        return;
+    }
 
     const std::size_t total = totalOutboundPending();
     if (total > maxWriteBufferBytes_ || data.size() > maxWriteBufferBytes_ - total) {
@@ -246,61 +397,117 @@ void Connection::send(std::string_view data) {
     }
 
     const bool wasEmpty = (total == 0);
-    if (transport_->writePlaintext(data, wireOutputBuffer_) == TransportStatus::kError) {
+    const TransportStatus ws = transport_->writePlaintext(data, wireOutputBuffer_);
+    if (ws == TransportStatus::kError) {
         closeNow();
+        return;
+    }
+    if (ws == TransportStatus::kClosed) {
         return;
     }
 
     if (wasEmpty) {
         // Queue-empty direct-write Fast Path capped by per-round write budget.
-        (void)flushWireOutput(roundWriteBudgetRemaining_);
-        if (closed_) {
-            return;
-        }
-        if (totalOutboundPending() > 0) {
-            idleDeadline_.reset();
-            if (!writeStallDeadline_ && writeStallTimeout_.count() > 0) {
-                writeStallDeadline_ = Clock::now() + writeStallTimeout_;
-            }
-            enableWriting();
-        } else {
-            writeStallDeadline_.reset();
-            disableWriting();
-        }
+        driveOutbound(true, ws == TransportStatus::kWantRead);
     } else {
         // Appending to a non-empty queue never resets writeStallDeadline_.
         idleDeadline_.reset();
-        enableWriting();
-    }
-
-    if (!closed_) {
-        syncTimer();
+        if (!wireOutputBuffer_.empty()) {
+            enableWriting();
+        } else if (ws != TransportStatus::kWantRead &&
+                   transport_->needsOutboundContinuation()) {
+            scheduleContinuation();
+        }
+        if (!closed_) {
+            syncTimer();
+        }
     }
 }
 
 void Connection::handleWrite() {
-    (void)flushWireOutput(roundWriteBudgetRemaining_);
+    driveOutbound(true);
+}
+
+void Connection::driveOutbound(bool allowFastPath, bool waitForWireRead) {
     if (closed_) {
         return;
     }
 
-    if (transport_->flushOutbound(wireOutputBuffer_) == TransportStatus::kError) {
-        closeNow();
+    bool flushWaitingForRead = waitForWireRead;
+
+    while (!closed_) {
+        if (wireOutputBuffer_.empty() && transport_->needsOutboundContinuation() &&
+            !flushWaitingForRead) {
+            if (roundWriteBudgetRemaining_ == 0 && allowFastPath) {
+                break;
+            }
+            const TransportStatus fl = transport_->flushOutbound(wireOutputBuffer_);
+            if (fl == TransportStatus::kError) {
+                closeNow();
+                return;
+            }
+            if (fl == TransportStatus::kWantRead) {
+                flushWaitingForRead = true;
+            }
+        }
+
+        if (!allowFastPath || wireOutputBuffer_.empty() || roundWriteBudgetRemaining_ == 0) {
+            break;
+        }
+
+        const std::size_t before = wireOutputBuffer_.readableBytes();
+        (void)flushWireOutput(roundWriteBudgetRemaining_);
+        if (closed_) {
+            return;
+        }
+        if (wireOutputBuffer_.readableBytes() == before) {
+            // Kernel returned EAGAIN/EWOULDBLOCK.
+            break;
+        }
+    }
+
+    if (closed_) {
         return;
     }
 
-    if (totalOutboundPending() == 0) {
+    const std::size_t remainingTotal = totalOutboundPending();
+    if (remainingTotal == 0) {
         writeStallDeadline_.reset();
         disableWriting();
         if (closed_) {
             return;
         }
         if (state_ == State::kDrainingOutput) {
-            enterClosingAfterOutputDrained();
+            if (transport_->isLocalShutdownQueued()) {
+                enterClosingAfterOutputDrained();
+            } else if (!flushWaitingForRead && transport_->needsOutboundContinuation()) {
+                scheduleContinuation();
+            } else if (!transport_->needsWireInput()) {
+                closeNow();
+            }
             return;
         }
         updateProtocolTimers(Clock::now());
+        return;
+    }
+
+    idleDeadline_.reset();
+    if (!writeStallDeadline_ && writeStallTimeout_.count() > 0) {
+        writeStallDeadline_ = Clock::now() + writeStallTimeout_;
+    }
+
+    if (!wireOutputBuffer_.empty()) {
+        enableWriting();
     } else {
+        disableWriting();
+        if (!closed_ && !flushWaitingForRead && transport_->needsOutboundContinuation()) {
+            // Budget exhausted with wireOutput empty and plaintext still pending:
+            // proactively schedule next-round continuation on the owning EventLoop.
+            scheduleContinuation();
+        }
+    }
+
+    if (!closed_) {
         syncTimer();
     }
 }
@@ -343,19 +550,47 @@ std::size_t Connection::flushWireOutput(std::size_t budget) {
     return totalSent;
 }
 
-void Connection::onPeerHalfClose() {
+void Connection::onPeerClose(bool isTcpEof) {
     peerHalfClosed_ = true;
+    if (isTcpEof) {
+        peerTcpEof_ = true;
+    }
     clearRequestDeadlines();
+    anchorCloseDeadline(Clock::now());
     updateEpollEvents(epollEvents_ & ~(kEventRead | kEventRdHup));
     if (closed_) {
         return;
     }
-    if (totalOutboundPending() > 0) {
-        beginGracefulClose();
-    } else {
-        (void)transport_->initiateShutdown(wireOutputBuffer_);
-        socket_ops::shutdownWrite(fd_.get());
+
+    if (!transport_->isHandshakeComplete()) {
         closeNow();
+        return;
+    }
+
+    if (state_ == State::kOpen && transport_->allowsWriteAfterPeerClose()) {
+        // Plaintext or TLS 1.3: finish any already-complete admitted request,
+        // reject incomplete requests, then emit close_notify and drain.
+        if (!appInputBuffer_.empty()) {
+            processAppInput(true);
+            if (closed_) {
+                return;
+            }
+        }
+        appInputBuffer_.retrieveAll();
+        if (state_ == State::kOpen) {
+            beginGracefulClose();
+        }
+        return;
+    }
+
+    // TLS 1.2 passive close (or already draining): discard unencrypted plaintext
+    // and finish draining any already-queued close_notify.
+    appInputBuffer_.retrieveAll();
+    if (state_ == State::kOpen) {
+        beginGracefulClose();
+    } else if (state_ == State::kDrainingOutput && totalOutboundPending() == 0 &&
+               transport_->isLocalShutdownQueued()) {
+        enterClosingAfterOutputDrained();
     }
 }
 
@@ -372,38 +607,44 @@ void Connection::sendErrorAndClose(HttpStatus status) {
     }
 }
 
-void Connection::beginGracefulClose() {
-    if (closed_ || state_ != State::kOpen) {
-        return;
-    }
-
-    state_ = State::kDrainingOutput;
-    clearRequestDeadlines();
-
-    const Clock::time_point now = Clock::now();
+void Connection::anchorCloseDeadline(Clock::time_point now) noexcept {
     Clock::time_point deadline = now + shutdownTimeout_;
     if (loop_.isDraining()) {
         deadline = std::min(deadline, loop_.drainDeadline());
     }
     tightenDeadline(closeDeadline_, deadline);
+}
 
-    updateEpollEvents(epollEvents_ & ~(kEventRead | kEventRdHup));
+void Connection::beginGracefulClose() {
+    if (closed_ || state_ != State::kOpen) {
+        return;
+    }
+    if (!transport_->isHandshakeComplete()) {
+        closeNow();
+        return;
+    }
+
+    state_ = State::kDrainingOutput;
+    clearRequestDeadlines();
+    anchorCloseDeadline(Clock::now());
+
+    const bool wasEmpty = (totalOutboundPending() == 0);
+    const TransportStatus shutStatus = transport_->initiateShutdown(wireOutputBuffer_);
+    if (shutStatus == TransportStatus::kError) {
+        closeNow();
+        return;
+    }
+
+    std::uint32_t nextEvents = epollEvents_;
+    if (!transport_->needsWireInput() || peerHalfClosed_) {
+        nextEvents &= ~(kEventRead | kEventRdHup);
+    }
+    updateEpollEvents(nextEvents);
     if (closed_) {
         return;
     }
 
-    if (totalOutboundPending() == 0) {
-        enterClosingAfterOutputDrained();
-        return;
-    }
-
-    if (!writeStallDeadline_ && writeStallTimeout_.count() > 0) {
-        writeStallDeadline_ = now + writeStallTimeout_;
-    }
-    enableWriting();
-    if (!closed_) {
-        syncTimer();
-    }
+    driveOutbound(wasEmpty, shutStatus == TransportStatus::kWantRead);
 }
 
 void Connection::enterClosingAfterOutputDrained() {
@@ -411,26 +652,43 @@ void Connection::enterClosingAfterOutputDrained() {
         return;
     }
 
-    (void)transport_->initiateShutdown(wireOutputBuffer_);
     socket_ops::shutdownWrite(fd_.get());
     appInputBuffer_.retrieveAll();
-    wireInputBuffer_.retrieveAll();
+    if (!transport_->isEncrypted()) {
+        wireInputBuffer_.retrieveAll();
+    }
     writeStallDeadline_.reset();
     disableWriting();
     if (closed_) {
         return;
     }
 
-    if (peerHalfClosed_ || shutdownTimeout_.count() <= 0) {
+    if (peerTcpEof_ || shutdownTimeout_.count() <= 0) {
         closeNow();
         return;
     }
 
     state_ = State::kClosing;
     readPaused_ = false;
+
+    if (transport_->isEncrypted() && !transport_->peerCloseNotifyReceived()) {
+        const TransportStatus st = transport_->discardWireInput(wireInputBuffer_);
+        if (st == TransportStatus::kError) {
+            closeNow();
+            return;
+        }
+    }
+
     updateEpollEvents((epollEvents_ | kEventRead | kEventRdHup) & ~kEventWrite);
     if (!closed_) {
         syncTimer();
+    }
+}
+
+void Connection::scheduleContinuation() {
+    if (!closed_ && !continuationScheduled_) {
+        continuationScheduled_ = true;
+        loop_.scheduleContinuation(id_);
     }
 }
 
@@ -472,6 +730,10 @@ void Connection::onServerDrain(Clock::time_point drainDeadline) {
         syncTimer();
         return;
     }
+    if (!transport_->isHandshakeComplete()) {
+        closeNow();
+        return;
+    }
     if (totalOutboundPending() > 0) {
         beginGracefulClose();
     } else if (requestInProgress_ || parser_.hasParsedRequestLine()) {
@@ -490,7 +752,7 @@ void Connection::closeNow() {
 
 bool Connection::needsMoreInputToProgress() const noexcept {
     return state_ == State::kClosing || !transport_->isHandshakeComplete() ||
-           lastParseStatus_ == ParseStatus::kNeedMoreData;
+           transport_->needsWireInput() || lastParseStatus_ == ParseStatus::kNeedMoreData;
 }
 
 void Connection::clearRequestDeadlines() noexcept {
@@ -515,6 +777,10 @@ void Connection::updateReadBackpressure() {
 
 void Connection::updateProtocolTimers(Clock::time_point now) {
     if (closed_ || state_ != State::kOpen) {
+        return;
+    }
+    if (!transport_->isHandshakeComplete()) {
+        syncTimer();
         return;
     }
     if (parser_.inBodyPhase()) {

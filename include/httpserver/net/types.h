@@ -3,11 +3,13 @@
 #include "httpserver/http/http_parser.h"
 #include "httpserver/http/http_request.h"
 #include "httpserver/http/http_response.h"
+#include "httpserver/transport/tls_config.h"
 
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 
 namespace httpserver {
@@ -43,6 +45,7 @@ struct ServerConfig {
     std::chrono::milliseconds shutdownTimeout{5000};
     std::chrono::milliseconds writeStallTimeout{15000};
     HttpParserLimits parserLimits{};
+    std::optional<TlsConfig> tls;
 };
 
 using RequestHandler = std::function<void(const HttpRequest&, HttpResponse&)>;

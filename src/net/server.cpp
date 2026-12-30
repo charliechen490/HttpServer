@@ -1,9 +1,11 @@
 #include "httpserver/net/server.h"
 
+#include "httpserver/transport/tls_context.h"
 #include "net/event_loop.h"
 #include "net/shared_server_state.h"
 #include "net/socket_ops.h"
 
+#include <limits>
 #include <utility>
 
 namespace httpserver {
@@ -33,7 +35,23 @@ bool Server::validateConfig() const noexcept {
         return false;
     }
 
-    if (limits.maxHeaderBytes > config_.readHighWaterMark ||
+    std::size_t tlsHeaderReserve = 0;
+    if (config_.tls.has_value()) {
+        const TlsConfig& tls = *config_.tls;
+        if (tls.certChainFile.empty() || tls.privateKeyFile.empty() ||
+            tls.maxTlsInputBytes == 0 || tls.tlsWriteHeadroom == 0 ||
+            tls.ciphertextPacingWaterMark == 0) {
+            return false;
+        }
+        if (config_.maxWriteBufferBytes >
+            std::numeric_limits<std::size_t>::max() - tls.tlsWriteHeadroom) {
+            return false;
+        }
+        tlsHeaderReserve = kTlsRecordHeadroom;
+    }
+
+    if (limits.maxHeaderBytes > std::numeric_limits<std::size_t>::max() - tlsHeaderReserve ||
+        limits.maxHeaderBytes + tlsHeaderReserve > config_.readHighWaterMark ||
         config_.readLowWaterMark > config_.readHighWaterMark ||
         config_.readHighWaterMark > config_.maxAppInputBytes) {
         return false;
@@ -55,6 +73,15 @@ bool Server::start() {
         return false;
     }
 
+    std::shared_ptr<const TlsContext> tlsContext;
+    if (config_.tls.has_value()) {
+        std::string tlsError;
+        tlsContext = TlsContext::create(*config_.tls, &tlsError);
+        if (!tlsContext) {
+            return false;
+        }
+    }
+
     sharedState_->resetForStart();
 
     std::vector<std::unique_ptr<detail::EventLoop>> subLoops;
@@ -64,7 +91,7 @@ bool Server::start() {
 
     for (std::size_t i = 0; i < config_.ioThreads; ++i) {
         auto sub = std::make_unique<detail::EventLoop>(
-            detail::LoopRole::kSub, config_, requestHandler_, sharedState_);
+            detail::LoopRole::kSub, config_, requestHandler_, sharedState_, tlsContext);
         std::uint16_t ignoredPort = 0;
         if (!sub->init(ignoredPort)) {
             return false;
@@ -74,7 +101,12 @@ bool Server::start() {
     }
 
     auto mainLoop = std::make_unique<detail::EventLoop>(
-        detail::LoopRole::kMain, config_, requestHandler_, sharedState_, std::move(subLoopPtrs));
+        detail::LoopRole::kMain,
+        config_,
+        requestHandler_,
+        sharedState_,
+        tlsContext,
+        std::move(subLoopPtrs));
     std::uint16_t port = 0;
     if (!mainLoop->init(port)) {
         return false;

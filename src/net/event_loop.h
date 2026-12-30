@@ -1,6 +1,7 @@
 #pragma once
 
 #include "httpserver/net/types.h"
+#include "httpserver/transport/tls_context.h"
 #include "net/connection.h"
 #include "net/epoll_poller.h"
 #include "net/shared_server_state.h"
@@ -36,6 +37,7 @@ public:
               ServerConfig config,
               RequestHandler requestHandler,
               std::shared_ptr<SharedServerState> sharedState,
+              std::shared_ptr<const TlsContext> tlsContext = nullptr,
               std::vector<EventLoop*> subLoops = {});
     ~EventLoop() = default;
 
@@ -62,6 +64,7 @@ public:
 
     // Loop-thread-only helpers invoked by Connection.
     bool modifyPoller(int fd, ConnId id, std::uint32_t events) noexcept;
+    void scheduleContinuation(ConnId id);
     void updateConnectionTimer(Connection& conn, Clock::time_point deadline);
     void cancelConnectionTimer(Connection& conn) noexcept;
     void closeConnection(ConnId id);
@@ -84,6 +87,7 @@ private:
     ServerConfig config_;
     RequestHandler requestHandler_;
     std::shared_ptr<SharedServerState> sharedState_;
+    std::shared_ptr<const TlsContext> tlsContext_;
     std::vector<EventLoop*> subLoops_;
 
     EpollPoller poller_;
@@ -96,6 +100,7 @@ private:
 
     std::unordered_map<ConnId, std::shared_ptr<Connection>> connections_;
     Connection::TimerMap timers_;
+    std::vector<ConnId> deferredContinuations_;
 
     // Guarded strictly by pendingMutex_ for wakeup submission and teardown.
     std::mutex pendingMutex_;

@@ -45,6 +45,8 @@ set(HTTPSERVER_CORE_SOURCES
     src/http/http_response.cpp
     src/http/http_parser.cpp
     src/transport/plain_transport.cpp
+    src/transport/tls_context.cpp
+    src/transport/tls_transport.cpp
 )
 
 add_library(httpserver_core STATIC ${HTTPSERVER_CORE_SOURCES})

@@ -29,13 +29,21 @@ set(HTTPSERVER_UNIT_TEST_SOURCES
     unit/buffer_test.cpp
     unit/http_message_test.cpp
     unit/plain_transport_test.cpp
+    unit/tls_transport_test.cpp
 )
 
 add_executable(httpserver_unit_tests ${HTTPSERVER_UNIT_TEST_SOURCES})
+target_include_directories(httpserver_unit_tests
+    PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${CMAKE_SOURCE_DIR}/src"
+)
 target_link_libraries(httpserver_unit_tests
     PRIVATE
         httpserver::core
         httpserver_project_warnings
+        OpenSSL::SSL
+        OpenSSL::Crypto
         GTest::gtest_main
 )
 
@@ -50,13 +58,20 @@ set(HTTPSERVER_INTEGRATION_TEST_SOURCES
     integration/smoke_integration_test.cpp
     integration/single_loop_http_test.cpp
     integration/multi_loop_reactor_test.cpp
+    integration/https_tls_test.cpp
 )
 
 add_executable(httpserver_integration_tests ${HTTPSERVER_INTEGRATION_TEST_SOURCES})
+target_include_directories(httpserver_integration_tests
+    PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+)
 target_link_libraries(httpserver_integration_tests
     PRIVATE
         httpserver::core
         httpserver_project_warnings
+        OpenSSL::SSL
+        OpenSSL::Crypto
         GTest::gtest_main
 )
 
