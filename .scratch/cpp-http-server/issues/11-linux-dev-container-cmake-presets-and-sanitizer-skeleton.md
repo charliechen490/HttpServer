@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] Ubuntu 24.04 Linux 开发容器预装 Clang/LLD/LLVM（构建期验证无后缀 `clang++` 与 `llvm-symbolizer` 在 `PATH` 中直接可用）、备用 GCC 13、CMake、Ninja、OpenSSL 3 开发包、预缓存锁定版本的 GoogleTest 源码、示例用 JSON 库、`gdb`、`curl` 与 `wrk`，并配备标准化启动包装自动注入 `SYS_PTRACE`、`seccomp=unconfined` 与 `nofile=65536`。
 - [x] CMake C++17 配置禁用编译器私有扩展并导出编译数据库，产出单一核心静态库 `httpserver_core`（附别名 `httpserver::core`），采用扁平 `httpserver` 命名空间（内部实现归入 `httpserver::detail`）与显式模块源文件列表（无通配递归扫描、无硬编码系统头路径），以 `PRIVATE` 方式链接 OpenSSL 3（版本 `>= 3.0`）与线程库，核心库零 `nlohmann/json` 依赖且所有第三方头文件按 `SYSTEM` 引入。

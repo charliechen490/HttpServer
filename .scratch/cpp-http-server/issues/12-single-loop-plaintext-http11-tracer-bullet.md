@@ -4,7 +4,7 @@
 
 **Blocked by:** 11: Linux 开发容器、CMake 构建预设与 Sanitizer 最小闭环
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] 连续 `Buffer`（默认初始容量 `4 KiB`，无固定 prepend 预留）严格区分 `size()` 与 `capacity()` 绝不越界写入，空间不足时优先前移复用再扩容，空载且 `capacity() > 64 KiB` 时通过 `swap` 强制归还多余堆容量；`readv()` 栈上 `64 KiB` `extrabuf` 聚散读落实零预算守卫（剩余预算为 `0` 时不调用 `readv()` 以防误判 EOF）与双 `iovec` 总长封顶，`readableView()` 返回严格临时只读借用且任何修改立即使其失效；`unit` 测试覆盖上述全部不变量。
 - [x] 纯 Linux `EpollPoller`（`epoll_create1(EPOLL_CLOEXEC)`、默认水平触发 LT，不启用 ET 与 `EPOLLONESHOT`）与 `SocketOps`（非阻塞监听、`accept4(..., SOCK_NONBLOCK | SOCK_CLOEXEC)`、`send`/`sendmsg` 统一附带 `MSG_NOSIGNAL`）严格隐藏于私有实现内部，不向上层对外头文件泄露 Linux 系统头。
