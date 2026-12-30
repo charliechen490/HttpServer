@@ -40,6 +40,7 @@ set(HTTPSERVER_CORE_SOURCES
     src/net/connection.cpp
     src/net/event_loop.cpp
     src/net/worker_pool.cpp
+    src/net/signal_bridge.cpp
     src/net/server.cpp
     src/http/header_map.cpp
     src/http/http_request.cpp

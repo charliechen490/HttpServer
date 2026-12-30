@@ -36,6 +36,7 @@ set(HTTPSERVER_UNIT_TEST_SOURCES
     unit/plain_transport_test.cpp
     unit/tls_transport_test.cpp
     unit/worker_pool_test.cpp
+    unit/signal_bridge_test.cpp
 )
 
 add_executable(httpserver_unit_tests ${HTTPSERVER_UNIT_TEST_SOURCES})
@@ -69,6 +70,7 @@ set(HTTPSERVER_INTEGRATION_TEST_SOURCES
     integration/router_middleware_cors_test.cpp
     integration/observability_integration_test.cpp
     integration/worker_pool_integration_test.cpp
+    integration/graceful_shutdown_test.cpp
 )
 
 add_executable(httpserver_integration_tests ${HTTPSERVER_INTEGRATION_TEST_SOURCES})

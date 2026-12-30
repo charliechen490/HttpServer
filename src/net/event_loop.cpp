@@ -373,10 +373,10 @@ void EventLoop::beginDrain() {
     draining_ = true;
     drainDeadline_ = Clock::now() + config_.drainTimeout;
     sharedState_->publishDrain(drainDeadline_);
+    removeAndCloseListenFd();
     if (workerPool_ != nullptr) {
         workerPool_->beginDrain(drainDeadline_);
     }
-    removeAndCloseListenFd();
 
     if (!subLoops_.empty()) {
         for (EventLoop* sub : subLoops_) {
