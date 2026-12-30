@@ -52,9 +52,11 @@ bool MemorySessionStorage::erase(const std::string& id) {
     return erased;
 }
 
-bool MemorySessionStorage::removeIfSameAndExpired(const std::string& id,
-                                                    const std::shared_ptr<Session>& expected,
-                                                    Session::Clock::time_point now) {
+bool MemorySessionStorage::removeIfSameAndExpired(
+    const std::string& id,
+    const std::shared_ptr<Session>& expected,
+    Session::Clock::time_point now,
+    std::optional<std::chrono::milliseconds> maxLifetime) {
     if (!expected) {
         return false;
     }
@@ -63,9 +65,14 @@ bool MemorySessionStorage::removeIfSameAndExpired(const std::string& id,
     {
         std::unique_lock<std::shared_mutex> lock(shard.mutex);
         const auto it = shard.sessions.find(id);
-        if (it != shard.sessions.end() && it->second == expected && now >= it->second->expiresAt()) {
-            shard.sessions.erase(it);
-            evicted = true;
+        if (it != shard.sessions.end() && it->second == expected) {
+            const bool idleExpired = now >= it->second->expiresAt();
+            const bool absExpired =
+                maxLifetime.has_value() && now >= (it->second->createdAt() + *maxLifetime);
+            if (idleExpired || absExpired) {
+                shard.sessions.erase(it);
+                evicted = true;
+            }
         }
     }
     if (evicted) {

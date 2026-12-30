@@ -162,10 +162,12 @@ public:
 
     bool erase(const std::string& id) override { return inner_->erase(id); }
 
-    bool removeIfSameAndExpired(const std::string& id,
-                                const std::shared_ptr<httpserver::Session>& expected,
-                                httpserver::Session::Clock::time_point now) override {
-        return inner_->removeIfSameAndExpired(id, expected, now);
+    bool removeIfSameAndExpired(
+        const std::string& id,
+        const std::shared_ptr<httpserver::Session>& expected,
+        httpserver::Session::Clock::time_point now,
+        std::optional<std::chrono::milliseconds> maxLifetime = std::nullopt) override {
+        return inner_->removeIfSameAndExpired(id, expected, now, maxLifetime);
     }
 
     std::size_t sweepShard(std::size_t shardIdx,

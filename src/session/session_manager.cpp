@@ -171,7 +171,7 @@ std::shared_ptr<Session> SessionManager::getSession(const std::string& id,
     const Clock::time_point absDeadline = session->createdAt() + config_.maxLifetime;
 
     if (currentNow >= expiresAt || currentNow >= absDeadline) {
-        if (storage_->removeIfSameAndExpired(id, session, currentNow)) {
+        if (storage_->removeIfSameAndExpired(id, session, currentNow, config_.maxLifetime)) {
             releaseSlot();
         }
         return nullptr;

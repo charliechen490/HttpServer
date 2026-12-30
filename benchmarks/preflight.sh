@@ -14,6 +14,7 @@
 set -euo pipefail
 
 BINARY="./build/release/examples/httpserver_demo"
+SKIP_BINARY=0
 STRICT=0
 
 usage() {
@@ -27,6 +28,7 @@ Options:
   --binary PATH      Path to Release httpserver_demo binary
                      (default: ./build/release/examples/httpserver_demo)
   --binary=PATH      Same as --binary PATH
+  --skip-binary      Skip local binary validation (for remote --target-url mode)
   --strict           Treat WARN results as non-zero exit (code 1)
   --help, -h         Show this help message and exit
 EOF
@@ -44,6 +46,10 @@ while [[ "$#" -gt 0 ]]; do
             ;;
         --binary=*)
             BINARY="${1#*=}"
+            shift
+            ;;
+        --skip-binary)
+            SKIP_BINARY=1
             shift
             ;;
         --strict)
@@ -336,7 +342,9 @@ echo
 echo "--- Binary Release Anti-Footgun Check ---"
 echo "Target binary: ${BINARY}"
 
-if [[ ! -f "${BINARY}" ]]; then
+if (( SKIP_BINARY == 1 )); then
+    report_pass "Binary check skipped (--skip-binary set for remote --target-url mode)."
+elif [[ ! -f "${BINARY}" ]]; then
     report_fail "Target binary not found: ${BINARY}" \
         "Build Release binary: cmake --preset release && cmake --build --preset release"
 elif [[ ! -x "${BINARY}" ]]; then

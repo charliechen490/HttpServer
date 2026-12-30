@@ -11,12 +11,23 @@
 #include <cstring>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <type_traits>
 #include <unistd.h>
 #include <vector>
 
 namespace httpserver {
 
 namespace {
+
+std::string errnoToString(int err) {
+    std::array<char, 256> buf{};
+    auto rc = ::strerror_r(err, buf.data(), buf.size());
+    if constexpr (std::is_pointer_v<decltype(rc)>) {
+        return rc != nullptr ? std::string(rc) : ("errno " + std::to_string(err));
+    } else {
+        return rc == 0 ? std::string(buf.data()) : ("errno " + std::to_string(err));
+    }
+}
 
 void setError(std::string* errorOut, const std::string& message) {
     if (errorOut != nullptr) {
@@ -264,7 +275,7 @@ struct StaticFileHandler::Impl {
                 if (isUniformNotFoundErrno(err)) {
                     writeErrorResponse(ctx.response, HttpStatus::kNotFound, "404 Not Found\n");
                 } else {
-                    logWarn(config.logger, "openat directory failed", rawPath, std::strerror(err));
+                    logWarn(config.logger, "openat directory failed", rawPath, errnoToString(err));
                     writeErrorResponse(ctx.response,
                                        HttpStatus::kInternalServerError,
                                        "500 Internal Server Error\n");
@@ -285,7 +296,7 @@ struct StaticFileHandler::Impl {
             if (isUniformNotFoundErrno(err)) {
                 writeErrorResponse(ctx.response, HttpStatus::kNotFound, "404 Not Found\n");
             } else {
-                logWarn(config.logger, "openat file failed", rawPath, std::strerror(err));
+                logWarn(config.logger, "openat file failed", rawPath, errnoToString(err));
                 writeErrorResponse(ctx.response,
                                    HttpStatus::kInternalServerError,
                                    "500 Internal Server Error\n");
@@ -296,7 +307,7 @@ struct StaticFileHandler::Impl {
         struct stat st{};
         if (::fstat(fileFd.get(), &st) < 0) {
             const int err = errno;
-            logWarn(config.logger, "fstat failed", rawPath, std::strerror(err));
+            logWarn(config.logger, "fstat failed", rawPath, errnoToString(err));
             writeErrorResponse(
                 ctx.response, HttpStatus::kInternalServerError, "500 Internal Server Error\n");
             return;
@@ -343,7 +354,7 @@ struct StaticFileHandler::Impl {
             }
             if (n < 0) {
                 const int err = errno;
-                logWarn(config.logger, "read failed", rawPath, std::strerror(err));
+                logWarn(config.logger, "read failed", rawPath, errnoToString(err));
                 writeErrorResponse(
                     ctx.response, HttpStatus::kInternalServerError, "500 Internal Server Error\n");
                 return;
@@ -404,7 +415,7 @@ std::shared_ptr<StaticFileHandler> StaticFileHandler::create(const StaticFileCon
     if (rawFd < 0) {
         setError(errorOut,
                  "failed to open static root directory '" + config.rootDir +
-                     "': " + std::strerror(errno));
+                     "': " + errnoToString(errno));
         return nullptr;
     }
 

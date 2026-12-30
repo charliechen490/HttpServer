@@ -43,30 +43,38 @@ Options:
 EOF
 }
 
+require_opt_val() {
+    if [[ "$2" -lt 2 ]]; then
+        echo "Error: missing value for $1" >&2
+        usage >&2
+        exit 2
+    fi
+}
+
 while [[ "$#" -gt 0 ]]; do
     case "$1" in
         --binary=*) BINARY="${1#*=}"; shift ;;
-        --binary) BINARY="$2"; shift 2 ;;
+        --binary) require_opt_val "$1" "$#"; BINARY="$2"; shift 2 ;;
         --host=*) HOST="${1#*=}"; shift ;;
-        --host) HOST="$2"; shift 2 ;;
+        --host) require_opt_val "$1" "$#"; HOST="$2"; shift 2 ;;
         --port=*) PORT="${1#*=}"; shift ;;
-        --port) PORT="$2"; shift 2 ;;
+        --port) require_opt_val "$1" "$#"; PORT="$2"; shift 2 ;;
         --io-threads=*) IO_THREADS="${1#*=}"; shift ;;
-        --io-threads) IO_THREADS="$2"; shift 2 ;;
+        --io-threads) require_opt_val "$1" "$#"; IO_THREADS="$2"; shift 2 ;;
         --worker-threads=*) WORKER_THREADS="${1#*=}"; shift ;;
-        --worker-threads) WORKER_THREADS="$2"; shift 2 ;;
+        --worker-threads) require_opt_val "$1" "$#"; WORKER_THREADS="$2"; shift 2 ;;
         --slow-clients=*) SLOW_CLIENTS="${1#*=}"; shift ;;
-        --slow-clients) SLOW_CLIENTS="$2"; shift 2 ;;
+        --slow-clients) require_opt_val "$1" "$#"; SLOW_CLIENTS="$2"; shift 2 ;;
         --duration=*) LOAD_DURATION="${1#*=}"; shift ;;
-        --duration) LOAD_DURATION="$2"; shift 2 ;;
+        --duration) require_opt_val "$1" "$#"; LOAD_DURATION="$2"; shift 2 ;;
         --max-shutdown=*) MAX_SHUTDOWN_S="${1#*=}"; shift ;;
-        --max-shutdown) MAX_SHUTDOWN_S="$2"; shift 2 ;;
+        --max-shutdown) require_opt_val "$1" "$#"; MAX_SHUTDOWN_S="$2"; shift 2 ;;
         --server-cpus=*) SERVER_CPUS="${1#*=}"; shift ;;
-        --server-cpus) SERVER_CPUS="$2"; shift 2 ;;
+        --server-cpus) require_opt_val "$1" "$#"; SERVER_CPUS="$2"; shift 2 ;;
         --client-cpus=*) CLIENT_CPUS="${1#*=}"; shift ;;
-        --client-cpus) CLIENT_CPUS="$2"; shift 2 ;;
+        --client-cpus) require_opt_val "$1" "$#"; CLIENT_CPUS="$2"; shift 2 ;;
         --output-dir=*) OUTPUT_DIR="${1#*=}"; shift ;;
-        --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
+        --output-dir) require_opt_val "$1" "$#"; OUTPUT_DIR="$2"; shift 2 ;;
         --help|-h) usage; exit 0 ;;
         *) echo "Error: unknown argument '$1'" >&2; exit 2 ;;
     esac
@@ -93,12 +101,12 @@ SERVER_PID=""
 CLIENT_PIDS=()
 
 cleanup() {
-    for pid in "${CLIENT_PIDS[@]:-}"; do
+    for pid in ${CLIENT_PIDS[@]+"${CLIENT_PIDS[@]}"}; do
         if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
             kill -TERM "${pid}" 2>/dev/null || true
         fi
     done
-    for pid in "${CLIENT_PIDS[@]:-}"; do
+    for pid in ${CLIENT_PIDS[@]+"${CLIENT_PIDS[@]}"}; do
         if [[ -n "${pid}" ]]; then
             wait "${pid}" 2>/dev/null || true
         fi
@@ -202,10 +210,16 @@ perl -MIO::Socket::INET -MTime::HiRes=sleep -e '
 ' "${HOST}" "${BOUND_PORT}" "${SLOW_CLIENTS}" "${DRIP_HOLD_S}" > "${OUTPUT_DIR}/slow_drip.log" 2>&1 &
 CLIENT_PIDS+=($!)
 
-perl -MIO::Socket::INET -MTime::HiRes=sleep -e '
+perl -MIO::Socket::INET -MTime::HiRes=time,sleep -MErrno=EAGAIN,EWOULDBLOCK -e '
+    $SIG{PIPE} = "IGNORE";
     my ($host, $port, $count, $hold_s) = @ARGV;
     my @socks;
-    my $payload = ("GET /api/items/slowreader?pad=" . ("x" x 2048) . " HTTP/1.1\r\nHost: localhost\r\n\r\n") x 25;
+    # Pipeline 48 x ~64 KiB JSON POST /api/echo requests (~3 MiB per slow reader)
+    # to pressure both kernel TCP send queues and per-connection outbound buffers.
+    my $body = "{\"pad\":\"" . ("x" x 65500) . "\"}";
+    my $len = length($body);
+    my $req = "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: $len\r\n\r\n$body";
+    my $payload = $req x 48;
     for my $i (1..$count) {
         my $s = IO::Socket::INET->new(
             PeerAddr => $host, PeerPort => $port, Proto => "tcp", Timeout => 5
@@ -214,11 +228,36 @@ perl -MIO::Socket::INET -MTime::HiRes=sleep -e '
         # Shrink receive buffer to encourage server-side TCP send-queue backpressure.
         eval { $s->sockopt(SO_RCVBUF, 4096) };
         $s->blocking(0);
-        eval { $s->send($payload) };
-        push @socks, $s;
+        push @socks, [$s, 0];
     }
-    sleep($hold_s);
-    close $_ for @socks;
+    my $total = length($payload);
+    my $write_deadline = time() + ($hold_s > 3 ? 3 : $hold_s);
+    while (time() < $write_deadline) {
+        my $any_pending = 0;
+        for my $entry (@socks) {
+            my ($s, $off) = @$entry;
+            next if !$s || $off >= $total;
+            my $chunk = substr($payload, $off, 65536);
+            my $n = eval { $s->send($chunk) };
+            if (defined $n && $n > 0) {
+                $entry->[1] += $n;
+                $any_pending = 1;
+            } elsif ($!{EAGAIN} || $!{EWOULDBLOCK}) {
+                $any_pending = 1;
+            } else {
+                # Server closed connection (e.g. outbound backpressure cap reached).
+                close $s;
+                $entry->[0] = undef;
+            }
+        }
+        last unless $any_pending;
+        sleep(0.005);
+    }
+    my $sleep_rem = ($write_deadline - time()) + ($hold_s > 3 ? $hold_s - 3 : 0);
+    sleep($sleep_rem) if $sleep_rem > 0;
+    for my $entry (@socks) {
+        close $entry->[0] if $entry->[0];
+    }
 ' "${HOST}" "${BOUND_PORT}" "${SLOW_CLIENTS}" "${DRIP_HOLD_S}" > "${OUTPUT_DIR}/slow_reader.log" 2>&1 &
 CLIENT_PIDS+=($!)
 
@@ -276,12 +315,12 @@ SHUTDOWN_MS=$(( (TERM_END_NS - TERM_START_NS) / 1000000 ))
 SERVER_PID=""
 
 # Stop client helpers cleanly
-for pid in "${CLIENT_PIDS[@]:-}"; do
+for pid in ${CLIENT_PIDS[@]+"${CLIENT_PIDS[@]}"}; do
     if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
         kill -TERM "${pid}" 2>/dev/null || true
     fi
 done
-for pid in "${CLIENT_PIDS[@]:-}"; do
+for pid in ${CLIENT_PIDS[@]+"${CLIENT_PIDS[@]}"}; do
     if [[ -n "${pid}" ]]; then
         wait "${pid}" 2>/dev/null || true
     fi
@@ -294,12 +333,15 @@ if curl -sS --connect-timeout 1 --max-time 1 "${TARGET_URL}/ping" >/dev/null 2>&
     LINGERING=1
 fi
 
-# Check /proc/net/tcp for ESTABLISHED (state 01) sockets on the server port.
+# Check /proc/net/tcp and /proc/net/tcp6 for ESTABLISHED (state 01) sockets on the server port.
 HEX_PORT="$(printf '%04X' "${BOUND_PORT}")"
 LINGERING_ESTABLISHED=0
-if [[ -r /proc/net/tcp ]]; then
-    LINGERING_ESTABLISHED="$(awk -v p=":${HEX_PORT}" '$2 ~ p"$" && $4 == "01" {c++} END {print c+0}' /proc/net/tcp)"
-fi
+for proc_tcp in /proc/net/tcp /proc/net/tcp6; do
+    if [[ -r "${proc_tcp}" ]]; then
+        count="$(awk -v p=":${HEX_PORT}" '$2 ~ p"$" && $4 == "01" {c++} END {print c+0}' "${proc_tcp}")"
+        LINGERING_ESTABLISHED=$((LINGERING_ESTABLISHED + count))
+    fi
+done
 
 PASS=1
 if (( TIMED_OUT != 0 || EXIT_CODE != 0 || LINGERING != 0 || LINGERING_ESTABLISHED != 0 )); then

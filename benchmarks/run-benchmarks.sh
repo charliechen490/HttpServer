@@ -71,42 +71,50 @@ Options:
 EOF
 }
 
+require_opt_val() {
+    if [[ "$2" -lt 2 ]]; then
+        echo "Error: missing value for $1" >&2
+        usage >&2
+        exit 2
+    fi
+}
+
 while [[ "$#" -gt 0 ]]; do
     case "$1" in
         --binary=*) BINARY="${1#*=}"; shift ;;
-        --binary) BINARY="$2"; shift 2 ;;
+        --binary) require_opt_val "$1" "$#"; BINARY="$2"; shift 2 ;;
         --target-url=*) TARGET_URL="${1#*=}"; shift ;;
-        --target-url) TARGET_URL="$2"; shift 2 ;;
+        --target-url) require_opt_val "$1" "$#"; TARGET_URL="$2"; shift 2 ;;
         --scenario=*) SCENARIO="${1#*=}"; shift ;;
-        --scenario) SCENARIO="$2"; shift 2 ;;
+        --scenario) require_opt_val "$1" "$#"; SCENARIO="$2"; shift 2 ;;
         --warmup=*) WARMUP_S="${1#*=}"; shift ;;
-        --warmup) WARMUP_S="$2"; shift 2 ;;
+        --warmup) require_opt_val "$1" "$#"; WARMUP_S="$2"; shift 2 ;;
         --duration=*) DURATION_S="${1#*=}"; shift ;;
-        --duration) DURATION_S="$2"; shift 2 ;;
+        --duration) require_opt_val "$1" "$#"; DURATION_S="$2"; shift 2 ;;
         --rounds=*) ROUNDS="${1#*=}"; shift ;;
-        --rounds) ROUNDS="$2"; shift 2 ;;
+        --rounds) require_opt_val "$1" "$#"; ROUNDS="$2"; shift 2 ;;
         --threads=*) THREADS="${1#*=}"; shift ;;
-        --threads) THREADS="$2"; shift 2 ;;
+        --threads) require_opt_val "$1" "$#"; THREADS="$2"; shift 2 ;;
         --connections=*) CONNECTIONS="${1#*=}"; shift ;;
-        --connections) CONNECTIONS="$2"; shift 2 ;;
+        --connections) require_opt_val "$1" "$#"; CONNECTIONS="$2"; shift 2 ;;
         --io-threads=*) IO_THREADS="${1#*=}"; shift ;;
-        --io-threads) IO_THREADS="$2"; shift 2 ;;
+        --io-threads) require_opt_val "$1" "$#"; IO_THREADS="$2"; shift 2 ;;
         --sc1-io-threads=*) SC1_IO_THREADS="${1#*=}"; shift ;;
-        --sc1-io-threads) SC1_IO_THREADS="$2"; shift 2 ;;
+        --sc1-io-threads) require_opt_val "$1" "$#"; SC1_IO_THREADS="$2"; shift 2 ;;
         --worker-threads=*) WORKER_THREADS="${1#*=}"; shift ;;
-        --worker-threads) WORKER_THREADS="$2"; shift 2 ;;
+        --worker-threads) require_opt_val "$1" "$#"; WORKER_THREADS="$2"; shift 2 ;;
         --slow-ms=*) SLOW_MS="${1#*=}"; shift ;;
-        --slow-ms) SLOW_MS="$2"; shift 2 ;;
+        --slow-ms) require_opt_val "$1" "$#"; SLOW_MS="$2"; shift 2 ;;
         --server-cpus=*) SERVER_CPUS="${1#*=}"; shift ;;
-        --server-cpus) SERVER_CPUS="$2"; shift 2 ;;
+        --server-cpus) require_opt_val "$1" "$#"; SERVER_CPUS="$2"; shift 2 ;;
         --client-cpus=*) CLIENT_CPUS="${1#*=}"; shift ;;
-        --client-cpus) CLIENT_CPUS="$2"; shift 2 ;;
+        --client-cpus) require_opt_val "$1" "$#"; CLIENT_CPUS="$2"; shift 2 ;;
         --output-dir=*) OUTPUT_DIR="${1#*=}"; shift ;;
-        --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
+        --output-dir) require_opt_val "$1" "$#"; OUTPUT_DIR="$2"; shift 2 ;;
         --tls-cert=*) TLS_CERT="${1#*=}"; shift ;;
-        --tls-cert) TLS_CERT="$2"; shift 2 ;;
+        --tls-cert) require_opt_val "$1" "$#"; TLS_CERT="$2"; shift 2 ;;
         --tls-key=*) TLS_KEY="${1#*=}"; shift ;;
-        --tls-key) TLS_KEY="$2"; shift 2 ;;
+        --tls-key) require_opt_val "$1" "$#"; TLS_KEY="$2"; shift 2 ;;
         --allow-warnings) ALLOW_WARNINGS=1; shift ;;
         --perf) ENABLE_PERF=1; shift ;;
         --help|-h) usage; exit 0 ;;
@@ -121,9 +129,12 @@ if [[ -n "${TLS_CERT}" || -n "${TLS_KEY}" ]]; then
     fi
 fi
 
-# Resolve relative binary path cleanly against CWD
+# Resolve relative binary path cleanly against CWD when its directory exists.
 if [[ "${BINARY}" != /* ]]; then
-    BINARY="$(cd "$(dirname "${BINARY}")" 2>/dev/null && pwd)/$(basename "${BINARY}")"
+    bin_dir="$(dirname "${BINARY}")"
+    if [[ -d "${bin_dir}" ]]; then
+        BINARY="$(cd "${bin_dir}" && pwd)/$(basename "${BINARY}")"
+    fi
 fi
 
 # Normalize scenario selection
@@ -201,13 +212,18 @@ fi
 
 # 1. Read-only preflight + Release anti-footgun gate
 echo "=== Running Read-Only Preflight ==="
-PREFLIGHT_ARGS=(--binary "${BINARY}")
+PREFLIGHT_ARGS=()
+if [[ -n "${TARGET_URL}" ]]; then
+    PREFLIGHT_ARGS+=(--skip-binary)
+else
+    PREFLIGHT_ARGS+=(--binary "${BINARY}")
+fi
 if (( ALLOW_WARNINGS == 0 )); then
     PREFLIGHT_ARGS+=(--strict)
 fi
 
 PREFLIGHT_RC=0
-if ! "${SCRIPT_DIR}/preflight.sh" "${PREFLIGHT_ARGS[@]}" | tee "${OUTPUT_DIR}/preflight.txt"; then
+if ! "${SCRIPT_DIR}/preflight.sh" ${PREFLIGHT_ARGS[@]+"${PREFLIGHT_ARGS[@]}"} | tee "${OUTPUT_DIR}/preflight.txt"; then
     PREFLIGHT_RC="${PIPESTATUS[0]}"
 fi
 
@@ -215,9 +231,6 @@ if (( PREFLIGHT_RC == 2 )); then
     echo "Error: Preflight hard failure (binary anti-footgun or missing required tools). Aborting." >&2
     exit 2
 elif (( PREFLIGHT_RC != 0 )); then
-    if [[ -n "${TARGET_URL}" && ! -x "${BINARY}" ]]; then
-        echo "Warning: local binary check failed in --target-url mode." >&2
-    fi
     echo "Error: Preflight failed in strict mode (exit=${PREFLIGHT_RC}). Pass --allow-warnings only for non-baseline smoke checks." >&2
     exit "${PREFLIGHT_RC}"
 fi
@@ -241,7 +254,7 @@ CLK_TCK="$(getconf CLK_TCK 2>/dev/null || echo 100)"
     echo "BINARY=${BINARY}"
     echo "GIT_COMMIT=$(git -C "${REPO_ROOT}" rev-parse HEAD 2>/dev/null || echo unknown)"
     echo "GIT_DIRTY=$(git -C "${REPO_ROOT}" status --porcelain 2>/dev/null | wc -l | awk '{print ($1 > 0) ? "yes" : "no"}')"
-    echo "BINARY_VERSION=$("${BINARY}" --version 2>/dev/null || echo unknown)"
+    echo "BINARY_VERSION=$( [[ -x "${BINARY}" ]] && "${BINARY}" --version 2>/dev/null || echo "<remote/unavailable>" )"
     echo "KERNEL=$(uname -a 2>/dev/null || echo unknown)"
     echo "NPROC=$(nproc 2>/dev/null || echo unknown)"
     echo "CLK_TCK=${CLK_TCK}"
@@ -291,7 +304,7 @@ compute_metrics_delta() {
                 if (k ~ /_(active_connections|outstanding_worker_tasks|active_sessions|uptime_ms)$/) {
                     printf "%s before=%s after=%s\n", k, before[k], v
                 } else {
-                    printf "%s delta=%d (before=%s after=%s)\n", k, (v - before[k]), before[k], v
+                    printf "%s delta=%.0f (before=%s after=%s)\n", k, (v - before[k]), before[k], v
                 }
             } else {
                 printf "%s after=%s\n", k, v
@@ -465,7 +478,7 @@ run_wrk_series() {
 
     echo "  [${label}] warmup ${WARMUP_S}s ..."
     if (( WARMUP_S > 0 )); then
-        BENCH_LABEL="${label}_warmup" "${c_prefix[@]}" wrk \
+        BENCH_LABEL="${label}_warmup" ${c_prefix[@]+"${c_prefix[@]}"} wrk \
             -t"${wrk_threads}" -c"${wrk_conns}" -d"${WARMUP_S}s" \
             -s "${lua_script}" "${url}" > "${case_dir}/warmup.txt" 2>&1
     fi
@@ -496,7 +509,7 @@ run_wrk_series() {
             maybe_start_perf "${server_pid}" "${case_dir}/perf.data"
         fi
 
-        BENCH_LABEL="${label}_r${r}" "${c_prefix[@]}" wrk \
+        BENCH_LABEL="${label}_r${r}" ${c_prefix[@]+"${c_prefix[@]}"} wrk \
             -t"${wrk_threads}" -c"${wrk_conns}" -d"${DURATION_S}s" --latency \
             -s "${lua_script}" "${url}" > "${case_dir}/raw_round_${r}.txt" 2>&1
 
@@ -642,7 +655,7 @@ if should_run_scenario 4; then
 
         if (( WARMUP_S > 0 )); then
             BENCH_SLOW_MODE=mixed BENCH_SLOW_MS="${SLOW_MS}" BENCH_SLOW_KIND="${slow_kind}" \
-                "${c_prefix[@]}" wrk -t2 -c16 -d"${WARMUP_S}s" \
+                ${c_prefix[@]+"${c_prefix[@]}"} wrk -t2 -c16 -d"${WARMUP_S}s" \
                 -s "${SCRIPTS_DIR}/slow_mixed.lua" "${base_url}" > "${cdir}/warmup.txt" 2>&1
         fi
 
@@ -656,12 +669,12 @@ if should_run_scenario 4; then
         fi
 
         BENCH_LABEL="${label}_slow" BENCH_SLOW_MODE=slow BENCH_SLOW_MS="${SLOW_MS}" BENCH_SLOW_KIND="${slow_kind}" \
-            "${c_prefix[@]}" wrk -t"${slow_threads}" -c"${slow_conns}" -d"${DURATION_S}s" --latency \
+            ${c_prefix[@]+"${c_prefix[@]}"} wrk -t"${slow_threads}" -c"${slow_conns}" -d"${DURATION_S}s" --latency \
             -s "${SCRIPTS_DIR}/slow_mixed.lua" "${base_url}" > "${cdir}/raw_slow.txt" 2>&1 &
         local pid_slow=$!
 
         BENCH_LABEL="${label}_ping" BENCH_SLOW_MODE=ping BENCH_SLOW_MS="${SLOW_MS}" BENCH_SLOW_KIND="${slow_kind}" \
-            "${c_prefix[@]}" wrk -t"${ping_threads}" -c"${ping_conns}" -d"${DURATION_S}s" --latency \
+            ${c_prefix[@]+"${c_prefix[@]}"} wrk -t"${ping_threads}" -c"${ping_conns}" -d"${DURATION_S}s" --latency \
             -s "${SCRIPTS_DIR}/slow_mixed.lua" "${base_url}" > "${cdir}/raw_ping.txt" 2>&1 &
         local pid_ping=$!
 
@@ -772,13 +785,13 @@ fi
     fi
     echo "- Git commit: \`$(git -C "${REPO_ROOT}" rev-parse HEAD 2>/dev/null || echo unknown)\`"
     echo "- Binary: \`${BINARY}\`"
-    echo "- Version: \`$("${BINARY}" --version 2>/dev/null || echo unknown)\`"
+    echo "- Version: \`$( [[ -x "${BINARY}" ]] && "${BINARY}" --version 2>/dev/null || echo "<remote/unavailable>" )\`"
     echo "- Warmup: \`${WARMUP_S}s\`, Duration: \`${DURATION_S}s\`, Rounds: \`${ROUNDS}\`"
-    echo "- wrk note: Results are collected with \`wrk\` (open-loop coordinated omission caveat applies; see \`benchmarks/REPORT_TEMPLATE.md\`)."
+    echo "- wrk note: Results are collected with \`wrk\` (closed-loop coordinated omission caveat applies; see \`benchmarks/REPORT_TEMPLATE.md\`)."
     echo
     echo "| Case | QPS | P50 (us) | P90 (us) | P99 (us) | P999 (us) | Non-2xx/3xx % | CPU % |"
     echo "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
-    for row in "${SUMMARY_ROWS[@]:-}"; do
+    for row in ${SUMMARY_ROWS[@]+"${SUMMARY_ROWS[@]}"}; do
         if [[ -n "${row}" ]]; then
             echo "${row}"
         fi

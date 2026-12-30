@@ -3,12 +3,14 @@
 #include "httpserver/session/session.h"
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
-#include <atomic>
 
 namespace httpserver {
 
@@ -29,10 +31,13 @@ public:
     virtual bool erase(const std::string& id) = 0;
 
     // ABA-safe double-checked lazy eviction: removes entry iff it still points
-    // to expected AND is expired as of now. Returns true iff evicted.
-    virtual bool removeIfSameAndExpired(const std::string& id,
-                                        const std::shared_ptr<Session>& expected,
-                                        Session::Clock::time_point now) = 0;
+    // to expected AND is expired as of now (idle expiresAt, or optional
+    // absolute maxLifetime measured from createdAt). Returns true iff evicted.
+    virtual bool removeIfSameAndExpired(
+        const std::string& id,
+        const std::shared_ptr<Session>& expected,
+        Session::Clock::time_point now,
+        std::optional<std::chrono::milliseconds> maxLifetime = std::nullopt) = 0;
 
     // Evicts up to maxEvict expired entries from the specified shard.
     // Returns the exact number of evicted entries.
@@ -61,9 +66,11 @@ public:
     std::shared_ptr<Session> get(const std::string& id) const override;
     bool put(std::shared_ptr<Session> session) override;
     bool erase(const std::string& id) override;
-    bool removeIfSameAndExpired(const std::string& id,
-                                const std::shared_ptr<Session>& expected,
-                                Session::Clock::time_point now) override;
+    bool removeIfSameAndExpired(
+        const std::string& id,
+        const std::shared_ptr<Session>& expected,
+        Session::Clock::time_point now,
+        std::optional<std::chrono::milliseconds> maxLifetime = std::nullopt) override;
     std::size_t sweepShard(std::size_t shardIdx,
                            Session::Clock::time_point now,
                            std::size_t maxEvict) override;
@@ -82,6 +89,9 @@ private:
     static_assert(sizeof(Shard) % 64 == 0, "Session shard size must be multiple of 64 bytes");
 
     std::array<Shard, kShardCount> shards_{};
+    // Tracks actual entries currently stored across shards. Intentionally
+    // separate from SessionManager::activeSessions_, which also counts
+    // in-flight pre-insert quota reservations before put() completes.
     std::atomic<std::size_t> activeSessions_{0};
 };
 

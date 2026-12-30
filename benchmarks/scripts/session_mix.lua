@@ -24,6 +24,7 @@ if read_weight > 99 then read_weight = 99 end
 local threads = {}
 
 local live_pool = {}
+local live_set = {}
 local live_idx = 0
 local rotate_ready = {}
 local logout_ready = {}
@@ -145,8 +146,12 @@ response = function(status, headers, body)
         return
     elseif status == 503 then
         stat_resp_503 = stat_resp_503 + 1
-        if ephemeral_inflight > 0 then
-            ephemeral_inflight = ephemeral_inflight - 1
+        -- Only decrement ephemeral_inflight when POST /api/session/login failed with 503
+        -- (self-identified by body so out-of-order responses across connections stay accurate).
+        if body and string.find(body, '"session limit reached"', 1, true) then
+            if ephemeral_inflight > 0 then
+                ephemeral_inflight = ephemeral_inflight - 1
+            end
         end
         return
     else
@@ -173,7 +178,13 @@ response = function(status, headers, body)
 
     local sid, cleared = extract_sid(headers)
     if sid and not cleared then
+        -- Ignore sliding-renewal Set-Cookie headers returned by GET /api/session/me
+        -- for sessions already tracked in live_pool (prevents spurious 401s).
+        if live_set[sid] then
+            return
+        end
         if #live_pool < pool_size then
+            live_set[sid] = true
             table.insert(live_pool, sid)
             if ephemeral_inflight > 0 then
                 ephemeral_inflight = ephemeral_inflight - 1

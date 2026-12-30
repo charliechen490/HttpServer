@@ -105,8 +105,8 @@
 | --- | --- | --- |
 | 退出码 (`EXIT_CODE`) | `<0>` | 必须为 `0` |
 | 停机耗时 (`SHUTDOWN_MS`) | `<val ms>` | 有界且不超过 `drainTimeout` + 回收余量 |
-| `SIGTERM` 前峰值 `VmRSS` | `<val kB>` | 受 `4 MiB` 出站硬上限约束，无 OOM 暴涨 |
-| `SIGTERM` 前活跃连接 | `<val>` | 含慢速滴流 + 慢读 + 在途请求 |
+| `SIGTERM` 前峰值 `VmRSS` | `<val kB>` | 受单连接 `4 MiB` 出站硬上限约束，无 OOM 暴涨 |
+| `SIGTERM` 前活跃连接 | `<val>` | 含慢速滴流 + 慢读（每连接 `POST /api/echo` 64 KiB × 48 pipelined 压测发送队列/出站缓冲）+ 在途请求 |
 | 退出后端口仍接受连接 | `0` | 必须为 `0` |
 | 退出后残留 `ESTABLISHED` 连接 | `0` | 必须为 `0` |
 | 在途慢请求响应 | `<HTTP 200 / 503>` | 排空窗口内完成或安全拒载 |

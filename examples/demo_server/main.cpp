@@ -142,11 +142,11 @@ bool parseCli(int argc, char* argv[], CliOptions& opts, std::string& errorOut) {
         const std::string_view arg(argv[i]);
         if (arg == "--version") {
             opts.showVersion = true;
-            return true;
+            continue;
         }
         if (arg == "--help" || arg == "-h") {
             opts.showHelp = true;
-            return true;
+            continue;
         }
 
         bool matched = false;
@@ -289,6 +289,9 @@ bool parseCli(int argc, char* argv[], CliOptions& opts, std::string& errorOut) {
         return false;
     }
 
+    if (opts.showVersion || opts.showHelp) {
+        return true;
+    }
     if (opts.tlsCert.empty() != opts.tlsKey.empty()) {
         errorOut = "--tls-cert and --tls-key must be provided together";
         return false;
@@ -469,6 +472,9 @@ bool registerRoutes(httpserver::Server& server,
                     if (const auto it = body.find("role"); it != body.end() && it->is_string()) {
                         role = it->get<std::string>();
                     }
+                }
+                if (ctx.session()) {
+                    (void)ctx.destroySession();
                 }
                 auto session = ctx.createSession();
                 if (!session) {
