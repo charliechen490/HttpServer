@@ -1,0 +1,357 @@
+#include "httpserver/net/server.h"
+#include "httpserver/session/session_manager.h"
+#include "httpserver/session/session_middleware.h"
+#include "integration/http_test_helpers.h"
+
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <chrono>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+namespace {
+
+std::string extractCookieValue(const std::string& headerBlock, std::string_view name) {
+    const std::string needle = "set-cookie: " + std::string(name) + "=";
+    const std::size_t pos = headerBlock.find(needle);
+    if (pos == std::string::npos) {
+        return {};
+    }
+    const std::size_t start = pos + needle.size();
+    const std::size_t end = headerBlock.find(';', start);
+    if (end == std::string::npos) {
+        return {};
+    }
+    return headerBlock.substr(start, end - start);
+}
+
+TEST(SessionIntegrationTest, FailFastOnSameSiteNoneWithoutSecure) {
+    httpserver::SessionConfig scfg;
+    scfg.cookie.sameSite = httpserver::CookieSameSite::kNone;
+    scfg.cookie.secure = false;
+
+    httpserver::ServerConfig config;
+    config.sessionManager = std::make_shared<httpserver::SessionManager>(scfg);
+
+    httpserver::Server server(config);
+    EXPECT_FALSE(server.start());
+}
+
+TEST(SessionIntegrationTest, ConcurrentSameUserOpsSweepCapAndCleanShutdown) {
+    httpserver::SessionConfig scfg;
+    scfg.ttl = std::chrono::seconds{30};
+    scfg.maxLifetime = std::chrono::minutes{5};
+    scfg.maxSessions = 64;
+    scfg.sweepShardsPerSecond = 200;
+    scfg.maxEvictPerShard = 16;
+    auto manager = std::make_shared<httpserver::SessionManager>(scfg);
+
+    httpserver::ServerConfig config;
+    config.ioThreads = 2;
+    config.workerThreads = 4;
+    config.drainTimeout = std::chrono::milliseconds{1000};
+    config.sessionManager = manager;
+
+    httpserver::Server server(config);
+    ASSERT_TRUE(server.use(std::make_shared<httpserver::SessionMiddleware>(manager)));
+
+    ASSERT_TRUE(server.Post(
+        "/login",
+        [](httpserver::RequestContext& ctx) {
+            auto s = ctx.createSession();
+            if (!s) {
+                ctx.response.setStatus(httpserver::HttpStatus::kServiceUnavailable);
+                ctx.response.setBody("full");
+                return;
+            }
+            (void)s->set("user", "alice");
+            ctx.response.setStatus(httpserver::HttpStatus::kOk);
+            ctx.response.setBody(s->id());
+        },
+        httpserver::ExecMode::kWorkerPool));
+
+    ASSERT_TRUE(server.Post(
+        "/set/:k",
+        [](httpserver::RequestContext& ctx) {
+            auto s = ctx.session();
+            if (!s) {
+                ctx.response.setStatus(httpserver::HttpStatus::kUnauthorized);
+                ctx.response.setBody("no session");
+                return;
+            }
+            const auto k = ctx.params.get("k").value_or("x");
+            (void)s->set(std::string(k), std::string(ctx.request.body()));
+            ctx.response.setStatus(httpserver::HttpStatus::kOk);
+            ctx.response.setBody("ok");
+        },
+        httpserver::ExecMode::kWorkerPool));
+
+    ASSERT_TRUE(server.Get(
+        "/get/:k",
+        [](httpserver::RequestContext& ctx) {
+            auto s = ctx.session();
+            if (!s) {
+                ctx.response.setStatus(httpserver::HttpStatus::kUnauthorized);
+                ctx.response.setBody("no session");
+                return;
+            }
+            const auto k = ctx.params.get("k").value_or("x");
+            const auto v = s->get(std::string(k));
+            ctx.response.setStatus(httpserver::HttpStatus::kOk);
+            ctx.response.setBody(v.value_or(""));
+        },
+        httpserver::ExecMode::kWorkerPool));
+
+    ASSERT_TRUE(server.Post(
+        "/remove/:k",
+        [](httpserver::RequestContext& ctx) {
+            auto s = ctx.session();
+            if (!s) {
+                ctx.response.setStatus(httpserver::HttpStatus::kUnauthorized);
+                ctx.response.setBody("no session");
+                return;
+            }
+            const auto k = ctx.params.get("k").value_or("x");
+            (void)s->remove(std::string(k));
+            ctx.response.setStatus(httpserver::HttpStatus::kOk);
+            ctx.response.setBody("ok");
+        },
+        httpserver::ExecMode::kWorkerPool));
+
+    ASSERT_TRUE(server.Post(
+        "/rotate",
+        [](httpserver::RequestContext& ctx) {
+            auto rotated = ctx.regenerateSession();
+            if (!rotated) {
+                ctx.response.setStatus(httpserver::HttpStatus::kUnauthorized);
+                ctx.response.setBody("rotate failed");
+                return;
+            }
+            ctx.response.setStatus(httpserver::HttpStatus::kOk);
+            ctx.response.setBody(rotated->id());
+        },
+        httpserver::ExecMode::kWorkerPool));
+
+    ASSERT_TRUE(server.Post(
+        "/logout",
+        [](httpserver::RequestContext& ctx) {
+            (void)ctx.destroySession();
+            ctx.response.setStatus(httpserver::HttpStatus::kOk);
+            ctx.response.setBody("bye");
+        },
+        httpserver::ExecMode::kWorkerPool));
+
+    ASSERT_TRUE(server.start());
+    const std::uint16_t port = server.boundPort();
+    ASSERT_GT(port, 0U);
+
+    // 1. Login to obtain initial session cookie.
+    std::string sid;
+    {
+        httpserver::test_util::ScopedFd fd(httpserver::test_util::connectLoopback(port));
+        ASSERT_GE(fd.fd, 0);
+        const std::string req =
+            "POST /login HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        ASSERT_TRUE(httpserver::test_util::sendAll(fd.fd, req));
+        std::string carry;
+        httpserver::test_util::RawHttpResponse resp;
+        ASSERT_TRUE(httpserver::test_util::readHttpResponse(fd.fd, carry, true, resp));
+        EXPECT_NE(resp.headerBlock.find("200 OK"), std::string::npos);
+        sid = extractCookieValue(resp.headerBlock, "SID");
+        ASSERT_EQ(sid.size(), 64U);
+    }
+
+    EXPECT_EQ(server.metricsSnapshot().activeSessions, 1U);
+
+    // 2. High-concurrency mixed set/get/remove on the SAME session across threads + MainLoop sweeps.
+    std::atomic<bool> stopSweep{false};
+    std::thread sweeper([&]() {
+        while (!stopSweep.load(std::memory_order_relaxed)) {
+            (void)manager->sweepNextShards(httpserver::Session::Clock::now(), 4);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+
+    std::vector<std::thread> clients;
+    for (int t = 0; t < 4; ++t) {
+        clients.emplace_back([port, sid, t]() {
+            httpserver::test_util::ScopedFd fd(httpserver::test_util::connectLoopback(port));
+            ASSERT_GE(fd.fd, 0);
+            std::string carry;
+            for (int i = 0; i < 15; ++i) {
+                const std::string key = "k" + std::to_string(t);
+                const std::string val = "v" + std::to_string(i);
+                const std::string setReq = "POST /set/" + key + " HTTP/1.1\r\nHost: localhost\r\nCookie: SID=" +
+                                           sid + "\r\nContent-Length: " + std::to_string(val.size()) +
+                                           "\r\n\r\n" + val;
+                ASSERT_TRUE(httpserver::test_util::sendAll(fd.fd, setReq));
+                httpserver::test_util::RawHttpResponse resp;
+                ASSERT_TRUE(httpserver::test_util::readHttpResponse(fd.fd, carry, true, resp));
+                EXPECT_NE(resp.headerBlock.find("200 OK"), std::string::npos);
+
+                const std::string getReq =
+                    "GET /get/" + key + " HTTP/1.1\r\nHost: localhost\r\nCookie: SID=" + sid + "\r\n\r\n";
+                ASSERT_TRUE(httpserver::test_util::sendAll(fd.fd, getReq));
+                ASSERT_TRUE(httpserver::test_util::readHttpResponse(fd.fd, carry, true, resp));
+                EXPECT_NE(resp.headerBlock.find("200 OK"), std::string::npos);
+
+                const std::string remReq =
+                    "POST /remove/" + key + " HTTP/1.1\r\nHost: localhost\r\nCookie: SID=" + sid +
+                    "\r\nContent-Length: 0\r\n\r\n";
+                ASSERT_TRUE(httpserver::test_util::sendAll(fd.fd, remReq));
+                ASSERT_TRUE(httpserver::test_util::readHttpResponse(fd.fd, carry, true, resp));
+                EXPECT_NE(resp.headerBlock.find("200 OK"), std::string::npos);
+            }
+        });
+    }
+    for (std::thread& c : clients) {
+        c.join();
+    }
+
+    // 3. Concurrent regenerateId / destroy contention on the same session.
+    std::atomic<int> rotateWins{0};
+    std::vector<std::thread> rotators;
+    std::string survivingSid;
+    std::mutex sidMu;
+    for (int t = 0; t < 4; ++t) {
+        rotators.emplace_back([&]() {
+            httpserver::test_util::ScopedFd fd(httpserver::test_util::connectLoopback(port));
+            ASSERT_GE(fd.fd, 0);
+            const std::string req =
+                "POST /rotate HTTP/1.1\r\nHost: localhost\r\nCookie: SID=" + sid +
+                "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            ASSERT_TRUE(httpserver::test_util::sendAll(fd.fd, req));
+            std::string carry;
+            httpserver::test_util::RawHttpResponse resp;
+            ASSERT_TRUE(httpserver::test_util::readHttpResponse(fd.fd, carry, true, resp));
+            if (resp.headerBlock.find("200 OK") != std::string::npos) {
+                ++rotateWins;
+                std::lock_guard<std::mutex> lock(sidMu);
+                survivingSid = extractCookieValue(resp.headerBlock, "SID");
+            }
+        });
+    }
+    for (std::thread& r : rotators) {
+        r.join();
+    }
+    stopSweep.store(true, std::memory_order_relaxed);
+    sweeper.join();
+
+    EXPECT_EQ(rotateWins.load(), 1);
+    ASSERT_EQ(survivingSid.size(), 64U);
+    EXPECT_EQ(server.metricsSnapshot().activeSessions, 1U);
+
+    // 4. Logout surviving session.
+    {
+        httpserver::test_util::ScopedFd fd(httpserver::test_util::connectLoopback(port));
+        ASSERT_GE(fd.fd, 0);
+        const std::string req =
+            "POST /logout HTTP/1.1\r\nHost: localhost\r\nCookie: SID=" + survivingSid +
+            "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        ASSERT_TRUE(httpserver::test_util::sendAll(fd.fd, req));
+        std::string carry;
+        httpserver::test_util::RawHttpResponse resp;
+        ASSERT_TRUE(httpserver::test_util::readHttpResponse(fd.fd, carry, true, resp));
+        EXPECT_NE(resp.headerBlock.find("200 OK"), std::string::npos);
+        EXPECT_NE(resp.headerBlock.find("Max-Age=0"), std::string::npos);
+    }
+
+    EXPECT_EQ(server.metricsSnapshot().activeSessions, 0U);
+
+    // 5. Verify maxSessions contention (64 cap).
+    std::atomic<int> createdCount{0};
+    std::atomic<int> rejectedCount{0};
+    std::vector<std::thread> flooders;
+    for (int t = 0; t < 4; ++t) {
+        flooders.emplace_back([&]() {
+            httpserver::test_util::ScopedFd fd(httpserver::test_util::connectLoopback(port));
+            ASSERT_GE(fd.fd, 0);
+            std::string carry;
+            for (int i = 0; i < 20; ++i) {
+                const std::string req =
+                    "POST /login HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n";
+                ASSERT_TRUE(httpserver::test_util::sendAll(fd.fd, req));
+                httpserver::test_util::RawHttpResponse resp;
+                ASSERT_TRUE(httpserver::test_util::readHttpResponse(fd.fd, carry, true, resp));
+                if (resp.headerBlock.find("200 OK") != std::string::npos) {
+                    ++createdCount;
+                } else if (resp.headerBlock.find("503 Service Unavailable") != std::string::npos) {
+                    ++rejectedCount;
+                }
+            }
+        });
+    }
+    for (std::thread& f : flooders) {
+        f.join();
+    }
+    EXPECT_EQ(createdCount.load(), 64);
+    EXPECT_EQ(rejectedCount.load(), 16);
+    EXPECT_EQ(server.metricsSnapshot().activeSessions, 64U);
+
+    // 6. Clean shutdown destruction barrier.
+    server.stop();
+    server.wait();
+    const httpserver::MetricsSnapshot snap = server.metricsSnapshot();
+    EXPECT_EQ(snap.activeConnections, 0U);
+    EXPECT_EQ(snap.outstandingWorkerTasks, 0U);
+    EXPECT_EQ(snap.activeSessions, 64U);
+}
+
+TEST(SessionIntegrationTest, MainLoopTimerSweepsExpiredSessionsWithoutExtraThread) {
+    auto manager = std::make_shared<httpserver::SessionManager>([]() {
+        httpserver::SessionConfig scfg;
+        scfg.ttl = std::chrono::milliseconds{80};
+        scfg.maxLifetime = std::chrono::seconds{5};
+        scfg.sweepShardsPerSecond = 2000;
+        scfg.maxEvictPerShard = 64;
+        return scfg;
+    }());
+
+    httpserver::ServerConfig config;
+    config.ioThreads = 0;
+    config.sessionManager = manager;
+
+    httpserver::Server server(config);
+    ASSERT_TRUE(server.use(std::make_shared<httpserver::SessionMiddleware>(manager)));
+    ASSERT_TRUE(server.Post("/login", [](httpserver::RequestContext& ctx) {
+        auto s = ctx.createSession();
+        ctx.response.setStatus(s ? httpserver::HttpStatus::kOk
+                                 : httpserver::HttpStatus::kServiceUnavailable);
+        ctx.response.setBody("ok");
+    }));
+
+    ASSERT_TRUE(server.start());
+    const std::uint16_t port = server.boundPort();
+    {
+        httpserver::test_util::ScopedFd fd(httpserver::test_util::connectLoopback(port));
+        ASSERT_GE(fd.fd, 0);
+        const std::string req =
+            "POST /login HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        ASSERT_TRUE(httpserver::test_util::sendAll(fd.fd, req));
+        std::string carry;
+        httpserver::test_util::RawHttpResponse resp;
+        ASSERT_TRUE(httpserver::test_util::readHttpResponse(fd.fd, carry, true, resp));
+        EXPECT_NE(resp.headerBlock.find("200 OK"), std::string::npos);
+    }
+
+    EXPECT_EQ(server.metricsSnapshot().activeSessions, 1U);
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+    while (std::chrono::steady_clock::now() < deadline &&
+           server.metricsSnapshot().activeSessions > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    EXPECT_EQ(server.metricsSnapshot().activeSessions, 0U);
+
+    server.stop();
+    server.wait();
+    EXPECT_EQ(server.metricsSnapshot().activeConnections, 0U);
+    EXPECT_EQ(server.metricsSnapshot().outstandingWorkerTasks, 0U);
+}
+
+} // namespace

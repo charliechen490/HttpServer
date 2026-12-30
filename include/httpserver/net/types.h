@@ -15,6 +15,7 @@
 namespace httpserver {
 
 class AsyncLogger;
+class SessionManager;
 
 using ConnId = std::uint64_t;
 
@@ -55,6 +56,9 @@ struct ServerConfig {
     std::optional<TlsConfig> tls;
     // Optional outermost RAII logger; metricsSnapshot().totalDroppedLogs reads from it.
     std::shared_ptr<AsyncLogger> logger;
+    // Optional thread-safe session manager; Main Loop drives periodic incremental sweeps
+    // and Server holds it alive until after all loops and WorkerPool have joined.
+    std::shared_ptr<SessionManager> sessionManager;
 };
 
 } // namespace httpserver
