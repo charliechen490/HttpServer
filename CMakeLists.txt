@@ -47,6 +47,7 @@ set(HTTPSERVER_CORE_SOURCES
     src/http/http_response.cpp
     src/http/http_parser.cpp
     src/http/request_context.cpp
+    src/http/static_file_handler.cpp
     src/http/url_codec.cpp
     src/router/router.cpp
     src/middleware/middleware_chain.cpp
