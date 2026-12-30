@@ -344,11 +344,18 @@ TEST(ObservabilityIntegrationTest, RecordsHeaderBodyIdleWriteStallAndDrain503Met
         ASSERT_TRUE(waitUntilActiveConnectionsZero(server, std::chrono::milliseconds(1000)));
 
         // Drain 503 on in-progress partial request.
+        const std::uint64_t bytesBeforeDrain = server.metricsSnapshot().totalBytesIn;
         ScopedFd drainClient(connectLoopback(port));
         ASSERT_GE(drainClient.fd, 0);
         ASSERT_TRUE(sendAll(drainClient.fd, "GET /ping"));
-        // Give the server a moment to read the partial request line before stopping.
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        // Deterministically wait until the server has read the partial request line.
+        const auto readDeadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+        while (server.metricsSnapshot().totalBytesIn == bytesBeforeDrain &&
+               std::chrono::steady_clock::now() < readDeadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        ASSERT_GT(server.metricsSnapshot().totalBytesIn, bytesBeforeDrain);
         server.stop();
 
         std::string carry;

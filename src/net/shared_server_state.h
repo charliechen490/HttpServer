@@ -28,7 +28,6 @@ struct SharedServerState {
     AlignedAtomic<std::size_t> activeConnections;
     AlignedAtomic<std::size_t> outstandingWorkerTasks;
     AlignedAtomic<std::size_t> activeSessions;
-    AlignedAtomic<std::uint64_t> totalDroppedLogs;
 
     std::atomic<bool> draining{false};
     std::atomic<std::int64_t> drainDeadlineNs{0};
@@ -74,7 +73,6 @@ struct SharedServerState {
         activeConnections.value.store(0, std::memory_order_relaxed);
         outstandingWorkerTasks.value.store(0, std::memory_order_relaxed);
         activeSessions.value.store(0, std::memory_order_relaxed);
-        totalDroppedLogs.value.store(0, std::memory_order_relaxed);
         draining.store(false, std::memory_order_relaxed);
         drainDeadlineNs.store(0, std::memory_order_relaxed);
         startedAtNs.store(0, std::memory_order_relaxed);

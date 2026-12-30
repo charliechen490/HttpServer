@@ -332,7 +332,7 @@ void Connection::processAppInput(bool peerClosed) {
         }
 
         middlewareChain_.execute(ctx, *terminalHandler);
-        loopMetrics_.recordResponse(ctx.response.status());
+        const HttpStatus respStatus = ctx.response.status();
 
         if (peerClosed || loop_.isDraining()) {
             ctx.response.setCloseConnection(true);
@@ -343,7 +343,9 @@ void Connection::processAppInput(bool peerClosed) {
 
         Buffer serialized;
         ctx.response.serializeTo(serialized, reqMethod, !shouldClose);
-        send(serialized.readableView());
+        if (send(serialized.readableView())) {
+            loopMetrics_.recordResponse(respStatus);
+        }
         if (closed_) {
             return;
         }
@@ -414,29 +416,29 @@ void Connection::handleClosingDiscard() {
     }
 }
 
-void Connection::send(std::string_view data) {
+bool Connection::send(std::string_view data) {
     if (closed_ || data.empty()) {
-        return;
+        return false;
     }
     if (!transport_->isHandshakeComplete()) {
         closeNow();
-        return;
+        return false;
     }
 
     const std::size_t total = totalOutboundPending();
     if (total > maxWriteBufferBytes_ || data.size() > maxWriteBufferBytes_ - total) {
         closeNow();
-        return;
+        return false;
     }
 
     const bool wasEmpty = (total == 0);
     const TransportStatus ws = transport_->writePlaintext(data, wireOutputBuffer_);
     if (ws == TransportStatus::kError) {
         closeNow();
-        return;
+        return false;
     }
     if (ws == TransportStatus::kClosed) {
-        return;
+        return false;
     }
 
     if (wasEmpty) {
@@ -455,6 +457,7 @@ void Connection::send(std::string_view data) {
             syncTimer();
         }
     }
+    return true;
 }
 
 void Connection::handleWrite() {
@@ -635,8 +638,9 @@ void Connection::sendErrorAndClose(HttpStatus status) {
     resp.setBody(std::string(defaultReasonPhrase(status)));
     Buffer serialized;
     resp.serializeTo(serialized, HttpMethod::kGet, false);
-    loopMetrics_.recordResponse(status);
-    send(serialized.readableView());
+    if (send(serialized.readableView())) {
+        loopMetrics_.recordResponse(status);
+    }
     if (!closed_) {
         beginGracefulClose();
     }

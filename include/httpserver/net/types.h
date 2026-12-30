@@ -49,6 +49,7 @@ struct ServerConfig {
     std::chrono::milliseconds writeStallTimeout{15000};
     HttpParserLimits parserLimits{};
     std::optional<TlsConfig> tls;
+    // Optional outermost RAII logger; metricsSnapshot().totalDroppedLogs reads from it.
     std::shared_ptr<AsyncLogger> logger;
 };
 

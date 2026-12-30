@@ -122,6 +122,19 @@ TEST(AsyncLoggerTest, ValidatesConfigAndRejectsInvalidRestart) {
     }
     {
         AsyncLoggerConfig cfg;
+        cfg.maxLineBytes = 63;
+        AsyncLogger logger(cfg);
+        EXPECT_FALSE(logger.start());
+    }
+    {
+        AsyncLoggerConfig cfg;
+        cfg.bufferSize = 16384;
+        cfg.maxLineBytes = 8193;
+        AsyncLogger logger(cfg);
+        EXPECT_FALSE(logger.start());
+    }
+    {
+        AsyncLoggerConfig cfg;
         cfg.filePath = "/nonexistent_dir_xyz/httpserver.log";
         AsyncLogger logger(cfg);
         std::string err;

@@ -66,7 +66,7 @@ public:
     void start();
     void handleEvent(std::uint32_t events);
     void handleContinuation();
-    void send(std::string_view data);
+    bool send(std::string_view data);
     void closeNow();
     void onTimerExpired(Clock::time_point now);
     void onServerDrain(Clock::time_point drainDeadline);

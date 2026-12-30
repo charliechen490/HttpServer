@@ -100,7 +100,7 @@ private:
         std::uint64_t lineCount = 0;
 
         explicit FixedBuffer(std::size_t cap)
-            : data(std::make_unique<char[]>(cap)),
+            : data(new char[cap]),
               capacity(cap) {}
 
         std::size_t available() const noexcept { return capacity - used; }
@@ -114,6 +114,7 @@ private:
     };
 
     bool validateConfig(std::string* errorOut) const;
+    void recordDropped(std::uint64_t count) noexcept;
     void flushThreadLoop();
     void emitThrottledErrorAlert(int err, std::uint64_t droppedCount) noexcept;
 

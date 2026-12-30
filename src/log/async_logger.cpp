@@ -105,6 +105,27 @@ struct ThreadLogCache {
 
 thread_local ThreadLogCache tLogCache;
 
+// Returns false if more bytes remain than `limit`, setting `truncated = true`.
+template <typename EmitFn>
+void sanitizeControlChars(std::string_view input, EmitFn&& emit) {
+    for (const char ch : input) {
+        if (ch == '\r') {
+            if (!emit('\\', 'r')) {
+                return;
+            }
+        } else if (ch == '\n') {
+            if (!emit('\\', 'n')) {
+                return;
+            }
+        } else {
+            const unsigned char u = static_cast<unsigned char>(ch);
+            if (!emit((u < 0x20 || u == 0x7f) ? ' ' : ch)) {
+                return;
+            }
+        }
+    }
+}
+
 std::size_t formatLogLine(char* out,
                           std::size_t maxLineBytes,
                           LogLevel level,
@@ -151,24 +172,15 @@ std::size_t formatLogLine(char* out,
     const std::size_t bodyLimit = maxLineBytes - 1; // Reserve final '\n'.
     bool truncated = false;
 
-    for (std::size_t i = 0; i < message.size(); ++i) {
-        const char ch = message[i];
-        if (ch == '\r' || ch == '\n') {
-            if (pos + 2 > bodyLimit) {
-                truncated = true;
-                break;
-            }
-            out[pos++] = '\\';
-            out[pos++] = (ch == '\r') ? 'r' : 'n';
-            continue;
-        }
-        const unsigned char u = static_cast<unsigned char>(ch);
-        if (pos + 1 > bodyLimit) {
+    sanitizeControlChars(message, [&](auto... chars) {
+        constexpr std::size_t kCount = sizeof...(chars);
+        if (pos + kCount > bodyLimit) {
             truncated = true;
-            break;
+            return false;
         }
-        out[pos++] = (u < 0x20 || u == 0x7f) ? ' ' : ch;
-    }
+        ((out[pos++] = chars), ...);
+        return true;
+    });
 
     if (truncated) {
         const std::size_t tailStart = maxLineBytes - 4;
@@ -233,17 +245,16 @@ std::optional<LogLevel> parseLogLevel(std::string_view text) noexcept {
 std::string sanitizeLogField(std::string_view input) {
     std::string out;
     out.reserve(input.size());
-    for (const char ch : input) {
-        if (ch == '\r') {
-            out.append("\\r");
-        } else if (ch == '\n') {
-            out.append("\\n");
-        } else {
-            const unsigned char u = static_cast<unsigned char>(ch);
-            out.push_back((u < 0x20 || u == 0x7f) ? ' ' : ch);
-        }
-    }
+    sanitizeControlChars(input, [&](auto... chars) {
+        (out.push_back(chars), ...);
+        return true;
+    });
     return out;
+}
+
+void AsyncLogger::recordDropped(std::uint64_t count) noexcept {
+    totalDroppedLogs_.fetch_add(count, std::memory_order_relaxed);
+    pendingDropped_.fetch_add(count, std::memory_order_acq_rel);
 }
 
 void AsyncLogger::FixedBuffer::append(const char* src, std::size_t len) noexcept {
@@ -254,13 +265,7 @@ void AsyncLogger::FixedBuffer::append(const char* src, std::size_t len) noexcept
 
 AsyncLogger::AsyncLogger(AsyncLoggerConfig config)
     : config_(std::move(config)),
-      minLevel_(config_.minLevel) {
-    if (config_.maxLineBytes < kMinLineBytes) {
-        config_.maxLineBytes = kMinLineBytes;
-    } else if (config_.maxLineBytes > kMaxAllowedLineBytes) {
-        config_.maxLineBytes = kMaxAllowedLineBytes;
-    }
-}
+      minLevel_(config_.minLevel) {}
 
 AsyncLogger::~AsyncLogger() {
     stop();
@@ -368,32 +373,31 @@ bool AsyncLogger::start(std::string* errorOut) {
 }
 
 void AsyncLogger::stop() noexcept {
-    std::thread threadToJoin;
-    int fdToClose = -1;
-
-    {
-        std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
-        if (stopped_) {
-            return;
-        }
-        stopped_ = true;
-
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            stopping_ = true;
-            running_ = false;
-        }
-        cv_.notify_all();
-
-        if (flushThread_.joinable()) {
-            threadToJoin = std::move(flushThread_);
-        }
+    // Hold lifecycleMutex_ across join() and close() so concurrent stop() callers
+    // never return before the flush thread has fully exited and released fd_.
+    // Neither flushThreadLoop() nor log() ever acquires lifecycleMutex_.
+    std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
+    if (stopped_) {
+        return;
     }
+    stopped_ = true;
 
+    std::thread threadToJoin;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stopping_ = true;
+        running_ = false;
+    }
+    cv_.notify_all();
+
+    if (flushThread_.joinable()) {
+        threadToJoin = std::move(flushThread_);
+    }
     if (threadToJoin.joinable()) {
         threadToJoin.join();
     }
 
+    int fdToClose = -1;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (ownsFd_ && fd_ >= 0) {
@@ -425,7 +429,7 @@ void AsyncLogger::log(LogLevel level, std::string_view message) noexcept {
 
     if (config_.mode == LogMode::kSyncStderr) {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (stopping_) {
+        if (!running_ || stopping_) {
             return;
         }
         int err = 0;
@@ -433,35 +437,50 @@ void AsyncLogger::log(LogLevel level, std::string_view message) noexcept {
         return;
     }
 
-    try {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!running_ || stopping_ || !currentBuffer_) {
-            return;
-        }
-
-        if (currentBuffer_->available() >= lineLen) {
-            currentBuffer_->append(line, lineLen);
-            return;
-        }
-
-        if (pendingBuffers_.size() >= config_.maxPendingBuffers) {
-            totalDroppedLogs_.fetch_add(1, std::memory_order_relaxed);
-            pendingDropped_.fetch_add(1, std::memory_order_acq_rel);
-            return;
-        }
-
-        pendingBuffers_.push_back(std::move(currentBuffer_));
-        if (nextBuffer_) {
-            currentBuffer_ = std::move(nextBuffer_);
-        } else {
-            currentBuffer_ = std::make_unique<FixedBuffer>(config_.bufferSize);
-        }
-        currentBuffer_->append(line, lineLen);
-        cv_.notify_one();
-    } catch (...) {
-        totalDroppedLogs_.fetch_add(1, std::memory_order_relaxed);
-        pendingDropped_.fetch_add(1, std::memory_order_acq_rel);
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!running_ || stopping_) {
+        return;
     }
+    if (!currentBuffer_) {
+        recordDropped(1);
+        return;
+    }
+
+    if (currentBuffer_->available() >= lineLen) {
+        currentBuffer_->append(line, lineLen);
+        return;
+    }
+
+    if (pendingBuffers_.size() >= config_.maxPendingBuffers) {
+        recordDropped(1);
+        return;
+    }
+
+    // Allocate replacement BEFORE moving currentBuffer_ so an OOM failure
+    // never leaves currentBuffer_ null or loses accounting across stop().
+    std::unique_ptr<FixedBuffer> replacement;
+    if (nextBuffer_) {
+        replacement = std::move(nextBuffer_);
+    } else {
+        try {
+            replacement = std::make_unique<FixedBuffer>(config_.bufferSize);
+        } catch (...) {
+            recordDropped(1);
+            return;
+        }
+    }
+
+    try {
+        pendingBuffers_.push_back(std::move(currentBuffer_));
+    } catch (...) {
+        nextBuffer_ = std::move(replacement);
+        recordDropped(1);
+        return;
+    }
+
+    currentBuffer_ = std::move(replacement);
+    currentBuffer_->append(line, lineLen);
+    cv_.notify_one();
 }
 
 void AsyncLogger::emitThrottledErrorAlert(int err, std::uint64_t droppedCount) noexcept {
@@ -523,6 +542,8 @@ void AsyncLogger::flushThreadLoop() {
                         currentBuffer_.reset();
                     }
                 }
+            } else if (!currentBuffer_ && newBuffer1) {
+                currentBuffer_ = std::move(newBuffer1);
             }
             if (!nextBuffer_ && newBuffer2) {
                 nextBuffer_ = std::move(newBuffer2);
@@ -547,8 +568,7 @@ void AsyncLogger::flushThreadLoop() {
                         droppedBatch += buffersToWrite[j]->lineCount;
                     }
                 }
-                totalDroppedLogs_.fetch_add(droppedBatch, std::memory_order_relaxed);
-                pendingDropped_.fetch_add(droppedBatch, std::memory_order_acq_rel);
+                recordDropped(droppedBatch);
                 emitThrottledErrorAlert(err, droppedBatch);
                 writeOk = false;
                 break;

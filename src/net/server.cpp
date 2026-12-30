@@ -307,10 +307,7 @@ MetricsSnapshot Server::metricsSnapshot() const noexcept {
         sharedState_->outstandingWorkerTasks.value.load(std::memory_order_acquire));
     snap.activeSessions = static_cast<std::uint64_t>(
         sharedState_->activeSessions.value.load(std::memory_order_acquire));
-    snap.totalDroppedLogs =
-        config_.logger
-            ? config_.logger->totalDroppedLogs()
-            : sharedState_->totalDroppedLogs.value.load(std::memory_order_relaxed);
+    snap.totalDroppedLogs = config_.logger ? config_.logger->totalDroppedLogs() : 0;
     snap.uptimeMs = sharedState_->uptimeMs(detail::SharedServerState::Clock::now());
     return snap;
 }
