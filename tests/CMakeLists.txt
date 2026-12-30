@@ -30,6 +30,7 @@ set(HTTPSERVER_UNIT_TEST_SOURCES
     unit/http_message_test.cpp
     unit/http_compliance_test.cpp
     unit/router_test.cpp
+    unit/static_file_handler_test.cpp
     unit/middleware_cors_test.cpp
     unit/async_logger_test.cpp
     unit/access_log_and_metrics_test.cpp
@@ -70,6 +71,7 @@ set(HTTPSERVER_INTEGRATION_TEST_SOURCES
     integration/router_middleware_cors_test.cpp
     integration/observability_integration_test.cpp
     integration/worker_pool_integration_test.cpp
+    integration/static_file_integration_test.cpp
     integration/graceful_shutdown_test.cpp
 )
 
