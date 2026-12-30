@@ -332,9 +332,9 @@ TEST(GracefulShutdownTest, HalfParsedUndispatchedRequestReturns503AndSuppresses1
         std::chrono::seconds(2)));
 
     server.stop();
-    // Attempt to complete headers with Expect: 100-continue after stop().
-    (void)sendAll(c2.fd, "Expect: 100-continue\r\n\r\n");
 
+    // Wait for c1 to observe the drain 503 first so the single Sub Loop is
+    // guaranteed to have published draining_ before c2 sends Expect: 100-continue.
     std::string carry1;
     RawHttpResponse resp1;
     ASSERT_TRUE(readHttpResponse(c1.fd, carry1, true, resp1));
@@ -343,6 +343,9 @@ TEST(GracefulShutdownTest, HalfParsedUndispatchedRequestReturns503AndSuppresses1
     EXPECT_NE(resp1.headerBlock.find("connection: close\r\n"), std::string::npos);
     EXPECT_TRUE(waitForEof(c1.fd));
     c1.reset();
+
+    // Attempt to complete headers with Expect: 100-continue after drain is active.
+    (void)sendAll(c2.fd, "Expect: 100-continue\r\n\r\n");
 
     std::string carry2;
     RawHttpResponse resp2;
