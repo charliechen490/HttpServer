@@ -14,3 +14,9 @@ compile_commands.json
 *.a
 *.so
 *.dylib
+
+# 本地自签开发证书与私钥（严禁入库）
+.dev-certs/
+
+# 压测原始结果
+benchmarks/results/

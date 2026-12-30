@@ -75,6 +75,7 @@ set(HTTPSERVER_INTEGRATION_TEST_SOURCES
     integration/static_file_integration_test.cpp
     integration/graceful_shutdown_test.cpp
     integration/session_integration_test.cpp
+    integration/demo_server_e2e_test.cpp
 )
 
 add_executable(httpserver_integration_tests ${HTTPSERVER_INTEGRATION_TEST_SOURCES})
