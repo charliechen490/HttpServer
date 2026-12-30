@@ -41,9 +41,11 @@ set(HTTPSERVER_CORE_SOURCES
     src/net/event_loop.cpp
     src/net/server.cpp
     src/http/header_map.cpp
+    src/http/http_request.cpp
     src/http/http_types.cpp
     src/http/http_response.cpp
     src/http/http_parser.cpp
+    src/http/url_codec.cpp
     src/transport/plain_transport.cpp
     src/transport/tls_context.cpp
     src/transport/tls_transport.cpp

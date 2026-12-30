@@ -36,10 +36,22 @@ public:
     const HttpRequest& request() const noexcept { return request_; }
     HttpRequest takeRequest() noexcept;
 
-    bool inBodyPhase() const noexcept { return state_.phase == Phase::kBodyContentLength; }
+    bool inBodyPhase() const noexcept {
+        return state_.phase == Phase::kBodyContentLength ||
+               state_.phase == Phase::kChunkSize ||
+               state_.phase == Phase::kChunkData ||
+               state_.phase == Phase::kChunkDataCrlf ||
+               state_.phase == Phase::kChunkTrailers;
+    }
     bool hasParsedRequestLine() const noexcept {
-        return state_.phase == Phase::kHeaders || state_.phase == Phase::kBodyContentLength ||
-               state_.phase == Phase::kComplete;
+        return state_.phase != Phase::kRequestLine && state_.phase != Phase::kError;
+    }
+
+    bool expectContinueNeeded() const noexcept { return state_.expectContinueNeeded; }
+    bool consumeExpectContinueNeeded() noexcept {
+        const bool needed = state_.expectContinueNeeded;
+        state_.expectContinueNeeded = false;
+        return needed;
     }
 
     // Value-semantics full reset to prevent stale fields on Keep-Alive reuse.
@@ -53,6 +65,10 @@ private:
         kRequestLine,
         kHeaders,
         kBodyContentLength,
+        kChunkSize,
+        kChunkData,
+        kChunkDataCrlf,
+        kChunkTrailers,
         kComplete,
         kError,
     };
@@ -63,13 +79,19 @@ private:
         std::size_t headerCount = 0;
         std::size_t contentLength = 0;
         std::size_t bodyBytesRead = 0;
+        std::size_t currentChunkRemaining = 0;
+        bool expectContinueNeeded = false;
         HttpStatus errorStatus = HttpStatus::kBadRequest;
     };
 
     ParseOutcome parseRequestLine(Buffer& input);
     ParseOutcome parseHeaders(Buffer& input);
-    ParseOutcome finalizeHeaders();
+    ParseOutcome finalizeHeaders(const Buffer& input);
     ParseOutcome parseBodyContentLength(Buffer& input);
+    ParseOutcome parseChunkSize(Buffer& input);
+    ParseOutcome parseChunkData(Buffer& input);
+    ParseOutcome parseChunkDataCrlf(Buffer& input);
+    ParseOutcome parseChunkTrailers(Buffer& input);
     ParseOutcome fail(HttpStatus status) noexcept;
 
     HttpParserLimits limits_;

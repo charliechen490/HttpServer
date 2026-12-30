@@ -240,6 +240,14 @@ void Connection::processAppInput(bool peerClosed) {
                 appInputBuffer_.retrieveAll();
                 break;
             }
+            if (!loop_.isDraining() && parser_.consumeExpectContinueNeeded()) {
+                // Queue 100 Continue into the unified FIFO outbound queue so it never
+                // jumps ahead of a prior pipelined response.
+                send("HTTP/1.1 100 Continue\r\n\r\n");
+                if (closed_) {
+                    return;
+                }
+            }
             requestInProgress_ =
                 parser_.hasParsedRequestLine() || !appInputBuffer_.empty();
             if (appInputBuffer_.readableBytes() >= maxAppInputBytes_) {
@@ -707,10 +715,10 @@ void Connection::onServerDrain(Clock::time_point drainDeadline) {
         closeNow();
         return;
     }
-    if (totalOutboundPending() > 0) {
-        beginGracefulClose();
-    } else if (requestInProgress_ || parser_.hasParsedRequestLine()) {
+    if (requestInProgress_ || parser_.hasParsedRequestLine()) {
         sendErrorAndClose(HttpStatus::kServiceUnavailable);
+    } else if (totalOutboundPending() > 0) {
+        beginGracefulClose();
     } else {
         closeNow();
     }
@@ -762,7 +770,7 @@ void Connection::updateProtocolTimers(Clock::time_point now) {
         if (!bodyDeadline_ && bodyTimeout_.count() > 0) {
             bodyDeadline_ = now + bodyTimeout_;
         }
-    } else if (parser_.hasParsedRequestLine() || !appInputBuffer_.empty()) {
+    } else if (parser_.hasParsedRequestLine() || totalInboundPending() > 0) {
         idleDeadline_.reset();
         bodyDeadline_.reset();
         if (!headerDeadline_ && headerTimeout_.count() > 0) {
@@ -771,7 +779,7 @@ void Connection::updateProtocolTimers(Clock::time_point now) {
     } else {
         headerDeadline_.reset();
         bodyDeadline_.reset();
-        if (totalOutboundPending() == 0 && !peerHalfClosed_) {
+        if (totalOutboundPending() == 0 && totalInboundPending() == 0 && !peerHalfClosed_) {
             if (!idleDeadline_ && idleTimeout_.count() > 0) {
                 idleDeadline_ = now + idleTimeout_;
             }

@@ -2,9 +2,12 @@
 
 #include "httpserver/http/header_map.h"
 #include "httpserver/http/http_types.h"
+#include "httpserver/http/url_codec.h"
 
+#include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace httpserver {
 
@@ -25,7 +28,13 @@ public:
     void setRawPath(std::string path) { rawPath_ = std::move(path); }
 
     std::string_view rawQuery() const noexcept { return rawQuery_; }
-    void setRawQuery(std::string query) { rawQuery_ = std::move(query); }
+    void setRawQuery(std::string query);
+
+    // Lazily parsed application/x-www-form-urlencoded query parameters.
+    const QueryParamList& queryParams() const;
+    std::optional<std::string_view> queryParam(std::string_view key) const;
+    std::vector<std::string_view> queryParamsAll(std::string_view key) const;
+    bool hasQueryParam(std::string_view key) const;
 
     const HeaderMap& headers() const noexcept { return headers_; }
     HeaderMap& headers() noexcept { return headers_; }
@@ -38,11 +47,15 @@ public:
     void setKeepAlive(bool keepAlive) noexcept { keepAlive_ = keepAlive; }
 
 private:
+    void ensureQueryParsed() const;
+
     HttpMethod method_ = HttpMethod::kUnknown;
     HttpVersion version_ = HttpVersion::kUnknown;
     std::string rawTarget_;
     std::string rawPath_;
     std::string rawQuery_;
+    mutable bool queryParsed_ = false;
+    mutable QueryParamList queryParams_;
     HeaderMap headers_;
     std::string body_;
     bool keepAlive_ = false;

@@ -31,7 +31,8 @@ bool Server::validateConfig() const noexcept {
     }
 
     const HttpParserLimits& limits = config_.parserLimits;
-    if (limits.maxRequestLineBytes == 0 || limits.maxRequestLineBytes >= limits.maxHeaderBytes) {
+    if (limits.maxRequestLineBytes == 0 || limits.maxHeaderCount == 0 ||
+        limits.maxRequestLineBytes >= limits.maxHeaderBytes) {
         return false;
     }
 

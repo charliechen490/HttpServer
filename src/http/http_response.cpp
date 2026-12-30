@@ -17,8 +17,9 @@ bool HttpResponse::addHeader(std::string_view name, std::string_view value) {
 void HttpResponse::serializeTo(Buffer& out, HttpMethod requestMethod, bool keepAlive) const {
     const HttpVersion effectiveVersion =
         version_ == HttpVersion::kUnknown ? HttpVersion::kHttp11 : version_;
+    const bool isInformational = isInformationalStatus(status_);
     const bool forbidBodyAndLength =
-        isInformationalStatus(status_) || status_ == HttpStatus::kNoContent;
+        isInformational || status_ == HttpStatus::kNoContent;
     const bool isNotModified = (status_ == HttpStatus::kNotModified);
     const bool isHead = (requestMethod == HttpMethod::kHead);
     const bool suppressBody = forbidBodyAndLength || isNotModified || isHead;
@@ -54,8 +55,10 @@ void HttpResponse::serializeTo(Buffer& out, HttpMethod requestMethod, bool keepA
         out.append("\r\n");
     }
 
-    const bool finalKeepAlive = keepAlive && !closeConnection_;
-    out.append(finalKeepAlive ? "connection: keep-alive\r\n" : "connection: close\r\n");
+    if (!isInformational) {
+        const bool finalKeepAlive = keepAlive && !closeConnection_;
+        out.append(finalKeepAlive ? "connection: keep-alive\r\n" : "connection: close\r\n");
+    }
 
     if (!forbidBodyAndLength && !isNotModified && !(isHead && hasExplicitContentLength)) {
         const std::string contentLength = std::to_string(body_.size());
