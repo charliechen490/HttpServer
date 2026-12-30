@@ -46,7 +46,7 @@ TEST(PlainTransportTest, WritesPlaintextAndHandlesEofAndShutdown) {
     httpserver::Buffer appIn;
     wireIn.append("trailing");
     EXPECT_EQ(transport.onWireEof(wireIn, appIn, wireOut), httpserver::TransportStatus::kClosed);
-    EXPECT_TRUE(transport.peerCloseNotifyReceived());
+    EXPECT_TRUE(transport.peerCloseReceived());
     EXPECT_TRUE(transport.allowsWriteAfterPeerClose());
     EXPECT_EQ(appIn.readableView(), "trailing");
 

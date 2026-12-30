@@ -78,39 +78,25 @@ void performHandshake(TlsTestPair& pair, std::size_t maxFragmentSize = 0) {
         }
         std::string c2s = pair.client->drainWire();
         if (!c2s.empty()) {
-            if (maxFragmentSize == 0) {
-                pair.serverWireIn.append(c2s);
+            const std::size_t step = maxFragmentSize == 0 ? c2s.size() : maxFragmentSize;
+            for (std::size_t off = 0; off < c2s.size(); off += step) {
+                const std::size_t n = std::min(step, c2s.size() - off);
+                pair.serverWireIn.append(c2s.data() + off, n);
                 const TransportStatus st = pair.server->onWireInput(
                     pair.serverWireIn, pair.serverAppIn, pair.serverWireOut);
                 ASSERT_NE(st, TransportStatus::kError);
-            } else {
-                for (std::size_t off = 0; off < c2s.size(); off += maxFragmentSize) {
-                    const std::size_t n = std::min(maxFragmentSize, c2s.size() - off);
-                    pair.serverWireIn.append(c2s.data() + off, n);
-                    const TransportStatus st = pair.server->onWireInput(
-                        pair.serverWireIn, pair.serverAppIn, pair.serverWireOut);
-                    ASSERT_NE(st, TransportStatus::kError);
-                }
             }
         }
         std::string s2c = drainBuffer(pair.serverWireOut);
         if (!s2c.empty()) {
-            if (maxFragmentSize == 0) {
-                pair.client->feedWire(s2c);
+            const std::size_t step = maxFragmentSize == 0 ? s2c.size() : maxFragmentSize;
+            for (std::size_t off = 0; off < s2c.size(); off += step) {
+                const std::size_t n = std::min(step, s2c.size() - off);
+                pair.client->feedWire(std::string_view(s2c.data() + off, n));
                 if (!pair.client->isHandshakeComplete()) {
                     (void)pair.client->stepHandshake();
                 } else {
                     pair.clientAppIn += pair.client->readPlaintext();
-                }
-            } else {
-                for (std::size_t off = 0; off < s2c.size(); off += maxFragmentSize) {
-                    const std::size_t n = std::min(maxFragmentSize, s2c.size() - off);
-                    pair.client->feedWire(std::string_view(s2c.data() + off, n));
-                    if (!pair.client->isHandshakeComplete()) {
-                        (void)pair.client->stepHandshake();
-                    } else {
-                        pair.clientAppIn += pair.client->readPlaintext();
-                    }
                 }
             }
         }
@@ -144,6 +130,21 @@ long failFirstWriteBioCallback(BIO* bio,
         --gRetryState->failRemaining;
         ++gRetryState->triggeredCount;
         BIO_set_retry_write(bio);
+        return -1;
+    }
+    return ret;
+}
+
+long failReadBioCallback(BIO* bio,
+                         int oper,
+                         const char* /*argp*/,
+                         std::size_t /*len*/,
+                         int /*argi*/,
+                         long /*argl*/,
+                         int ret,
+                         std::size_t* /*processed*/) {
+    if (oper == BIO_CB_READ) {
+        BIO_set_retry_read(bio);
         return -1;
     }
     return ret;
@@ -349,6 +350,26 @@ TEST(TlsTransportTest, EnforcesHeadroomOverflowProtectionInboundCapAndRefusesShu
         EXPECT_TRUE(pair.server->hasFatalError());
         EXPECT_EQ(pair.server->initiateShutdown(pair.serverWireOut), TransportStatus::kError);
     }
+
+    // 4. Exact maxTlsInputBytes boundary with trailing byte in wireInput (when SSL leaves rbio
+    //    unconsumed and returns WANT_READ) MUST fail closed instead of stranding bytes.
+    {
+        TlsTransportLimits limits;
+        limits.maxTlsInputBytes = 64;
+        TlsTestPair pair;
+        ASSERT_TRUE(
+            createPair(certs, TlsVersion::kTls1_3, TLS1_3_VERSION, TLS1_3_VERSION, limits, pair));
+        BIO_set_callback_ex(pair.server->nativeRbioForTest(), failReadBioCallback);
+        std::string partialHello("\x16\x03\x01\x01\xf4", 5);
+        partialHello.append(60, 'H'); // 65 total bytes (> 64 cap)
+        pair.serverWireIn.append(partialHello);
+        EXPECT_EQ(
+            pair.server->onWireInput(pair.serverWireIn, pair.serverAppIn, pair.serverWireOut),
+            TransportStatus::kError);
+        BIO_set_callback_ex(pair.server->nativeRbioForTest(), nullptr);
+        EXPECT_TRUE(pair.server->hasFatalError());
+        EXPECT_EQ(pair.server->initiateShutdown(pair.serverWireOut), TransportStatus::kError);
+    }
 }
 
 TEST(TlsTransportTest, RespectsCiphertextPacingWaterMarkAndSignalsContinuation) {
@@ -404,7 +425,7 @@ TEST(TlsTransportTest, ThreeStepEofDistinguishesCleanCloseNotifyFromUnexpectedEo
         EXPECT_EQ(pair.server->onWireEof(pair.serverWireIn, pair.serverAppIn, pair.serverWireOut),
                   TransportStatus::kClosed);
         EXPECT_EQ(pair.serverAppIn.readableView(), "final-bytes");
-        EXPECT_TRUE(pair.server->peerCloseNotifyReceived());
+        EXPECT_TRUE(pair.server->peerCloseReceived());
         EXPECT_FALSE(pair.server->hadUnexpectedEof());
         EXPECT_FALSE(pair.server->hasFatalError());
     }
@@ -443,7 +464,7 @@ TEST(TlsTransportTest, DifferentiatesTls12AndTls13PassiveCloseSemantics) {
         pair.serverWireIn.append(pair.client->drainWire());
         EXPECT_EQ(pair.server->onWireInput(pair.serverWireIn, pair.serverAppIn, pair.serverWireOut),
                   TransportStatus::kClosed);
-        EXPECT_TRUE(pair.server->peerCloseNotifyReceived());
+        EXPECT_TRUE(pair.server->peerCloseReceived());
         EXPECT_TRUE(pair.server->isLocalShutdownQueued());
         EXPECT_FALSE(pair.server->allowsWriteAfterPeerClose());
         EXPECT_FALSE(pair.serverWireOut.empty());
@@ -485,7 +506,7 @@ TEST(TlsTransportTest, DifferentiatesTls12AndTls13PassiveCloseSemantics) {
         EXPECT_EQ(pair.server->onWireInput(pair.serverWireIn, pair.serverAppIn, pair.serverWireOut),
                   TransportStatus::kClosed);
         EXPECT_EQ(pair.serverAppIn.readableView(), "req");
-        EXPECT_TRUE(pair.server->peerCloseNotifyReceived());
+        EXPECT_TRUE(pair.server->peerCloseReceived());
         EXPECT_FALSE(pair.server->isLocalShutdownQueued());
         EXPECT_TRUE(pair.server->allowsWriteAfterPeerClose());
 

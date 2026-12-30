@@ -66,7 +66,7 @@ public:
     bool isHandshakeComplete() const noexcept override { return handshakeComplete_; }
     bool isLocalShutdownQueued() const noexcept override { return localCloseNotifyQueued_; }
     bool isShutdownComplete() const noexcept override { return shutdownComplete_; }
-    bool peerCloseNotifyReceived() const noexcept override { return peerCloseNotifyReceived_; }
+    bool peerCloseReceived() const noexcept override { return peerCloseNotifyReceived_; }
     bool allowsWriteAfterPeerClose() const noexcept override;
     bool needsWireInput() const noexcept override;
     bool needsOutboundContinuation() const noexcept override;
@@ -94,6 +94,7 @@ private:
     bool feedRbio(Buffer& wireInput, std::size_t& fedBytes, bool& hitCap);
     bool drainWbio(Buffer& wireOutput);
     TransportStatus advanceHandshake(Buffer& wireOutput);
+    TransportStatus submitInflightChunk(Buffer& wireOutput);
     TransportStatus retryPendingWriteIfNeeded(Buffer& wireOutput, bool onWireRead);
     TransportStatus encryptPendingPlaintext(Buffer& wireOutput);
     TransportStatus readAppData(Buffer& appInput, Buffer& wireOutput, bool fromEof);

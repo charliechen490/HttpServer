@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -45,7 +46,11 @@ public:
     std::uint32_t epollEvents() const noexcept { return epollEvents_; }
 
     std::size_t totalOutboundPending() const noexcept {
-        return wireOutputBuffer_.readableBytes() + transport_->pendingOutboundBytes();
+        const std::size_t wire = wireOutputBuffer_.readableBytes();
+        const std::size_t pending = transport_->pendingOutboundBytes();
+        return wire > std::numeric_limits<std::size_t>::max() - pending
+                   ? std::numeric_limits<std::size_t>::max()
+                   : wire + pending;
     }
 
     std::size_t totalInboundPending() const noexcept {
@@ -149,8 +154,6 @@ private:
     bool readPaused_ = false;
     bool requestInProgress_ = false;
     bool continuationScheduled_ = false;
-    std::uint64_t nextRequestSeq_ = 1;
-    std::uint64_t activeRequestSeq_ = 0;
     ParseStatus lastParseStatus_ = ParseStatus::kNeedMoreData;
 };
 

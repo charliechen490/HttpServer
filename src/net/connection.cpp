@@ -262,7 +262,6 @@ void Connection::processAppInput(bool peerClosed) {
         bodyDeadline_.reset();
         requestInProgress_ = false;
 
-        activeRequestSeq_ = nextRequestSeq_++;
         HttpRequest req = parser_.takeRequest();
         const HttpMethod reqMethod = req.method();
         const bool reqKeepAlive = req.keepAlive();
@@ -302,37 +301,13 @@ void Connection::processAppInput(bool peerClosed) {
 }
 
 void Connection::handleClosingDiscard() {
-    if (!transport_->isEncrypted()) {
-        char discardBuf[8192];
-        std::size_t remaining = perRoundReadBudget_;
-        while (!closed_ && remaining > 0) {
-            const std::size_t toRead = std::min(remaining, sizeof(discardBuf));
-            int err = 0;
-            const ssize_t n = socket_ops::recvDiscard(fd_.get(), discardBuf, toRead, err);
-            if (n == 0) {
-                peerTcpEof_ = true;
-                peerHalfClosed_ = true;
-                closeNow();
-                return;
-            }
-            if (n < 0) {
-                if (err == EAGAIN || err == EWOULDBLOCK) {
-                    break;
-                }
-                closeNow();
-                return;
-            }
-            remaining -= static_cast<std::size_t>(n);
-        }
-        return;
-    }
-
-    // TLS active Closing:
-    // 1. Feed rbio and loop SSL_read_ex() discard until peer close_notify.
-    // 2. After peer close_notify, keep doing bounded raw recvDiscard() until real TCP EOF.
+    // Plaintext discards directly from the socket until TCP EOF.
+    // TLS first feeds rbio and loops SSL_read_ex() discard until peer close_notify,
+    // then continues bounded raw recvDiscard() until real TCP EOF.
     std::size_t remaining = perRoundReadBudget_;
+    char discardBuf[8192];
     while (!closed_ && remaining > 0) {
-        if (!transport_->peerCloseNotifyReceived()) {
+        if (transport_->isEncrypted() && !transport_->peerCloseReceived()) {
             const ReadFdResult res = wireInputBuffer_.readFd(fd_.get(), remaining);
             if (res.budgetZero) {
                 break;
@@ -352,15 +327,13 @@ void Connection::handleClosingDiscard() {
                 return;
             }
             remaining -= res.bytesRead;
-            const TransportStatus st = transport_->discardWireInput(wireInputBuffer_);
-            if (st == TransportStatus::kError) {
+            if (transport_->discardWireInput(wireInputBuffer_) == TransportStatus::kError) {
                 closeNow();
                 return;
             }
             continue;
         }
 
-        char discardBuf[8192];
         const std::size_t toRead = std::min(remaining, sizeof(discardBuf));
         int err = 0;
         const ssize_t n = socket_ops::recvDiscard(fd_.get(), discardBuf, toRead, err);
@@ -671,7 +644,7 @@ void Connection::enterClosingAfterOutputDrained() {
     state_ = State::kClosing;
     readPaused_ = false;
 
-    if (transport_->isEncrypted() && !transport_->peerCloseNotifyReceived()) {
+    if (transport_->isEncrypted() && !transport_->peerCloseReceived()) {
         const TransportStatus st = transport_->discardWireInput(wireInputBuffer_);
         if (st == TransportStatus::kError) {
             closeNow();

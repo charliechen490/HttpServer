@@ -250,6 +250,39 @@ ServerConfig makeTlsServerConfig(const TempTlsCertFiles& certs,
     return cfg;
 }
 
+void runConcurrentTlsClients(std::uint16_t port, int tlsVersion, int clientCount) {
+    std::atomic<int> failures{0};
+    std::vector<std::thread> threads;
+    threads.reserve(static_cast<std::size_t>(clientCount));
+    for (int i = 0; i < clientCount; ++i) {
+        threads.emplace_back([port, tlsVersion, &failures]() {
+            TlsClientSocket client(port, tlsVersion, tlsVersion);
+            if (!client.valid() || !client.connectTls() || client.version() != tlsVersion) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            std::string carry;
+            RawHttpResponse resp;
+            if (!client.sendAll(
+                    "GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") ||
+                !client.readHttpResponse(carry, true, resp) ||
+                resp.body != "pong" ||
+                !client.waitForCloseNotify()) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            (void)client.shutdown();
+            if (!client.waitForTcpEof()) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (std::thread& t : threads) {
+        t.join();
+    }
+    EXPECT_EQ(failures.load(std::memory_order_relaxed), 0);
+}
+
 TEST(HttpsTlsTest, FailsFastOnInvalidTlsConfigAndRecordHeadroom) {
     TempTlsCertFiles certs;
     ASSERT_TRUE(certs.valid());
@@ -334,39 +367,7 @@ TEST(HttpsTlsTest, Tls12EndToEndKeepAliveLargeResponseAndGracefulClose) {
     }
 
     // Concurrent multi-Sub-Loop TLS 1.2 clients.
-    {
-        constexpr int kClients = 8;
-        std::atomic<int> failures{0};
-        std::vector<std::thread> threads;
-        threads.reserve(kClients);
-        for (int i = 0; i < kClients; ++i) {
-            threads.emplace_back([port, &failures]() {
-                TlsClientSocket client(port, TLS1_2_VERSION, TLS1_2_VERSION);
-                if (!client.valid() || !client.connectTls() || client.version() != TLS1_2_VERSION) {
-                    failures.fetch_add(1, std::memory_order_relaxed);
-                    return;
-                }
-                std::string carry;
-                RawHttpResponse resp;
-                if (!client.sendAll(
-                        "GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") ||
-                    !client.readHttpResponse(carry, true, resp) ||
-                    resp.body != "pong" ||
-                    !client.waitForCloseNotify()) {
-                    failures.fetch_add(1, std::memory_order_relaxed);
-                    return;
-                }
-                (void)client.shutdown();
-                if (!client.waitForTcpEof()) {
-                    failures.fetch_add(1, std::memory_order_relaxed);
-                }
-            });
-        }
-        for (std::thread& t : threads) {
-            t.join();
-        }
-        EXPECT_EQ(failures.load(std::memory_order_relaxed), 0);
-    }
+    runConcurrentTlsClients(port, TLS1_2_VERSION, 8);
 
     EXPECT_TRUE(waitUntilActiveConnectionsZero(server, std::chrono::milliseconds(1500)));
     server.stop();
@@ -430,39 +431,7 @@ TEST(HttpsTlsTest, Tls13EndToEndKeepAliveHalfCloseAndMultiLoopDrain) {
     }
 
     // 3. Concurrent multi-Sub-Loop TLS 1.3 clients + graceful stop drain.
-    {
-        constexpr int kClients = 8;
-        std::atomic<int> failures{0};
-        std::vector<std::thread> threads;
-        threads.reserve(kClients);
-        for (int i = 0; i < kClients; ++i) {
-            threads.emplace_back([port, &failures]() {
-                TlsClientSocket client(port, TLS1_3_VERSION, TLS1_3_VERSION);
-                if (!client.valid() || !client.connectTls() || client.version() != TLS1_3_VERSION) {
-                    failures.fetch_add(1, std::memory_order_relaxed);
-                    return;
-                }
-                std::string carry;
-                RawHttpResponse resp;
-                if (!client.sendAll(
-                        "GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") ||
-                    !client.readHttpResponse(carry, true, resp) ||
-                    resp.body != "pong" ||
-                    !client.waitForCloseNotify()) {
-                    failures.fetch_add(1, std::memory_order_relaxed);
-                    return;
-                }
-                (void)client.shutdown();
-                if (!client.waitForTcpEof()) {
-                    failures.fetch_add(1, std::memory_order_relaxed);
-                }
-            });
-        }
-        for (std::thread& t : threads) {
-            t.join();
-        }
-        EXPECT_EQ(failures.load(std::memory_order_relaxed), 0);
-    }
+    runConcurrentTlsClients(port, TLS1_3_VERSION, 8);
 
     EXPECT_TRUE(waitUntilActiveConnectionsZero(server, std::chrono::milliseconds(1500)));
     server.stop();

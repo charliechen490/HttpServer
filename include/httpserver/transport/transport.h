@@ -38,7 +38,7 @@ public:
     virtual bool isHandshakeComplete() const noexcept = 0;
     virtual bool isLocalShutdownQueued() const noexcept = 0;
     virtual bool isShutdownComplete() const noexcept = 0;
-    virtual bool peerCloseNotifyReceived() const noexcept = 0;
+    virtual bool peerCloseReceived() const noexcept = 0;
     virtual bool allowsWriteAfterPeerClose() const noexcept = 0;
     virtual bool needsWireInput() const noexcept = 0;
     virtual bool needsOutboundContinuation() const noexcept = 0;
@@ -64,7 +64,7 @@ public:
     bool isHandshakeComplete() const noexcept override { return true; }
     bool isLocalShutdownQueued() const noexcept override { return localShutdownQueued_; }
     bool isShutdownComplete() const noexcept override { return localShutdownQueued_; }
-    bool peerCloseNotifyReceived() const noexcept override { return peerClosed_; }
+    bool peerCloseReceived() const noexcept override { return peerClosed_; }
     bool allowsWriteAfterPeerClose() const noexcept override { return !localShutdownQueued_; }
     bool needsWireInput() const noexcept override { return false; }
     bool needsOutboundContinuation() const noexcept override { return false; }
