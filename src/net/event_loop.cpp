@@ -139,10 +139,7 @@ bool EventLoop::modifyPoller(int fd, ConnId id, std::uint32_t events) noexcept {
 }
 
 void EventLoop::updateConnectionTimer(Connection& conn, Clock::time_point deadline) {
-    if (conn.hasTimer()) {
-        timers_.erase(conn.timerIter());
-        conn.clearTimer();
-    }
+    cancelConnectionTimer(conn);
     const auto iter = timers_.emplace(deadline, conn.id());
     conn.setTimer(iter);
 }
@@ -164,13 +161,9 @@ void EventLoop::closeConnection(ConnId id) {
     // 1. Erase ConnId from loop connection table (invalidates ID).
     std::shared_ptr<Connection> conn = std::move(it->second);
     connections_.erase(it);
-    sharedState_->activeConnections.fetch_sub(1, std::memory_order_acq_rel);
 
     // 2. Remove active timer entry.
-    if (conn->hasTimer()) {
-        timers_.erase(conn->timerIter());
-        conn->clearTimer();
-    }
+    cancelConnectionTimer(*conn);
 
     // 3. EPOLL_CTL_DEL(nullptr).
     const int fd = conn->fd();
@@ -178,8 +171,10 @@ void EventLoop::closeConnection(ConnId id) {
         (void)poller_.remove(fd);
     }
 
-    // 4. Close socket file descriptor.
+    // 4. Close socket file descriptor, then release the connection quota slot
+    // so Main Loop never observes a freed slot while the old fd is still open.
     conn->markClosedAndCloseFd();
+    sharedState_->activeConnections.fetch_sub(1, std::memory_order_acq_rel);
 }
 
 void EventLoop::handleAccept() {
@@ -294,15 +289,7 @@ void EventLoop::beginDrain() {
     draining_ = true;
     drainDeadline_ = Clock::now() + config_.drainTimeout;
     sharedState_->publishDrain(drainDeadline_);
-
-    hasAcceptBackoffTimer_ = false;
-    if (listenFd_) {
-        if (!listenPaused_) {
-            (void)poller_.remove(listenFd_.get());
-        }
-        listenPaused_ = false;
-        listenFd_.reset();
-    }
+    removeAndCloseListenFd();
 
     if (!subLoops_.empty()) {
         for (EventLoop* sub : subLoops_) {
@@ -312,6 +299,19 @@ void EventLoop::beginDrain() {
         return;
     }
 
+    drainLocalConnections();
+}
+
+void EventLoop::onDrainRequested() {
+    if (draining_) {
+        return;
+    }
+    draining_ = true;
+    drainDeadline_ = sharedState_->drainDeadline();
+    drainLocalConnections();
+}
+
+void EventLoop::drainLocalConnections() {
     std::vector<ConnId> ids;
     ids.reserve(connections_.size());
     for (const auto& entry : connections_) {
@@ -328,27 +328,15 @@ void EventLoop::beginDrain() {
     checkDrainProgress(Clock::now());
 }
 
-void EventLoop::onDrainRequested() {
-    if (draining_) {
-        return;
-    }
-    draining_ = true;
-    drainDeadline_ = sharedState_->drainDeadline();
-
-    std::vector<ConnId> ids;
-    ids.reserve(connections_.size());
-    for (const auto& entry : connections_) {
-        ids.push_back(entry.first);
-    }
-    for (const ConnId id : ids) {
-        const auto it = connections_.find(id);
-        if (it != connections_.end()) {
-            std::shared_ptr<Connection> conn = it->second;
-            conn->onServerDrain(drainDeadline_);
+void EventLoop::removeAndCloseListenFd() noexcept {
+    hasAcceptBackoffTimer_ = false;
+    if (listenFd_) {
+        if (!listenPaused_) {
+            (void)poller_.remove(listenFd_.get());
         }
+        listenPaused_ = false;
+        listenFd_.reset();
     }
-
-    checkDrainProgress(Clock::now());
 }
 
 void EventLoop::processExpiredTimers(Clock::time_point now) {
@@ -421,12 +409,15 @@ int EventLoop::computePollTimeoutMs(Clock::time_point now) const noexcept {
         return 0;
     }
 
+    // Clamp before casting/adding to prevent signed integer overflow.
+    const auto remaining = earliest - now;
+    if (remaining >= std::chrono::milliseconds(std::numeric_limits<int>::max())) {
+        return std::numeric_limits<int>::max();
+    }
     // Round up remaining nanoseconds to milliseconds to avoid busy polling.
     const auto remainingNs =
-        std::chrono::duration_cast<std::chrono::nanoseconds>(earliest - now).count();
-    const auto roundedMs = (remainingNs + 999'999) / 1'000'000;
-    constexpr auto kMaxInt = static_cast<decltype(roundedMs)>(std::numeric_limits<int>::max());
-    return static_cast<int>(roundedMs > kMaxInt ? kMaxInt : roundedMs);
+        std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count();
+    return static_cast<int>((remainingNs + 999'999) / 1'000'000);
 }
 
 void EventLoop::closeAllRemainingConnections() {
@@ -441,14 +432,7 @@ void EventLoop::closeAllRemainingConnections() {
 }
 
 void EventLoop::teardownControlFds() {
-    hasAcceptBackoffTimer_ = false;
-    if (listenFd_) {
-        if (!listenPaused_) {
-            (void)poller_.remove(listenFd_.get());
-        }
-        listenPaused_ = false;
-        listenFd_.reset();
-    }
+    removeAndCloseListenFd();
 
     std::lock_guard<std::mutex> lock(pendingMutex_);
     acceptingTasks_ = false;

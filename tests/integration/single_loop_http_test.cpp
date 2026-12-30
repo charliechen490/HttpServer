@@ -1,143 +1,20 @@
 #include "httpserver/net/server.h"
+#include "http_test_helpers.h"
 
 #include <gtest/gtest.h>
 
-#include <arpa/inet.h>
-#include <cerrno>
 #include <chrono>
-#include <cstddef>
-#include <cstdint>
-#include <cstring>
-#include <netinet/in.h>
 #include <string>
-#include <string_view>
 #include <sys/socket.h>
-#include <sys/time.h>
-#include <thread>
-#include <unistd.h>
 
 namespace {
 
-struct ScopedFd {
-    int fd = -1;
-    explicit ScopedFd(int f = -1) : fd(f) {}
-    ~ScopedFd() {
-        if (fd >= 0) {
-            ::close(fd);
-        }
-    }
-    ScopedFd(const ScopedFd&) = delete;
-    ScopedFd& operator=(const ScopedFd&) = delete;
-};
-
-int connectLoopback(std::uint16_t port) {
-    const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) {
-        return -1;
-    }
-    struct timeval tv{};
-    tv.tv_sec = 5;
-    tv.tv_usec = 0;
-    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-    struct sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (::connect(fd, reinterpret_cast<const struct sockaddr*>(&addr), sizeof(addr)) != 0) {
-        ::close(fd);
-        return -1;
-    }
-    return fd;
-}
-
-bool sendAll(int fd, std::string_view data) {
-    std::size_t offset = 0;
-    while (offset < data.size()) {
-        const ssize_t n =
-            ::send(fd, data.data() + offset, data.size() - offset, MSG_NOSIGNAL);
-        if (n > 0) {
-            offset += static_cast<std::size_t>(n);
-        } else if (n < 0 && errno == EINTR) {
-            continue;
-        } else {
-            return false;
-        }
-    }
-    return true;
-}
-
-struct RawHttpResponse {
-    std::string headerBlock;
-    std::string body;
-};
-
-bool readHttpResponse(int fd, std::string& carry, bool expectBody, RawHttpResponse& out) {
-    out = RawHttpResponse{};
-    std::size_t headerEnd = std::string::npos;
-    char buf[4096];
-
-    while ((headerEnd = carry.find("\r\n\r\n")) == std::string::npos) {
-        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-        if (n > 0) {
-            carry.append(buf, static_cast<std::size_t>(n));
-        } else if (n < 0 && errno == EINTR) {
-            continue;
-        } else {
-            return false;
-        }
-    }
-
-    out.headerBlock = carry.substr(0, headerEnd + 4);
-    carry.erase(0, headerEnd + 4);
-
-    if (!expectBody) {
-        return true;
-    }
-
-    std::size_t contentLength = 0;
-    const std::string key = "content-length: ";
-    const std::size_t clPos = out.headerBlock.find(key);
-    if (clPos != std::string::npos) {
-        const std::size_t valStart = clPos + key.size();
-        const std::size_t valEnd = out.headerBlock.find("\r\n", valStart);
-        if (valEnd == std::string::npos) {
-            return false;
-        }
-        contentLength = static_cast<std::size_t>(
-            std::stoull(out.headerBlock.substr(valStart, valEnd - valStart)));
-    }
-
-    while (carry.size() < contentLength) {
-        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-        if (n > 0) {
-            carry.append(buf, static_cast<std::size_t>(n));
-        } else if (n < 0 && errno == EINTR) {
-            continue;
-        } else {
-            return false;
-        }
-    }
-
-    out.body = carry.substr(0, contentLength);
-    carry.erase(0, contentLength);
-    return true;
-}
-
-bool waitForEof(int fd) {
-    char buf[64];
-    for (;;) {
-        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-        if (n == 0) {
-            return true;
-        }
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
-        return false;
-    }
-}
+using httpserver::test_util::connectLoopback;
+using httpserver::test_util::RawHttpResponse;
+using httpserver::test_util::readHttpResponse;
+using httpserver::test_util::ScopedFd;
+using httpserver::test_util::sendAll;
+using httpserver::test_util::waitForEof;
 
 void pingHandler(const httpserver::HttpRequest& req, httpserver::HttpResponse& resp) {
     if ((req.method() == httpserver::HttpMethod::kGet ||

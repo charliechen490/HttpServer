@@ -141,9 +141,9 @@ void Connection::handleRead() {
             return;
         }
 
-        while (!closed_ && state_ == State::kOpen && !parsingPaused_) {
+        while (!closed_ && state_ == State::kOpen) {
             if (loop_.isDraining()) {
-                if (parser_.hasParsedRequestLine()) {
+                if (requestInProgress_ || parser_.hasParsedRequestLine()) {
                     sendErrorAndClose(HttpStatus::kServiceUnavailable);
                     return;
                 }
@@ -153,6 +153,8 @@ void Connection::handleRead() {
             const ParseOutcome outcome = parser_.parse(appInputBuffer_);
             lastParseStatus_ = outcome.status;
             if (outcome.status == ParseStatus::kNeedMoreData) {
+                requestInProgress_ =
+                    parser_.hasParsedRequestLine() || !appInputBuffer_.empty();
                 if (appInputBuffer_.readableBytes() >= maxAppInputBytes_) {
                     closeNow();
                     return;
@@ -166,6 +168,7 @@ void Connection::handleRead() {
 
             headerDeadline_.reset();
             bodyDeadline_.reset();
+            requestInProgress_ = false;
 
             HttpRequest req = parser_.takeRequest();
             const HttpMethod reqMethod = req.method();
@@ -296,12 +299,6 @@ void Connection::handleWrite() {
             enterClosingAfterOutputDrained();
             return;
         }
-        if (peerHalfClosed_) {
-            (void)transport_->initiateShutdown(wireOutputBuffer_);
-            socket_ops::shutdownWrite(fd_.get());
-            closeNow();
-            return;
-        }
         updateProtocolTimers(Clock::now());
     } else {
         syncTimer();
@@ -348,9 +345,7 @@ std::size_t Connection::flushWireOutput(std::size_t budget) {
 
 void Connection::onPeerHalfClose() {
     peerHalfClosed_ = true;
-    headerDeadline_.reset();
-    bodyDeadline_.reset();
-    idleDeadline_.reset();
+    clearRequestDeadlines();
     updateEpollEvents(epollEvents_ & ~(kEventRead | kEventRdHup));
     if (closed_) {
         return;
@@ -383,9 +378,7 @@ void Connection::beginGracefulClose() {
     }
 
     state_ = State::kDrainingOutput;
-    headerDeadline_.reset();
-    bodyDeadline_.reset();
-    idleDeadline_.reset();
+    clearRequestDeadlines();
 
     const Clock::time_point now = Clock::now();
     Clock::time_point deadline = now + shutdownTimeout_;
@@ -457,17 +450,9 @@ void Connection::onTimerExpired(Clock::time_point now) {
         closeNow();
         return;
     }
-    if (headerDeadline_ && now >= *headerDeadline_) {
-        headerDeadline_.reset();
-        bodyDeadline_.reset();
-        idleDeadline_.reset();
-        sendErrorAndClose(HttpStatus::kRequestTimeout);
-        return;
-    }
-    if (bodyDeadline_ && now >= *bodyDeadline_) {
-        headerDeadline_.reset();
-        bodyDeadline_.reset();
-        idleDeadline_.reset();
+    if ((headerDeadline_ && now >= *headerDeadline_) ||
+        (bodyDeadline_ && now >= *bodyDeadline_)) {
+        clearRequestDeadlines();
         sendErrorAndClose(HttpStatus::kRequestTimeout);
         return;
     }
@@ -489,7 +474,7 @@ void Connection::onServerDrain(Clock::time_point drainDeadline) {
     }
     if (totalOutboundPending() > 0) {
         beginGracefulClose();
-    } else if (parser_.hasParsedRequestLine() || !appInputBuffer_.empty()) {
+    } else if (requestInProgress_ || parser_.hasParsedRequestLine()) {
         sendErrorAndClose(HttpStatus::kServiceUnavailable);
     } else {
         closeNow();
@@ -505,7 +490,13 @@ void Connection::closeNow() {
 
 bool Connection::needsMoreInputToProgress() const noexcept {
     return state_ == State::kClosing || !transport_->isHandshakeComplete() ||
-           (!parsingPaused_ && lastParseStatus_ == ParseStatus::kNeedMoreData);
+           lastParseStatus_ == ParseStatus::kNeedMoreData;
+}
+
+void Connection::clearRequestDeadlines() noexcept {
+    headerDeadline_.reset();
+    bodyDeadline_.reset();
+    idleDeadline_.reset();
 }
 
 void Connection::updateReadBackpressure() {
@@ -558,8 +549,8 @@ void Connection::syncTimer() {
     }
     std::optional<Clock::time_point> earliest;
     auto consider = [&earliest](const std::optional<Clock::time_point>& d) {
-        if (d && (!earliest || *d < *earliest)) {
-            earliest = *d;
+        if (d) {
+            tightenDeadline(earliest, *d);
         }
     };
     consider(handshakeDeadline_);

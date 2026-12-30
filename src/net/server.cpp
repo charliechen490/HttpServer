@@ -24,7 +24,7 @@ void Server::setRequestHandler(RequestHandler handler) {
 bool Server::validateConfig() const noexcept {
     if (config_.maxConnections == 0 || config_.perRoundAcceptBudget == 0 ||
         config_.perRoundReadBudget == 0 || config_.perRoundWriteBudget == 0 ||
-        config_.maxWriteBufferBytes == 0) {
+        config_.maxWriteBufferBytes == 0 || config_.acceptBackoff.count() <= 0) {
         return false;
     }
 
@@ -116,13 +116,13 @@ void Server::wait() {
         }
         subsToJoin = std::move(subThreads_);
     }
-    if (mainToJoin.joinable()) {
-        mainToJoin.join();
-    }
     for (std::thread& t : subsToJoin) {
         if (t.joinable()) {
             t.join();
         }
+    }
+    if (mainToJoin.joinable()) {
+        mainToJoin.join();
     }
 }
 

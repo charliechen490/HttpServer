@@ -56,11 +56,7 @@ public:
           fd_(std::move(fd)),
           state_(std::move(state)) {}
 
-    ~PendingConnection() {
-        if (state_) {
-            state_->activeConnections.fetch_sub(1, std::memory_order_acq_rel);
-        }
-    }
+    ~PendingConnection() { releaseSlot(); }
 
     PendingConnection(const PendingConnection&) = delete;
     PendingConnection& operator=(const PendingConnection&) = delete;
@@ -72,9 +68,7 @@ public:
 
     PendingConnection& operator=(PendingConnection&& other) noexcept {
         if (this != &other) {
-            if (state_) {
-                state_->activeConnections.fetch_sub(1, std::memory_order_acq_rel);
-            }
+            releaseSlot();
             id_ = std::exchange(other.id_, kInvalidConnId);
             fd_ = std::move(other.fd_);
             state_ = std::move(other.state_);
@@ -87,6 +81,12 @@ public:
     void releaseSlotOwnership() noexcept { state_.reset(); }
 
 private:
+    void releaseSlot() noexcept {
+        if (state_) {
+            state_->activeConnections.fetch_sub(1, std::memory_order_acq_rel);
+            state_.reset();
+        }
+    }
     ConnId id_ = kInvalidConnId;
     UniqueFd fd_;
     std::shared_ptr<SharedServerState> state_;

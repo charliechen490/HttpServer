@@ -92,6 +92,7 @@ private:
     void enterClosingAfterOutputDrained();
 
     bool needsMoreInputToProgress() const noexcept;
+    void clearRequestDeadlines() noexcept;
     void updateReadBackpressure();
     void updateProtocolTimers(Clock::time_point now);
     void syncTimer();
@@ -140,7 +141,7 @@ private:
     bool closed_ = false;
     bool peerHalfClosed_ = false;
     bool readPaused_ = false;
-    bool parsingPaused_ = false;
+    bool requestInProgress_ = false;
     ParseStatus lastParseStatus_ = ParseStatus::kNeedMoreData;
 };
 

@@ -72,6 +72,8 @@ private:
     void adoptConnection(PendingConnection pending);
     void beginDrain();
     void onDrainRequested();
+    void drainLocalConnections();
+    void removeAndCloseListenFd() noexcept;
     void processExpiredTimers(Clock::time_point now);
     void checkDrainProgress(Clock::time_point now);
     int computePollTimeoutMs(Clock::time_point now) const noexcept;
