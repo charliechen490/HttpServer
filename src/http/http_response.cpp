@@ -40,10 +40,11 @@ void HttpResponse::serializeTo(Buffer& out, HttpMethod requestMethod, bool keepA
             if (forbidBodyAndLength) {
                 continue;
             }
-            if (isNotModified || isHead) {
+            if ((isNotModified || isHead) && !hasExplicitContentLength) {
                 hasExplicitContentLength = true;
             } else {
-                // Non-HEAD normal responses always overwrite Content-Length with body_.size().
+                // Non-HEAD normal responses always overwrite Content-Length with body_.size(),
+                // and HEAD/304 emit at most one explicit Content-Length header.
                 continue;
             }
         }

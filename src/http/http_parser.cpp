@@ -1,5 +1,6 @@
 #include "httpserver/http/http_parser.h"
 
+#include "http/ascii_utils.h"
 #include "httpserver/net/buffer.h"
 
 #include <algorithm>
@@ -24,36 +25,6 @@ std::string_view trimOws(std::string_view sv) noexcept {
         sv.remove_suffix(1);
     }
     return sv;
-}
-
-std::string toAsciiLower(std::string_view sv) {
-    std::string out;
-    out.resize(sv.size());
-    for (std::size_t i = 0; i < sv.size(); ++i) {
-        const unsigned char u = static_cast<unsigned char>(sv[i]);
-        if (u >= 'A' && u <= 'Z') {
-            out[i] = static_cast<char>(u + ('a' - 'A'));
-        } else {
-            out[i] = sv[i];
-        }
-    }
-    return out;
-}
-
-bool equalsAsciiIgnoreCase(std::string_view a, std::string_view b) noexcept {
-    if (a.size() != b.size()) {
-        return false;
-    }
-    for (std::size_t i = 0; i < a.size(); ++i) {
-        const unsigned char ua = static_cast<unsigned char>(a[i]);
-        const unsigned char ub = static_cast<unsigned char>(b[i]);
-        const unsigned char la = (ua >= 'A' && ua <= 'Z') ? static_cast<unsigned char>(ua + ('a' - 'A')) : ua;
-        const unsigned char lb = (ub >= 'A' && ub <= 'Z') ? static_cast<unsigned char>(ub + ('a' - 'A')) : ub;
-        if (la != lb) {
-            return false;
-        }
-    }
-    return true;
 }
 
 bool isValidOriginFormTarget(std::string_view target) noexcept {
@@ -175,7 +146,7 @@ ParseOutcome HttpParser::parseRequestLine(Buffer& input) {
     const std::string_view targetStr = line.substr(sp1 + 1, sp2 - sp1 - 1);
     const std::string_view versionStr = line.substr(sp2 + 1);
 
-    if (!HeaderMap::isValidHeaderName(methodStr)) {
+    if (!detail::isToken(methodStr)) {
         return fail(HttpStatus::kBadRequest);
     }
     const HttpMethod method = parseHttpMethod(methodStr);
@@ -281,7 +252,7 @@ ParseOutcome HttpParser::parseHeaders(Buffer& input) {
             return fail(HttpStatus::kRequestHeaderFieldsTooLarge);
         }
 
-        request_.headers().addNormalizedUnchecked(toAsciiLower(rawName), std::string(rawValue));
+        request_.headers().addNormalizedUnchecked(detail::toAsciiLower(rawName), std::string(rawValue));
     }
 }
 
@@ -306,9 +277,9 @@ ParseOutcome HttpParser::finalizeHeaders() {
                 comma == std::string_view::npos
                     ? connHeader.substr(start)
                     : connHeader.substr(start, comma - start));
-            if (equalsAsciiIgnoreCase(token, "close")) {
+            if (detail::equalsAsciiIgnoreCase(token, "close")) {
                 sawClose = true;
-            } else if (equalsAsciiIgnoreCase(token, "keep-alive")) {
+            } else if (detail::equalsAsciiIgnoreCase(token, "keep-alive")) {
                 sawKeepAlive = true;
             }
             if (comma == std::string_view::npos) {

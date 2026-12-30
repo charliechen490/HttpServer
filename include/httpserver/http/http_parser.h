@@ -36,8 +36,6 @@ public:
     const HttpRequest& request() const noexcept { return request_; }
     HttpRequest takeRequest() noexcept;
 
-    bool hasStarted() const noexcept { return state_.phase != Phase::kRequestLine; }
-
     // Value-semantics full reset to prevent stale fields on Keep-Alive reuse.
     void reset() noexcept {
         state_ = ParseState{};

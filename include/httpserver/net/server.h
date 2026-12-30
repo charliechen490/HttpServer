@@ -43,7 +43,7 @@ private:
     ServerConfig config_;
     RequestHandler requestHandler_;
     std::unique_ptr<detail::EventLoop> mainLoop_;
-    std::mutex lifecycleMutex_;
+    mutable std::mutex lifecycleMutex_;
     std::thread loopThread_;
     std::atomic<bool> started_{false};
     std::atomic<bool> stopRequested_{false};

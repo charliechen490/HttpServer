@@ -35,7 +35,6 @@ void Connection::handleEvent(std::uint32_t events) {
     }
 
     if ((events & kEventErr) != 0) {
-        (void)socket_ops::getSocketError(fd_.get());
         closeNow();
         return;
     }
@@ -130,7 +129,7 @@ void Connection::handleRead() {
         }
     }
 
-    if (!closed_) {
+    if (!closed_ && totalOutboundPending() == 0 && appInputBuffer_.empty()) {
         refreshIdleTimer();
     }
 }

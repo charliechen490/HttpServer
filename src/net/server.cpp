@@ -66,6 +66,7 @@ void Server::wait() {
 }
 
 std::size_t Server::activeConnections() const noexcept {
+    std::lock_guard<std::mutex> lock(lifecycleMutex_);
     if (mainLoop_) {
         return mainLoop_->activeConnections();
     }

@@ -245,10 +245,11 @@ TEST(HttpResponseTest, DefaultsToHttp11AndAppliesContentLengthRules) {
                   "\r\n");
     }
 
-    // HEAD preserves explicit Content-Length when body is empty.
+    // HEAD preserves a single explicit Content-Length and deduplicates repeats.
     {
         httpserver::HttpResponse resp;
-        ASSERT_TRUE(resp.setHeader("Content-Length", "123"));
+        ASSERT_TRUE(resp.addHeader("Content-Length", "123"));
+        ASSERT_TRUE(resp.addHeader("Content-Length", "456"));
         httpserver::Buffer out;
         resp.serializeTo(out, httpserver::HttpMethod::kHead, true);
         EXPECT_EQ(out.readableView(),

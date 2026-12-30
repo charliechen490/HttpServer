@@ -88,9 +88,13 @@ void Buffer::swap(Buffer& other) noexcept {
 
 void Buffer::maybeShrinkIfEmpty() noexcept {
     if (empty() && storage_.capacity() > kShrinkThreshold) {
-        std::vector<char>(kInitialSize).swap(storage_);
-        readerIndex_ = 0;
-        writerIndex_ = 0;
+        try {
+            std::vector<char>(kInitialSize).swap(storage_);
+            readerIndex_ = 0;
+            writerIndex_ = 0;
+        } catch (const std::bad_alloc&) {
+            // Keep cleared existing storage rather than terminating under noexcept.
+        }
     }
 }
 
