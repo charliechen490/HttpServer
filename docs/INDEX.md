@@ -19,10 +19,21 @@
 - `reference/kama-architecture.md`：参考仓库技术栈、端到端请求生命周期与七个子模块的详细结构指针。
 - `reference/kama-pitfalls.md`：参考仓库已核实的缺陷、线程安全隐患、内存泄漏风险与自研重构避坑清单。
 
+### 自研工程入口
+
+- `../CMakeLists.txt` / `../CMakePresets.json`：根级 C++17 构建配置与 `debug`/`release`/`asan-ubsan`/`tsan`/`gcc-release` 预设。
+- `../cmake/`：`Sanitizers.cmake`、`CompilerOptions.cmake`、`build_config.h.in`（编译期元信息注入）。
+- `../docker/Dockerfile`：Ubuntu 24.04 Linux 开发容器（Clang 18/LLD/LLVM、`libclang-rt-dev`、GCC 13、GoogleTest `v1.15.2` 离线缓存、OpenSSL 3、`nlohmann-json3-dev`、`gdb`、`curl`、`wrk`）。
+- `../scripts/dev-container.sh`：标准化容器启动包装脚本（`SYS_PTRACE`、`seccomp=unconfined`、`nofile=65536`）。
+- `../scripts/verify-sanitizers.sh`：串行 `asan-ubsan` + `tsan` 构建与 CTest 验证门禁脚本（含 `setarch -R` 探测与 `--repeat=N` 复跑）。
+- `../include/httpserver/build_info.h` / `../src/build_info.cpp`：核心库构建元信息与私有 OpenSSL 3 链接校验。
+- `../examples/demo_server/main.cpp`：示例服务最小入口（当前支持 `--version` 自证构建元信息，`nlohmann/json` 严格隔离于示例目标）。
+- `../tests/unit/` / `../tests/integration/`：按 `unit` 与 `integration` CTest 标签分层的 GoogleTest 测试集。
+
 ### 预留自研目录指针（尚未创建）
 
 - `docs/design/`：后续自研 HTTP 服务框架的架构设计、模块接口规范、协议/并发方案文档。
-- 工作区根目录自研代码（如 `CMakeLists.txt`、`include/`、`src/`、`tests/`、`examples/`）：按模块逐步构建后在此处补充对应入口指针。
+- `benchmarks/`：后续真实 Linux 裸机压测脚本与报告模板。
 
 ## 2. 参考模块总览与指针矩阵
 

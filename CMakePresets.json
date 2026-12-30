@@ -1,0 +1,144 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "ninja-clang-base",
+      "hidden": true,
+      "generator": "Ninja",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "HTTPSERVER_BUILD_TESTS": "ON",
+        "HTTPSERVER_BUILD_EXAMPLES": "ON"
+      }
+    },
+    {
+      "name": "debug",
+      "displayName": "Debug (Ninja + Clang)",
+      "inherits": "ninja-clang-base",
+      "binaryDir": "${sourceDir}/build/debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_C_FLAGS_DEBUG": "-O0 -g3",
+        "CMAKE_CXX_FLAGS_DEBUG": "-O0 -g3",
+        "HTTPSERVER_WARNINGS_AS_ERRORS": "OFF",
+        "HTTPSERVER_SANITIZER": "none"
+      }
+    },
+    {
+      "name": "release",
+      "displayName": "Release (Ninja + Clang)",
+      "inherits": "ninja-clang-base",
+      "binaryDir": "${sourceDir}/build/release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_FLAGS_RELEASE": "-O3 -DNDEBUG -g",
+        "CMAKE_CXX_FLAGS_RELEASE": "-O3 -DNDEBUG -g",
+        "HTTPSERVER_WARNINGS_AS_ERRORS": "OFF",
+        "HTTPSERVER_SANITIZER": "none"
+      }
+    },
+    {
+      "name": "asan-ubsan",
+      "displayName": "ASan + UBSan (Ninja + Clang)",
+      "inherits": "ninja-clang-base",
+      "binaryDir": "${sourceDir}/build/asan-ubsan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_C_FLAGS_RELWITHDEBINFO": "-O1 -g -fno-omit-frame-pointer",
+        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O1 -g -fno-omit-frame-pointer",
+        "HTTPSERVER_WARNINGS_AS_ERRORS": "ON",
+        "HTTPSERVER_SANITIZER": "asan-ubsan"
+      }
+    },
+    {
+      "name": "tsan",
+      "displayName": "TSan (Ninja + Clang)",
+      "inherits": "ninja-clang-base",
+      "binaryDir": "${sourceDir}/build/tsan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_C_FLAGS_RELWITHDEBINFO": "-O1 -g -fno-omit-frame-pointer",
+        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O1 -g -fno-omit-frame-pointer",
+        "HTTPSERVER_WARNINGS_AS_ERRORS": "ON",
+        "HTTPSERVER_SANITIZER": "tsan"
+      }
+    },
+    {
+      "name": "gcc-release",
+      "displayName": "Release (Ninja + GCC)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/gcc-release",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "gcc",
+        "CMAKE_CXX_COMPILER": "g++",
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_FLAGS_RELEASE": "-O3 -DNDEBUG -g",
+        "CMAKE_CXX_FLAGS_RELEASE": "-O3 -DNDEBUG -g",
+        "HTTPSERVER_WARNINGS_AS_ERRORS": "OFF",
+        "HTTPSERVER_SANITIZER": "none",
+        "HTTPSERVER_BUILD_TESTS": "ON",
+        "HTTPSERVER_BUILD_EXAMPLES": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "debug",
+      "configurePreset": "debug"
+    },
+    {
+      "name": "release",
+      "configurePreset": "release"
+    },
+    {
+      "name": "asan-ubsan",
+      "configurePreset": "asan-ubsan"
+    },
+    {
+      "name": "tsan",
+      "configurePreset": "tsan"
+    },
+    {
+      "name": "gcc-release",
+      "configurePreset": "gcc-release"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "debug",
+      "configurePreset": "debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "release",
+      "configurePreset": "release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "asan-ubsan",
+      "configurePreset": "asan-ubsan",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "tsan",
+      "configurePreset": "tsan",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "gcc-release",
+      "configurePreset": "gcc-release",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

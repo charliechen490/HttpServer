@@ -1,0 +1,65 @@
+cmake_minimum_required(VERSION 3.25)
+
+project(httpserver VERSION 0.1.0 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+option(HTTPSERVER_BUILD_TESTS "Build unit and integration tests" ON)
+option(HTTPSERVER_BUILD_EXAMPLES "Build example binaries" ON)
+option(HTTPSERVER_WARNINGS_AS_ERRORS "Treat warnings as errors on project targets" OFF)
+
+# Include sanitizer options before subdirectories so from-source GoogleTest
+# automatically inherits the exact sanitizer instrumentation flags.
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/Sanitizers.cmake")
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CompilerOptions.cmake")
+
+find_package(OpenSSL 3.0 REQUIRED)
+find_package(Threads REQUIRED)
+
+if(CMAKE_BUILD_TYPE)
+    set(HTTPSERVER_EFFECTIVE_BUILD_TYPE "${CMAKE_BUILD_TYPE}")
+else()
+    set(HTTPSERVER_EFFECTIVE_BUILD_TYPE "Unspecified")
+endif()
+
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/build_config.h.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/httpserver/detail/build_config.h"
+    @ONLY
+)
+
+# Explicit module source list (no file(GLOB) / file(GLOB_RECURSE)).
+set(HTTPSERVER_CORE_SOURCES
+    src/build_info.cpp
+)
+
+add_library(httpserver_core STATIC ${HTTPSERVER_CORE_SOURCES})
+add_library(httpserver::core ALIAS httpserver_core)
+
+target_include_directories(httpserver_core
+    PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${CMAKE_CURRENT_BINARY_DIR}/generated"
+)
+
+target_link_libraries(httpserver_core
+    PRIVATE
+        httpserver_project_warnings
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        Threads::Threads
+)
+
+if(HTTPSERVER_BUILD_EXAMPLES)
+    add_subdirectory(examples)
+endif()
+
+if(HTTPSERVER_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()

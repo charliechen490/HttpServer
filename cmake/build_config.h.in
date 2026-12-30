@@ -1,0 +1,16 @@
+#pragma once
+
+#include <string_view>
+
+#define @HTTPSERVER_SANITIZER_MODE_MACRO@ 1
+
+namespace httpserver::detail::build_config {
+
+inline constexpr std::string_view kProjectName = "@PROJECT_NAME@";
+inline constexpr std::string_view kProjectVersion = "@PROJECT_VERSION@";
+inline constexpr std::string_view kBuildType = "@HTTPSERVER_EFFECTIVE_BUILD_TYPE@";
+inline constexpr std::string_view kCompilerId = "@CMAKE_CXX_COMPILER_ID@";
+inline constexpr std::string_view kCompilerVersion = "@CMAKE_CXX_COMPILER_VERSION@";
+inline constexpr std::string_view kSanitizers = "@HTTPSERVER_SANITIZER_LABEL@";
+
+} // namespace httpserver::detail::build_config
