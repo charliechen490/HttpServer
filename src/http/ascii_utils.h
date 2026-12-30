@@ -100,4 +100,43 @@ inline bool isAsciiDigit(char ch) noexcept {
     return ch >= '0' && ch <= '9';
 }
 
+inline bool isOws(char ch) noexcept {
+    return ch == ' ' || ch == '\t';
+}
+
+inline std::string_view trimOws(std::string_view sv) noexcept {
+    while (!sv.empty() && isOws(sv.front())) {
+        sv.remove_prefix(1);
+    }
+    while (!sv.empty() && isOws(sv.back())) {
+        sv.remove_suffix(1);
+    }
+    return sv;
+}
+
+inline std::string_view trimTrailingOws(std::string_view sv) noexcept {
+    while (!sv.empty() && isOws(sv.back())) {
+        sv.remove_suffix(1);
+    }
+    return sv;
+}
+
+template <typename HeaderRange, typename Fn>
+void forEachCommaToken(const HeaderRange& headerValues, Fn&& fn) {
+    for (std::string_view header : headerValues) {
+        std::size_t start = 0;
+        while (start <= header.size()) {
+            const std::size_t comma = header.find(',', start);
+            const std::string_view token = trimOws(
+                comma == std::string_view::npos ? header.substr(start)
+                                                : header.substr(start, comma - start));
+            fn(token);
+            if (comma == std::string_view::npos) {
+                break;
+            }
+            start = comma + 1;
+        }
+    }
+}
+
 } // namespace httpserver::detail

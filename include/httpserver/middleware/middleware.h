@@ -2,7 +2,6 @@
 
 #include "httpserver/http/request_context.h"
 
-#include <cassert>
 #include <cstddef>
 #include <functional>
 #include <memory>

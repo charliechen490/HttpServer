@@ -147,6 +147,22 @@ TEST(CorsMiddlewareTest, FailsFastWhenAllowCredentialsCombinesWithWildcardInAnyL
         EXPECT_FALSE(CorsMiddleware::validateConfig(cfg, &err));
     }
 
+    // Comma-embedded wildcard/multi-token entries must be rejected.
+    {
+        CorsConfig cfg;
+        cfg.allowCredentials = true;
+        cfg.allowedOrigins = {"https://app.example.com"};
+        cfg.allowedHeaders = {"Content-Type, *"};
+        EXPECT_FALSE(CorsMiddleware::validateConfig(cfg, &err));
+        EXPECT_EQ(CorsMiddleware::create(cfg, &err), nullptr);
+    }
+    {
+        CorsConfig cfg;
+        cfg.allowCredentials = false;
+        cfg.allowedHeaders = {"Content-Type, X-Custom"};
+        EXPECT_FALSE(CorsMiddleware::validateConfig(cfg, &err));
+    }
+
     // Wildcard is valid when allowCredentials == false.
     {
         CorsConfig cfg;
@@ -209,7 +225,7 @@ TEST(CorsMiddlewareTest, EchoesOriginAppendsVaryAndHandlesPreflightStrictly) {
         EXPECT_EQ(ctx.response.headers().get("vary"), "Accept-Encoding, Origin");
     }
 
-    // 3. Disallowed Origin omits Access-Control-Allow-* headers.
+    // 3. Disallowed Origin omits Access-Control-Allow-* headers and appends Vary: Origin.
     {
         handlerCalls = 0;
         RequestContext ctx;
@@ -219,6 +235,7 @@ TEST(CorsMiddlewareTest, EchoesOriginAppendsVaryAndHandlesPreflightStrictly) {
         EXPECT_EQ(handlerCalls, 1);
         EXPECT_FALSE(ctx.response.headers().has("access-control-allow-origin"));
         EXPECT_FALSE(ctx.response.headers().has("access-control-allow-credentials"));
+        EXPECT_EQ(ctx.response.headers().get("vary"), "Accept-Encoding, Origin");
     }
 
     // 4. Plain OPTIONS without Access-Control-Request-Method passes through next().
@@ -278,6 +295,56 @@ TEST(CorsMiddlewareTest, EchoesOriginAppendsVaryAndHandlesPreflightStrictly) {
         ctx.request.setMethod(HttpMethod::kOptions);
         ASSERT_TRUE(ctx.request.headers().set("Origin", "https://app.example.com"));
         ASSERT_TRUE(ctx.request.headers().set("Access-Control-Request-Method", "DELETE"));
+        chain.execute(ctx, terminal);
+        EXPECT_EQ(handlerCalls, 0);
+        EXPECT_EQ(ctx.response.status(), HttpStatus::kForbidden);
+    }
+
+    // 8. Preflight supports multiple ACRH header lines and empty comma tokens.
+    {
+        handlerCalls = 0;
+        RequestContext ctx;
+        ctx.request.setMethod(HttpMethod::kOptions);
+        ASSERT_TRUE(ctx.request.headers().set("Origin", "https://app.example.com"));
+        ASSERT_TRUE(ctx.request.headers().set("Access-Control-Request-Method", "POST"));
+        ASSERT_TRUE(ctx.request.headers().add("Access-Control-Request-Headers", " , content-type , "));
+        ASSERT_TRUE(ctx.request.headers().add("Access-Control-Request-Headers", "X-CUSTOM-TOKEN"));
+        chain.execute(ctx, terminal);
+        EXPECT_EQ(handlerCalls, 0);
+        EXPECT_EQ(ctx.response.status(), HttpStatus::kNoContent);
+    }
+
+    // 9. Duplicate Origin or duplicate/empty ACRM on preflight returns 403 without allow headers.
+    {
+        handlerCalls = 0;
+        RequestContext ctx;
+        ctx.request.setMethod(HttpMethod::kOptions);
+        ASSERT_TRUE(ctx.request.headers().add("Origin", "https://app.example.com"));
+        ASSERT_TRUE(ctx.request.headers().add("Origin", "https://admin.example.com"));
+        ASSERT_TRUE(ctx.request.headers().set("Access-Control-Request-Method", "POST"));
+        chain.execute(ctx, terminal);
+        EXPECT_EQ(handlerCalls, 0);
+        EXPECT_EQ(ctx.response.status(), HttpStatus::kForbidden);
+        EXPECT_FALSE(ctx.response.headers().has("access-control-allow-origin"));
+    }
+    {
+        handlerCalls = 0;
+        RequestContext ctx;
+        ctx.request.setMethod(HttpMethod::kOptions);
+        ASSERT_TRUE(ctx.request.headers().set("Origin", "https://app.example.com"));
+        ASSERT_TRUE(ctx.request.headers().add("Access-Control-Request-Method", "POST"));
+        ASSERT_TRUE(ctx.request.headers().add("Access-Control-Request-Method", "GET"));
+        chain.execute(ctx, terminal);
+        EXPECT_EQ(handlerCalls, 0);
+        EXPECT_EQ(ctx.response.status(), HttpStatus::kForbidden);
+        EXPECT_FALSE(ctx.response.headers().has("access-control-allow-origin"));
+    }
+    {
+        handlerCalls = 0;
+        RequestContext ctx;
+        ctx.request.setMethod(HttpMethod::kOptions);
+        ASSERT_TRUE(ctx.request.headers().set("Origin", "https://app.example.com"));
+        ASSERT_TRUE(ctx.request.headers().set("Access-Control-Request-Method", "  "));
         chain.execute(ctx, terminal);
         EXPECT_EQ(handlerCalls, 0);
         EXPECT_EQ(ctx.response.status(), HttpStatus::kForbidden);

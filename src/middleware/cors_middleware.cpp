@@ -11,24 +11,13 @@
 namespace httpserver {
 namespace {
 
+using detail::forEachCommaToken;
+using detail::trimOws;
+
 void setError(std::string* errorOut, std::string message) {
     if (errorOut != nullptr) {
         *errorOut = std::move(message);
     }
-}
-
-bool isOws(char ch) noexcept {
-    return ch == ' ' || ch == '\t';
-}
-
-std::string_view trimOws(std::string_view sv) noexcept {
-    while (!sv.empty() && isOws(sv.front())) {
-        sv.remove_prefix(1);
-    }
-    while (!sv.empty() && isOws(sv.back())) {
-        sv.remove_suffix(1);
-    }
-    return sv;
 }
 
 bool validateList(const std::vector<std::string>& items,
@@ -39,6 +28,10 @@ bool validateList(const std::vector<std::string>& items,
         const std::string_view item = trimOws(rawItem);
         if (item.empty()) {
             setError(errorOut, std::string(listName) + " must not contain empty entries");
+            return false;
+        }
+        if (item.find(',') != std::string_view::npos) {
+            setError(errorOut, std::string(listName) + " entries must not contain ','");
             return false;
         }
         if (!HeaderMap::isValidHeaderValue(item)) {
@@ -52,6 +45,34 @@ bool validateList(const std::vector<std::string>& items,
         }
     }
     return true;
+}
+
+void pushUniqueIgnoreCase(std::vector<std::string>& tokens, std::string_view tok) {
+    if (tok.empty()) {
+        return;
+    }
+    const bool alreadyPresent =
+        std::any_of(tokens.begin(), tokens.end(), [tok](const std::string& cur) {
+            return detail::equalsAsciiIgnoreCase(cur, tok);
+        });
+    if (!alreadyPresent) {
+        tokens.emplace_back(tok);
+    }
+}
+
+void ingestList(const std::vector<std::string>& raw,
+                std::vector<std::string>& out,
+                bool& outWildcard,
+                bool lowerCase = false) {
+    for (const std::string& entry : raw) {
+        const std::string_view trimmed = trimOws(entry);
+        if (trimmed == "*") {
+            outWildcard = true;
+        }
+        if (!trimmed.empty()) {
+            out.push_back(lowerCase ? detail::toAsciiLower(trimmed) : std::string(trimmed));
+        }
+    }
 }
 
 std::string joinList(const std::vector<std::string>& items) {
@@ -72,38 +93,11 @@ std::string joinList(const std::vector<std::string>& items) {
 void appendVaryTokens(HttpResponse& resp, std::initializer_list<std::string_view> toAdd) {
     std::vector<std::string> tokens;
     const auto existing = resp.headers().getAll("vary");
-    for (std::string_view headerVal : existing) {
-        std::size_t pos = 0;
-        while (pos <= headerVal.size()) {
-            const std::size_t comma = headerVal.find(',', pos);
-            const std::string_view rawTok =
-                comma == std::string_view::npos ? headerVal.substr(pos)
-                                                : headerVal.substr(pos, comma - pos);
-            const std::string_view tok = trimOws(rawTok);
-            if (!tok.empty()) {
-                const bool alreadyPresent = std::any_of(
-                    tokens.begin(), tokens.end(), [tok](const std::string& cur) {
-                        return detail::equalsAsciiIgnoreCase(cur, tok);
-                    });
-                if (!alreadyPresent) {
-                    tokens.emplace_back(tok);
-                }
-            }
-            if (comma == std::string_view::npos) {
-                break;
-            }
-            pos = comma + 1;
-        }
-    }
-
+    forEachCommaToken(existing, [&tokens](std::string_view tok) {
+        pushUniqueIgnoreCase(tokens, tok);
+    });
     for (std::string_view name : toAdd) {
-        const bool alreadyPresent = std::any_of(
-            tokens.begin(), tokens.end(), [name](const std::string& cur) {
-                return detail::equalsAsciiIgnoreCase(cur, name);
-            });
-        if (!alreadyPresent) {
-            tokens.emplace_back(name);
-        }
+        pushUniqueIgnoreCase(tokens, name);
     }
 
     if (tokens.empty()) {
@@ -151,33 +145,9 @@ std::shared_ptr<CorsMiddleware> CorsMiddleware::create(CorsConfig config, std::s
 }
 
 CorsMiddleware::CorsMiddleware(CorsConfig config) : config_(std::move(config)) {
-    for (const std::string& raw : config_.allowedOrigins) {
-        const std::string_view trimmed = trimOws(raw);
-        if (trimmed == "*") {
-            allowAllOrigins_ = true;
-        }
-        if (!trimmed.empty()) {
-            allowedOrigins_.emplace_back(trimmed);
-        }
-    }
-    for (const std::string& raw : config_.allowedMethods) {
-        const std::string_view trimmed = trimOws(raw);
-        if (trimmed == "*") {
-            allowAllMethods_ = true;
-        }
-        if (!trimmed.empty()) {
-            allowedMethods_.emplace_back(trimmed);
-        }
-    }
-    for (const std::string& raw : config_.allowedHeaders) {
-        const std::string_view trimmed = trimOws(raw);
-        if (trimmed == "*") {
-            allowAllHeaders_ = true;
-        }
-        if (!trimmed.empty()) {
-            allowedHeadersLower_.push_back(detail::toAsciiLower(trimmed));
-        }
-    }
+    ingestList(config_.allowedOrigins, allowedOrigins_, allowAllOrigins_, false);
+    ingestList(config_.allowedMethods, allowedMethods_, allowAllMethods_, false);
+    ingestList(config_.allowedHeaders, allowedHeadersLower_, allowAllHeaders_, true);
     joinedAllowedMethods_ = joinList(config_.allowedMethods);
     joinedAllowedHeaders_ = joinList(config_.allowedHeaders);
     joinedExposeHeaders_ = joinList(config_.exposeHeaders);
@@ -216,38 +186,25 @@ bool CorsMiddleware::isMethodAllowed(std::string_view method) const noexcept {
 
 bool CorsMiddleware::areHeadersAllowed(const HeaderMap& headers) const {
     const auto reqHeaderValues = headers.getAll("access-control-request-headers");
-    if (reqHeaderValues.empty()) {
+    if (reqHeaderValues.empty() || allowAllHeaders_) {
         return true;
     }
-    if (allowAllHeaders_) {
-        return true;
-    }
-    for (std::string_view headerVal : reqHeaderValues) {
-        std::size_t pos = 0;
-        while (pos <= headerVal.size()) {
-            const std::size_t comma = headerVal.find(',', pos);
-            const std::string_view rawTok =
-                comma == std::string_view::npos ? headerVal.substr(pos)
-                                                : headerVal.substr(pos, comma - pos);
-            const std::string_view tok = trimOws(rawTok);
-            if (!tok.empty()) {
-                const bool ok = std::any_of(
-                    allowedHeadersLower_.begin(),
-                    allowedHeadersLower_.end(),
-                    [tok](const std::string& allowedLower) {
-                        return detail::equalsAsciiIgnoreCase(allowedLower, tok);
-                    });
-                if (!ok) {
-                    return false;
-                }
-            }
-            if (comma == std::string_view::npos) {
-                break;
-            }
-            pos = comma + 1;
+    bool allAllowed = true;
+    forEachCommaToken(reqHeaderValues, [this, &allAllowed](std::string_view tok) {
+        if (!allAllowed || tok.empty()) {
+            return;
         }
-    }
-    return true;
+        const bool ok = std::any_of(
+            allowedHeadersLower_.begin(),
+            allowedHeadersLower_.end(),
+            [tok](const std::string& allowedLower) {
+                return detail::equalsAsciiIgnoreCase(allowedLower, tok);
+            });
+        if (!ok) {
+            allAllowed = false;
+        }
+    });
+    return allAllowed;
 }
 
 void CorsMiddleware::handle(RequestContext& ctx, Next& next) const {
@@ -305,6 +262,7 @@ void CorsMiddleware::handle(RequestContext& ctx, Next& next) const {
     // Non-preflight CORS request.
     next();
 
+    appendVaryTokens(ctx.response, {"Origin"});
     if (!originAllowed) {
         return;
     }
@@ -317,7 +275,6 @@ void CorsMiddleware::handle(RequestContext& ctx, Next& next) const {
     if (!joinedExposeHeaders_.empty()) {
         (void)ctx.response.setHeader("Access-Control-Expose-Headers", joinedExposeHeaders_);
     }
-    appendVaryTokens(ctx.response, {"Origin"});
 }
 
 } // namespace httpserver

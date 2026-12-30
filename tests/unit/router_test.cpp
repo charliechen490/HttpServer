@@ -141,9 +141,11 @@ TEST(RouterTest, BacktracksThroughPureIntermediateNodesAndStopsAtTerminalNodesFo
     // Case B: static terminal node "admin" HAS a registered GET method.
     ASSERT_TRUE(router.Get("/users/admin", tagHandler("get-admin")));
 
-    // Case C: pure intermediate node before wildcard.
+    // Case C: pure intermediate node before wildcard, plus terminal wildcard 405 stop.
     ASSERT_TRUE(router.Get("/assets/img/logo.png", tagHandler("logo")));
     ASSERT_TRUE(router.Get("/assets/*filepath", tagHandler("asset-wild")));
+    ASSERT_TRUE(router.Post("/upload/*filepath", tagHandler("upload-wild")));
+    ASSERT_TRUE(router.Get("/*all", tagHandler("catch-all")));
     router.freeze();
 
     // /users/me/profile misses static "profile" under "me" -> backtracks to :id="me".
@@ -166,6 +168,12 @@ TEST(RouterTest, BacktracksThroughPureIntermediateNodesAndStopsAtTerminalNodesFo
     const RouteMatch m4 = router.match(HttpMethod::kGet, "/assets/img");
     EXPECT_EQ(invokeMatched(m4), "asset-wild");
     EXPECT_EQ(m4.params.get("filepath"), "img");
+
+    // GET /upload/doc hits terminal wildcard node (POST only) -> STOPS at 405 + Allow: POST.
+    const RouteMatch m5 = router.match(HttpMethod::kGet, "/upload/doc");
+    EXPECT_EQ(m5.kind, MatchKind::kMethodNotAllowed);
+    EXPECT_EQ(m5.allowHeader, "POST");
+    EXPECT_EQ(m5.endpoint, nullptr);
 }
 
 TEST(RouterTest, EnforcesExactTrailingSlashAndNonEmptyWildcard) {
@@ -268,6 +276,12 @@ TEST(RouterTest, SupportsHeadFallbackExplicitOverrideAllowHeaderAndOptionsAsteri
     const RouteMatch optStar = router.match(HttpMethod::kOptions, "*");
     EXPECT_EQ(optStar.kind, MatchKind::kOptionsAsterisk);
     EXPECT_EQ(optStar.allowHeader, "GET, HEAD, POST, PUT, DELETE, OPTIONS, PATCH");
+
+    // HEAD fallback on wildcard route preserves raw capture.
+    const RouteMatch hWild = router.match(HttpMethod::kHead, "/a+b%20c");
+    EXPECT_EQ(invokeMatched(hWild), "root-wild");
+    EXPECT_TRUE(hWild.usedHeadFallback);
+    EXPECT_EQ(hWild.params.get("filepath"), "a+b%20c");
 }
 
 TEST(RouterTest, TracksWorkerPoolRoutes) {

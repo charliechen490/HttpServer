@@ -83,6 +83,12 @@ TEST(RouterMiddlewareCorsIntegrationTest, ServesRoutingMiddlewareCorsEndToEndAnd
     }));
 
     // Routes exercising backtracking, 405, trailing slash, :param, *filepath, HEAD fallback/override.
+    ASSERT_TRUE(server.Get("/users", [](RequestContext& ctx) {
+        ctx.response.setBody("users-no-slash");
+    }));
+    ASSERT_TRUE(server.Get("/users/", [](RequestContext& ctx) {
+        ctx.response.setBody("users-with-slash");
+    }));
     ASSERT_TRUE(server.Get("/users/me/settings", [](RequestContext& ctx) {
         ctx.response.setBody("me-settings");
     }));
@@ -147,7 +153,15 @@ TEST(RouterMiddlewareCorsIntegrationTest, ServesRoutingMiddlewareCorsEndToEndAnd
     EXPECT_NE(r.headerBlock.find("HTTP/1.1 400 Bad Request\r\n"), std::string::npos);
     EXPECT_NE(r.headerBlock.find("x-trace: mw-passed\r\n"), std::string::npos);
 
-    // 5. Wildcard *filepath requires non-empty capture and passes raw bytes verbatim.
+    // 5. Exact trailing slash distinction and wildcard *filepath non-empty / raw pass-through.
+    ASSERT_TRUE(sendAll(client.fd, "GET /users HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+    ASSERT_TRUE(readHttpResponse(client.fd, carry, true, r));
+    EXPECT_EQ(r.body, "users-no-slash");
+
+    ASSERT_TRUE(sendAll(client.fd, "GET /users/ HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+    ASSERT_TRUE(readHttpResponse(client.fd, carry, true, r));
+    EXPECT_EQ(r.body, "users-with-slash");
+
     ASSERT_TRUE(sendAll(client.fd, "GET /files/ HTTP/1.1\r\nHost: localhost\r\n\r\n"));
     ASSERT_TRUE(readHttpResponse(client.fd, carry, true, r));
     EXPECT_NE(r.headerBlock.find("HTTP/1.1 404 Not Found\r\n"), std::string::npos);
@@ -201,7 +215,14 @@ TEST(RouterMiddlewareCorsIntegrationTest, ServesRoutingMiddlewareCorsEndToEndAnd
     EXPECT_NE(r.headerBlock.find("HTTP/1.1 204 No Content\r\n"), std::string::npos);
     EXPECT_NE(r.headerBlock.find("access-control-allow-origin: https://app.example.com\r\n"),
               std::string::npos);
+    EXPECT_NE(r.headerBlock.find("access-control-allow-methods: GET, POST\r\n"),
+              std::string::npos);
+    EXPECT_NE(r.headerBlock.find("access-control-allow-headers: X-Api-Key, Content-Type\r\n"),
+              std::string::npos);
     EXPECT_NE(r.headerBlock.find("access-control-max-age: 300\r\n"), std::string::npos);
+    EXPECT_NE(r.headerBlock.find(
+                  "vary: Origin, Access-Control-Request-Method, Access-Control-Request-Headers\r\n"),
+              std::string::npos);
 
     // 12. Disallowed CORS preflight short-circuits with 403.
     ASSERT_TRUE(sendAll(client.fd,

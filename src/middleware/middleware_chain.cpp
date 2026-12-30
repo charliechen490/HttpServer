@@ -1,5 +1,6 @@
 #include "httpserver/middleware/middleware.h"
 
+#include <cassert>
 #include <utility>
 
 namespace httpserver {

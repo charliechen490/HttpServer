@@ -138,6 +138,24 @@ bool Router::Node::hasAnyMethod() const noexcept {
     return false;
 }
 
+std::vector<Router::Node::StaticChild>::iterator Router::Node::findStaticChildIter(
+    std::string_view key) noexcept {
+    return std::lower_bound(
+        staticChildren.begin(),
+        staticChildren.end(),
+        key,
+        [](const StaticChild& entry, std::string_view target) { return entry.key < target; });
+}
+
+std::vector<Router::Node::StaticChild>::const_iterator Router::Node::findStaticChildIter(
+    std::string_view key) const noexcept {
+    return std::lower_bound(
+        staticChildren.begin(),
+        staticChildren.end(),
+        key,
+        [](const StaticChild& entry, std::string_view target) { return entry.key < target; });
+}
+
 std::string Router::Node::buildAllowHeader() const {
     const auto getIdxOpt = httpMethodIndex(HttpMethod::kGet);
     const auto headIdxOpt = httpMethodIndex(HttpMethod::kHead);
@@ -190,13 +208,7 @@ bool Router::addRoute(HttpMethod method,
         }
         switch (seg.kind) {
             case SegmentKind::kStatic: {
-                const auto it = std::lower_bound(
-                    checkNode->staticChildren.begin(),
-                    checkNode->staticChildren.end(),
-                    seg.text,
-                    [](const Node::StaticChild& entry, std::string_view target) {
-                        return entry.key < target;
-                    });
+                const auto it = checkNode->findStaticChildIter(seg.text);
                 if (it != checkNode->staticChildren.end() && it->key == seg.text) {
                     checkNode = it->child.get();
                 } else {
@@ -247,13 +259,7 @@ bool Router::addRoute(HttpMethod method,
     for (const ParsedSegment& seg : segments) {
         switch (seg.kind) {
             case SegmentKind::kStatic: {
-                auto it = std::lower_bound(
-                    cur->staticChildren.begin(),
-                    cur->staticChildren.end(),
-                    seg.text,
-                    [](const Node::StaticChild& entry, std::string_view target) {
-                        return entry.key < target;
-                    });
+                auto it = cur->findStaticChildIter(seg.text);
                 if (it != cur->staticChildren.end() && it->key == seg.text) {
                     cur = it->child.get();
                 } else {
@@ -405,13 +411,7 @@ RouteMatch Router::matchRecursive(const Node& node,
     const RawSegment& curSeg = segments[segIdx];
 
     // 1. Static segment (highest priority).
-    const auto it = std::lower_bound(
-        node.staticChildren.begin(),
-        node.staticChildren.end(),
-        curSeg.text,
-        [](const Node::StaticChild& entry, std::string_view target) {
-            return entry.key < target;
-        });
+    const auto it = node.findStaticChildIter(curSeg.text);
     if (it != node.staticChildren.end() && it->key == curSeg.text) {
         RouteMatch sub = matchRecursive(
             *it->child, segments, segIdx + 1, rawPath, methodIdx, method, captures);

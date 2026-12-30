@@ -1,6 +1,7 @@
 #include "httpserver/http/http_types.h"
 
 #include <array>
+#include <string>
 
 namespace httpserver {
 namespace {
@@ -19,9 +20,6 @@ constexpr std::array<MethodMapping, kHttpMethodCount> kMethodTable{{
     {HttpMethod::kOptions, "OPTIONS"},
     {HttpMethod::kPatch, "PATCH"},
 }};
-
-constexpr std::string_view kAllSupportedMethodsAllowHeader =
-    "GET, HEAD, POST, PUT, DELETE, OPTIONS, PATCH";
 
 } // namespace
 
@@ -60,7 +58,17 @@ HttpMethod httpMethodFromIndex(std::size_t index) noexcept {
 }
 
 std::string_view allSupportedMethodsAllowHeader() noexcept {
-    return kAllSupportedMethodsAllowHeader;
+    static const std::string kAllowHeader = []() {
+        std::string out;
+        for (std::size_t i = 0; i < kMethodTable.size(); ++i) {
+            if (i > 0) {
+                out.append(", ");
+            }
+            out.append(kMethodTable[i].name);
+        }
+        return out;
+    }();
+    return kAllowHeader;
 }
 
 std::string_view httpVersionToString(HttpVersion version) noexcept {

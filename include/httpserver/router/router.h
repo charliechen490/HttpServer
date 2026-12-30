@@ -110,6 +110,9 @@ private:
 
         bool hasAnyMethod() const noexcept;
         std::string buildAllowHeader() const;
+        std::vector<StaticChild>::iterator findStaticChildIter(std::string_view key) noexcept;
+        std::vector<StaticChild>::const_iterator findStaticChildIter(
+            std::string_view key) const noexcept;
     };
 
     struct RawSegment {

@@ -197,12 +197,12 @@ bool Server::start() {
         return false;
     }
 
-    // Freeze routing trie and global middleware chain before spawning any I/O threads
+    // Freeze global middleware chain and routing trie before spawning any I/O threads
     // so thread creation establishes a happens-before barrier for lock-free reads.
-    router_.freeze();
     if (!middlewareChain_.freeze()) {
         return false;
     }
+    router_.freeze();
 
     subLoops_ = std::move(subLoops);
     mainLoop_ = std::move(mainLoop);

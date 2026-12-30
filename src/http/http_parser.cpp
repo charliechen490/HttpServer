@@ -17,26 +17,10 @@ constexpr std::size_t kMaxInitialBodyReserve = 65536;
 // long method token as 400 Bad Request rather than 414 URI Too Long.
 constexpr std::size_t kMaxMethodBytesForUriTooLong = 16;
 
-bool isOws(char ch) noexcept {
-    return ch == ' ' || ch == '\t';
-}
-
-std::string_view trimOws(std::string_view sv) noexcept {
-    while (!sv.empty() && isOws(sv.front())) {
-        sv.remove_prefix(1);
-    }
-    while (!sv.empty() && isOws(sv.back())) {
-        sv.remove_suffix(1);
-    }
-    return sv;
-}
-
-std::string_view trimTrailingOws(std::string_view sv) noexcept {
-    while (!sv.empty() && isOws(sv.back())) {
-        sv.remove_suffix(1);
-    }
-    return sv;
-}
+using detail::forEachCommaToken;
+using detail::isOws;
+using detail::trimOws;
+using detail::trimTrailingOws;
 
 bool isValidTargetBytes(std::string_view target) noexcept {
     for (const char ch : target) {
@@ -157,24 +141,6 @@ bool parseUnsignedSize(std::string_view text,
     }
     out = value;
     return true;
-}
-
-template <typename Fn>
-void forEachCommaToken(const std::vector<std::string_view>& headerValues, Fn&& fn) {
-    for (std::string_view header : headerValues) {
-        std::size_t start = 0;
-        while (start <= header.size()) {
-            const std::size_t comma = header.find(',', start);
-            const std::string_view token = trimOws(
-                comma == std::string_view::npos ? header.substr(start)
-                                                : header.substr(start, comma - start));
-            fn(token);
-            if (comma == std::string_view::npos) {
-                break;
-            }
-            start = comma + 1;
-        }
-    }
 }
 
 bool validateHeaderFieldLine(std::string_view line,
