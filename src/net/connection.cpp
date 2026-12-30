@@ -353,8 +353,16 @@ void Connection::processAppInput(bool peerClosed) {
                 appInputBuffer_.retrieveAll();
                 break;
             }
-            if (!loop_.isDraining() && parser_.consumeExpectContinueNeeded() &&
-                totalInboundPending() == 0) {
+            requestInProgress_ =
+                parser_.hasParsedRequestLine() || !appInputBuffer_.empty();
+            if (loop_.isDraining()) {
+                if (requestInProgress_) {
+                    sendErrorAndClose(HttpStatus::kServiceUnavailable);
+                    return;
+                }
+                break;
+            }
+            if (parser_.consumeExpectContinueNeeded() && totalInboundPending() == 0) {
                 // Serialize 100 Continue via HttpResponse and enqueue into the unified
                 // FIFO outbound queue so it never jumps ahead of a prior pipelined response.
                 HttpResponse continueResp;
@@ -366,8 +374,6 @@ void Connection::processAppInput(bool peerClosed) {
                     return;
                 }
             }
-            requestInProgress_ =
-                parser_.hasParsedRequestLine() || !appInputBuffer_.empty();
             if (appInputBuffer_.readableBytes() >= maxAppInputBytes_) {
                 closeNow();
                 return;
@@ -394,6 +400,16 @@ void Connection::processAppInput(bool peerClosed) {
         const bool reqKeepAlive = req.keepAlive();
         parser_.reset();
         lastParseStatus_ = ParseStatus::kNeedMoreData;
+
+        // Re-check shared draining state before dispatching any newly parsed request.
+        if (loop_.isDraining()) {
+            if (peerClosed) {
+                appInputBuffer_.retrieveAll();
+                break;
+            }
+            sendErrorAndClose(HttpStatus::kServiceUnavailable, reqMethod);
+            return;
+        }
 
         RouteMatch match = router_.match(reqMethod, req.rawPath());
         if (match.kind == MatchKind::kMatched && match.endpoint != nullptr &&
@@ -1032,7 +1048,8 @@ void Connection::onServerDrain(Clock::time_point drainDeadline) {
     }
     if (requestInProgress_ || parser_.hasParsedRequestLine()) {
         sendErrorAndClose(HttpStatus::kServiceUnavailable);
-    } else if (totalOutboundPending() > 0) {
+    } else if (totalOutboundPending() > 0 || !appInputBuffer_.empty() ||
+               !wireInputBuffer_.empty()) {
         beginGracefulClose();
     } else {
         closeNow();
