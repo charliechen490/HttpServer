@@ -1,8 +1,10 @@
 #include "net/event_loop.h"
 
+#include "httpserver/session/session_manager.h"
 #include "httpserver/transport/transport.h"
 #include "net/socket_ops.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <limits>
 #include <utility>
@@ -61,6 +63,21 @@ bool EventLoop::init(std::uint16_t& outBoundPort) {
             return false;
         }
         outBoundPort = boundPort;
+
+        if (config_.sessionManager &&
+            config_.sessionManager->config().sweepShardsPerSecond > 0) {
+            const std::size_t rate = config_.sessionManager->config().sweepShardsPerSecond;
+            if (rate <= 1000) {
+                sessionSweepInterval_ = std::chrono::milliseconds(
+                    std::max<std::int64_t>(1, static_cast<std::int64_t>(1000 / rate)));
+                sessionSweepBatch_ = 1;
+            } else {
+                sessionSweepInterval_ = std::chrono::milliseconds(1);
+                sessionSweepBatch_ = (rate + 999) / 1000;
+            }
+            hasSessionSweepTimer_ = true;
+            sessionSweepDeadline_ = Clock::now() + sessionSweepInterval_;
+        }
     }
 
     {
@@ -420,6 +437,7 @@ void EventLoop::drainLocalConnections() {
 
 void EventLoop::removeAndCloseListenFd() noexcept {
     hasAcceptBackoffTimer_ = false;
+    hasSessionSweepTimer_ = false;
     if (listenFd_) {
         if (!listenPaused_) {
             (void)poller_.remove(listenFd_.get());
@@ -430,6 +448,15 @@ void EventLoop::removeAndCloseListenFd() noexcept {
 }
 
 void EventLoop::processExpiredTimers(Clock::time_point now) {
+    if (hasSessionSweepTimer_ && now >= sessionSweepDeadline_) {
+        if (!draining_ && config_.sessionManager) {
+            (void)config_.sessionManager->sweepNextShards(now, sessionSweepBatch_);
+            sessionSweepDeadline_ = now + sessionSweepInterval_;
+        } else {
+            hasSessionSweepTimer_ = false;
+        }
+    }
+
     if (hasAcceptBackoffTimer_ && now >= acceptBackoffDeadline_) {
         hasAcceptBackoffTimer_ = false;
         if (!draining_ && listenFd_ && listenPaused_) {
@@ -488,6 +515,12 @@ int EventLoop::computePollTimeoutMs(Clock::time_point now) const noexcept {
     if (hasAcceptBackoffTimer_) {
         if (!hasDeadline || acceptBackoffDeadline_ < earliest) {
             earliest = acceptBackoffDeadline_;
+            hasDeadline = true;
+        }
+    }
+    if (hasSessionSweepTimer_ && !draining_) {
+        if (!hasDeadline || sessionSweepDeadline_ < earliest) {
+            earliest = sessionSweepDeadline_;
             hasDeadline = true;
         }
     }

@@ -127,6 +127,11 @@ private:
     bool hasAcceptBackoffTimer_ = false;
     Clock::time_point acceptBackoffDeadline_{};
 
+    bool hasSessionSweepTimer_ = false;
+    Clock::time_point sessionSweepDeadline_{};
+    std::chrono::milliseconds sessionSweepInterval_{0};
+    std::size_t sessionSweepBatch_ = 1;
+
     bool draining_ = false;
     bool connectionsDrained_ = false;
     bool workersJoined_ = true;

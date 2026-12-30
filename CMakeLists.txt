@@ -60,6 +60,11 @@ set(HTTPSERVER_CORE_SOURCES
     src/transport/plain_transport.cpp
     src/transport/tls_context.cpp
     src/transport/tls_transport.cpp
+    src/session/cookie.cpp
+    src/session/session.cpp
+    src/session/memory_session_storage.cpp
+    src/session/session_manager.cpp
+    src/session/session_middleware.cpp
 )
 
 add_library(httpserver_core STATIC ${HTTPSERVER_CORE_SOURCES})

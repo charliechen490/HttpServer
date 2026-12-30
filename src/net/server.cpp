@@ -2,6 +2,7 @@
 
 #include "httpserver/build_info.h"
 #include "httpserver/log/async_logger.h"
+#include "httpserver/session/session_manager.h"
 #include "httpserver/transport/tls_context.h"
 #include "net/event_loop.h"
 #include "net/shared_server_state.h"
@@ -144,6 +145,10 @@ bool Server::validateConfig() const noexcept {
         limits.maxHeaderBytes + tlsHeaderReserve > config_.readHighWaterMark ||
         config_.readLowWaterMark > config_.readHighWaterMark ||
         config_.readHighWaterMark > config_.maxAppInputBytes) {
+        return false;
+    }
+
+    if (config_.sessionManager && !config_.sessionManager->validateConfig()) {
         return false;
     }
 
@@ -348,8 +353,10 @@ MetricsSnapshot Server::metricsSnapshot() const noexcept {
         sharedState_->activeConnections.value.load(std::memory_order_acquire));
     snap.outstandingWorkerTasks = static_cast<std::uint64_t>(
         sharedState_->outstandingWorkerTasks.value.load(std::memory_order_acquire));
-    snap.activeSessions = static_cast<std::uint64_t>(
-        sharedState_->activeSessions.value.load(std::memory_order_acquire));
+    snap.activeSessions = config_.sessionManager
+        ? static_cast<std::uint64_t>(config_.sessionManager->activeSessions())
+        : static_cast<std::uint64_t>(
+              sharedState_->activeSessions.value.load(std::memory_order_acquire));
     snap.totalDroppedLogs = config_.logger ? config_.logger->totalDroppedLogs() : 0;
     snap.uptimeMs = sharedState_->uptimeMs(detail::SharedServerState::Clock::now());
     return snap;

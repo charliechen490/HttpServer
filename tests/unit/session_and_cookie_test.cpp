@@ -1,0 +1,530 @@
+#include "httpserver/http/header_map.h"
+#include "httpserver/http/request_context.h"
+#include "httpserver/middleware/middleware.h"
+#include "httpserver/session/cookie.h"
+#include "httpserver/session/session.h"
+#include "httpserver/session/session_manager.h"
+#include "httpserver/session/session_middleware.h"
+#include "httpserver/session/session_storage.h"
+
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <chrono>
+#include <memory>
+#include <string>
+#include <unordered_set>
+
+namespace {
+
+using httpserver::CookieConfig;
+using httpserver::CookieParseResult;
+using httpserver::CookieParseStatus;
+using httpserver::CookieSameSite;
+using httpserver::HeaderMap;
+
+const std::string kValidIdA(64, 'a');
+const std::string kValidIdB =
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+TEST(CookieTest, ValidatesDefaultAndRejectsSameSiteNoneWithoutSecure) {
+    CookieConfig cfg;
+    std::string err;
+    EXPECT_TRUE(httpserver::validateCookieConfig(cfg, &err)) << err;
+
+    cfg.sameSite = CookieSameSite::kNone;
+    cfg.secure = false;
+    EXPECT_FALSE(httpserver::validateCookieConfig(cfg, &err));
+    EXPECT_FALSE(err.empty());
+
+    cfg.secure = true;
+    err.clear();
+    EXPECT_TRUE(httpserver::validateCookieConfig(cfg, &err)) << err;
+}
+
+TEST(CookieTest, RejectsInvalidCookieNameOrPath) {
+    CookieConfig badName;
+    badName.name = "SID;bad";
+    EXPECT_FALSE(httpserver::validateCookieConfig(badName));
+
+    CookieConfig emptyName;
+    emptyName.name = "";
+    EXPECT_FALSE(httpserver::validateCookieConfig(emptyName));
+
+    CookieConfig badPathNoSlash;
+    badPathNoSlash.path = "app";
+    EXPECT_FALSE(httpserver::validateCookieConfig(badPathNoSlash));
+
+    CookieConfig badPathSemi;
+    badPathSemi.path = "/app;x";
+    EXPECT_FALSE(httpserver::validateCookieConfig(badPathSemi));
+
+    CookieConfig badPathCtrl;
+    badPathCtrl.path = std::string("/app\r\n");
+    EXPECT_FALSE(httpserver::validateCookieConfig(badPathCtrl));
+}
+
+TEST(CookieTest, ValidatesStrict64CharLowercaseHexFormat) {
+    EXPECT_TRUE(httpserver::isValidSessionIdFormat(kValidIdA));
+    EXPECT_TRUE(httpserver::isValidSessionIdFormat(kValidIdB));
+    EXPECT_FALSE(httpserver::isValidSessionIdFormat(std::string(63, 'a')));
+    EXPECT_FALSE(httpserver::isValidSessionIdFormat(std::string(65, 'a')));
+    EXPECT_FALSE(httpserver::isValidSessionIdFormat(std::string(64, 'A')));
+    EXPECT_FALSE(httpserver::isValidSessionIdFormat(std::string(63, 'a') + 'g'));
+    EXPECT_FALSE(httpserver::isValidSessionIdFormat(""));
+}
+
+TEST(CookieTest, ParsesMultipleHeaderLinesWithOwsAndExactMatch) {
+    HeaderMap headers;
+    ASSERT_TRUE(headers.add("Cookie", "other=1; mySID=" + kValidIdA + "; foo=a=b"));
+    ASSERT_TRUE(headers.add("cookie", " \t SID \t = \t " + kValidIdB + " \t ; trailing=ok"));
+
+    const CookieParseResult res = httpserver::parseSessionCookie(headers, "SID");
+    EXPECT_EQ(res.status, CookieParseStatus::kFound);
+    EXPECT_EQ(res.value, kValidIdB);
+}
+
+TEST(CookieTest, AbsentWhenOnlySubstringNamePresent) {
+    HeaderMap headers;
+    ASSERT_TRUE(headers.add("Cookie", "mySID=" + kValidIdA + "; SID_extra=" + kValidIdB));
+
+    const CookieParseResult res = httpserver::parseSessionCookie(headers, "SID");
+    EXPECT_EQ(res.status, CookieParseStatus::kAbsent);
+    EXPECT_TRUE(res.value.empty());
+}
+
+TEST(CookieTest, RejectsDuplicateCookieAcrossLinesAndSameLine) {
+    HeaderMap sameLine;
+    ASSERT_TRUE(sameLine.add("Cookie", "SID=" + kValidIdA + "; SID=" + kValidIdB));
+    EXPECT_EQ(httpserver::parseSessionCookie(sameLine, "SID").status, CookieParseStatus::kInvalid);
+
+    HeaderMap acrossLines;
+    ASSERT_TRUE(acrossLines.add("Cookie", "SID=" + kValidIdA));
+    ASSERT_TRUE(acrossLines.add("Cookie", "SID=" + kValidIdA));
+    EXPECT_EQ(httpserver::parseSessionCookie(acrossLines, "SID").status,
+              CookieParseStatus::kInvalid);
+}
+
+TEST(CookieTest, RejectsInvalidFormatBeforeLookup) {
+    HeaderMap upperHex;
+    ASSERT_TRUE(upperHex.add("Cookie", "SID=" + std::string(64, 'A')));
+    EXPECT_EQ(httpserver::parseSessionCookie(upperHex, "SID").status, CookieParseStatus::kInvalid);
+
+    HeaderMap shortVal;
+    ASSERT_TRUE(shortVal.add("Cookie", "SID=deadbeef"));
+    EXPECT_EQ(httpserver::parseSessionCookie(shortVal, "SID").status, CookieParseStatus::kInvalid);
+}
+
+TEST(CookieTest, FormatsSetCookieAndClearCookieWithMatchingAttributes) {
+    CookieConfig cfg;
+    cfg.name = "SESSION";
+    cfg.path = "/api";
+    cfg.httpOnly = true;
+    cfg.sameSite = CookieSameSite::kStrict;
+    cfg.secure = true;
+
+    EXPECT_EQ(httpserver::formatSetCookie(cfg, kValidIdB, 1800),
+              "SESSION=" + kValidIdB + "; Path=/api; Max-Age=1800; SameSite=Strict; Secure; HttpOnly");
+    EXPECT_EQ(httpserver::formatClearCookie(cfg),
+              "SESSION=; Path=/api; Max-Age=0; SameSite=Strict; Secure; HttpOnly");
+
+    CookieConfig defaultCfg;
+    EXPECT_EQ(httpserver::formatSetCookie(defaultCfg, kValidIdA, 60),
+              "SID=" + kValidIdA + "; Path=/; Max-Age=60; SameSite=Lax; HttpOnly");
+    EXPECT_EQ(httpserver::formatClearCookie(defaultCfg),
+              "SID=; Path=/; Max-Age=0; SameSite=Lax; HttpOnly");
+}
+
+struct FakeClock {
+    httpserver::Session::Clock::time_point current{std::chrono::seconds{1000}};
+
+    httpserver::Session::Clock::time_point operator()() const noexcept { return current; }
+
+    void advance(std::chrono::milliseconds delta) noexcept { current += delta; }
+};
+
+class CountingFailingPutStorage final : public httpserver::SessionStorage {
+public:
+    explicit CountingFailingPutStorage(std::shared_ptr<httpserver::MemorySessionStorage> inner)
+        : inner_(std::move(inner)) {}
+
+    std::shared_ptr<httpserver::Session> get(const std::string& id) const override {
+        ++getCalls;
+        return inner_->get(id);
+    }
+
+    bool put(std::shared_ptr<httpserver::Session> session) override {
+        if (failNextPut.exchange(false)) {
+            return false;
+        }
+        return inner_->put(std::move(session));
+    }
+
+    bool erase(const std::string& id) override { return inner_->erase(id); }
+
+    bool removeIfSameAndExpired(const std::string& id,
+                                const std::shared_ptr<httpserver::Session>& expected,
+                                httpserver::Session::Clock::time_point now) override {
+        return inner_->removeIfSameAndExpired(id, expected, now);
+    }
+
+    std::size_t sweepShard(std::size_t shardIdx,
+                           httpserver::Session::Clock::time_point now,
+                           std::size_t maxEvict) override {
+        return inner_->sweepShard(shardIdx, now, maxEvict);
+    }
+
+    std::size_t shardIndexFor(const std::string& id) const noexcept override {
+        return inner_->shardIndexFor(id);
+    }
+
+    std::size_t shardCount() const noexcept override { return inner_->shardCount(); }
+
+    std::size_t activeSessions() const noexcept override { return inner_->activeSessions(); }
+
+    mutable std::atomic<std::size_t> getCalls{0};
+    std::atomic<bool> failNextPut{false};
+
+private:
+    std::shared_ptr<httpserver::MemorySessionStorage> inner_;
+};
+
+TEST(SessionManagerTest, GeneratesUnique64CharLowercaseHexIds) {
+    std::unordered_set<std::string> seen;
+    for (int i = 0; i < 64; ++i) {
+        const auto id = httpserver::SessionManager::generateSessionId();
+        ASSERT_TRUE(id.has_value());
+        EXPECT_TRUE(httpserver::isValidSessionIdFormat(*id));
+        EXPECT_TRUE(seen.insert(*id).second);
+    }
+}
+
+TEST(SessionManagerTest, RejectsInvalidIdBeforeTouchingStorage) {
+    auto inner = std::make_shared<httpserver::MemorySessionStorage>();
+    auto counting = std::make_shared<CountingFailingPutStorage>(inner);
+    httpserver::SessionManager manager({}, counting);
+
+    EXPECT_EQ(manager.getSession("not-a-valid-session-id"), nullptr);
+    EXPECT_EQ(manager.getSession(std::string(64, 'A')), nullptr);
+    EXPECT_EQ(counting->getCalls.load(), 0U);
+}
+
+TEST(SessionManagerTest, SessionRejectsWritesAfterDestroy) {
+    auto clock = std::make_shared<FakeClock>();
+    httpserver::SessionConfig cfg;
+    cfg.clock = [clock]() { return clock->operator()(); };
+    httpserver::SessionManager manager(cfg);
+
+    auto s = manager.createSession();
+    ASSERT_NE(s, nullptr);
+    EXPECT_TRUE(s->set("user", "alice"));
+    EXPECT_EQ(s->get("user"), "alice");
+
+    EXPECT_TRUE(manager.destroySession(s));
+    EXPECT_TRUE(s->isDestroyed());
+    EXPECT_FALSE(s->set("user", "bob"));
+    EXPECT_FALSE(s->remove("user"));
+    EXPECT_FALSE(s->clear());
+    EXPECT_FALSE(s->get("user").has_value());
+    EXPECT_EQ(manager.activeSessions(), 0U);
+    EXPECT_EQ(manager.getSession(s->id()), nullptr);
+}
+
+TEST(SessionManagerTest, MemoryStoragePutIsInsertOnlyAndRemoveIfSameGuardsAba) {
+    const auto t0 = httpserver::Session::Clock::time_point{std::chrono::seconds{100}};
+    httpserver::MemorySessionStorage storage;
+    EXPECT_EQ(storage.shardCount(), 64U);
+
+    auto s1 = std::make_shared<httpserver::Session>(kValidIdA, t0, t0 + std::chrono::seconds{10});
+    auto s2 = std::make_shared<httpserver::Session>(kValidIdA, t0, t0 + std::chrono::seconds{20});
+
+    EXPECT_TRUE(storage.put(s1));
+    EXPECT_FALSE(storage.put(s2));
+    EXPECT_EQ(storage.activeSessions(), 1U);
+    EXPECT_EQ(storage.get(kValidIdA), s1);
+
+    // Mismatched pointer identity must NOT evict s1 even when expired.
+    EXPECT_FALSE(storage.removeIfSameAndExpired(kValidIdA, s2, t0 + std::chrono::seconds{15}));
+    EXPECT_EQ(storage.activeSessions(), 1U);
+
+    // Live session must NOT be evicted even with matching pointer.
+    EXPECT_FALSE(storage.removeIfSameAndExpired(kValidIdA, s1, t0 + std::chrono::seconds{9}));
+    EXPECT_EQ(storage.activeSessions(), 1U);
+
+    // Matching pointer + expired evicts cleanly.
+    EXPECT_TRUE(storage.removeIfSameAndExpired(kValidIdA, s1, t0 + std::chrono::seconds{10}));
+    EXPECT_EQ(storage.activeSessions(), 0U);
+    EXPECT_EQ(storage.get(kValidIdA), nullptr);
+}
+
+TEST(SessionManagerTest, SlidingRenewalWhenBelowHalfTtlAndPreventsMaxAgeZero) {
+    auto clock = std::make_shared<FakeClock>();
+    httpserver::SessionConfig cfg;
+    cfg.ttl = std::chrono::seconds{10};
+    cfg.maxLifetime = std::chrono::milliseconds{11500};
+    cfg.clock = [clock]() { return clock->operator()(); };
+    httpserver::SessionManager manager(cfg);
+
+    std::int64_t initialMaxAge = 0;
+    auto s = manager.createSession(&initialMaxAge);
+    ASSERT_NE(s, nullptr);
+    EXPECT_EQ(initialMaxAge, 10);
+
+    // At +4s, remaining = 6s (>= 5s = ttl/2): no renewal.
+    clock->advance(std::chrono::seconds{4});
+    bool shouldEmit = false;
+    std::int64_t renewedMaxAge = -1;
+    ASSERT_NE(manager.getSession(s->id(), &shouldEmit, &renewedMaxAge), nullptr);
+    EXPECT_FALSE(shouldEmit);
+
+    // At +6s, remaining = 4s (< 5s): renews up to maxLifetime (+11.5s => remainingMax = 5.5s).
+    clock->advance(std::chrono::seconds{2});
+    ASSERT_NE(manager.getSession(s->id(), &shouldEmit, &renewedMaxAge), nullptr);
+    EXPECT_TRUE(shouldEmit);
+    EXPECT_EQ(renewedMaxAge, 5);
+    EXPECT_EQ(s->expiresAt(),
+              s->createdAt() + std::chrono::milliseconds{11500});
+
+    // Immediate repeated read: already at maxLifetime, no duplicate Set-Cookie.
+    shouldEmit = true;
+    ASSERT_NE(manager.getSession(s->id(), &shouldEmit, &renewedMaxAge), nullptr);
+    EXPECT_FALSE(shouldEmit);
+
+    // Advance past maxLifetime - 1s: still valid for 500ms, never emits Max-Age=0.
+    clock->advance(std::chrono::milliseconds{5000});
+    shouldEmit = true;
+    ASSERT_NE(manager.getSession(s->id(), &shouldEmit, &renewedMaxAge), nullptr);
+    EXPECT_FALSE(shouldEmit);
+
+    // Advance to maxLifetime: expired and lazily evicted.
+    clock->advance(std::chrono::milliseconds{500});
+    EXPECT_EQ(manager.getSession(s->id()), nullptr);
+    EXPECT_EQ(manager.activeSessions(), 0U);
+}
+
+TEST(SessionManagerTest, SubSecondRemainingLifetimeDoesNotEmitMaxAgeZero) {
+    auto clock = std::make_shared<FakeClock>();
+    httpserver::SessionConfig cfg;
+    cfg.ttl = std::chrono::milliseconds{800};
+    cfg.maxLifetime = std::chrono::seconds{5};
+    cfg.clock = [clock]() { return clock->operator()(); };
+    httpserver::SessionManager manager(cfg);
+
+    auto s = manager.createSession();
+    ASSERT_NE(s, nullptr);
+
+    clock->advance(std::chrono::milliseconds{500});
+    bool shouldEmit = true;
+    std::int64_t maxAge = 99;
+    ASSERT_NE(manager.getSession(s->id(), &shouldEmit, &maxAge), nullptr);
+    EXPECT_FALSE(shouldEmit);
+}
+
+TEST(SessionManagerTest, RegenerateIdResetsTimestampsCopiesDataAndDestroysOld) {
+    auto clock = std::make_shared<FakeClock>();
+    httpserver::SessionConfig cfg;
+    cfg.ttl = std::chrono::seconds{10};
+    cfg.maxLifetime = std::chrono::seconds{20};
+    cfg.clock = [clock]() { return clock->operator()(); };
+    httpserver::SessionManager manager(cfg);
+
+    auto oldSess = manager.createSession();
+    ASSERT_NE(oldSess, nullptr);
+    ASSERT_TRUE(oldSess->set("role", "admin"));
+    const std::string oldId = oldSess->id();
+    const auto oldCreated = oldSess->createdAt();
+
+    clock->advance(std::chrono::seconds{7});
+    std::int64_t newMaxAge = 0;
+    auto newSess = manager.regenerateId(oldSess, &newMaxAge);
+    ASSERT_NE(newSess, nullptr);
+    EXPECT_NE(newSess->id(), oldId);
+    EXPECT_EQ(newMaxAge, 10);
+    EXPECT_EQ(newSess->createdAt(), oldCreated + std::chrono::seconds{7});
+    EXPECT_EQ(newSess->expiresAt(), newSess->createdAt() + std::chrono::seconds{10});
+    EXPECT_EQ(newSess->get("role"), "admin");
+
+    EXPECT_TRUE(oldSess->isDestroyed());
+    EXPECT_FALSE(oldSess->set("role", "guest"));
+    EXPECT_EQ(manager.getSession(oldId), nullptr);
+    EXPECT_EQ(manager.getSession(newSess->id()), newSess);
+    EXPECT_EQ(manager.activeSessions(), 1U);
+
+    // Regenerating an already-destroyed session fails without leaking quota.
+    EXPECT_EQ(manager.regenerateId(oldSess), nullptr);
+    EXPECT_EQ(manager.activeSessions(), 1U);
+}
+
+TEST(SessionManagerTest, MaxSessionsCapSweepsTargetShardAndRollsBackOnPutFailure) {
+    auto clock = std::make_shared<FakeClock>();
+    auto inner = std::make_shared<httpserver::MemorySessionStorage>();
+    auto counting = std::make_shared<CountingFailingPutStorage>(inner);
+
+    httpserver::SessionConfig cfg;
+    cfg.ttl = std::chrono::seconds{10};
+    cfg.maxLifetime = std::chrono::seconds{30};
+    cfg.maxSessions = 2;
+    cfg.maxEvictPerShard = 1;
+    cfg.clock = [clock]() { return clock->operator()(); };
+    httpserver::SessionManager manager(cfg, counting);
+
+    auto s1 = manager.createSession();
+    auto s2 = manager.createSession();
+    ASSERT_NE(s1, nullptr);
+    ASSERT_NE(s2, nullptr);
+    EXPECT_EQ(manager.activeSessions(), 2U);
+
+    // Cap reached while all live -> refused.
+    EXPECT_EQ(manager.createSession(), nullptr);
+    EXPECT_EQ(manager.activeSessions(), 2U);
+
+    // Put failure rolls back reserved slot cleanly.
+    ASSERT_TRUE(manager.destroySession(s2));
+    EXPECT_EQ(manager.activeSessions(), 1U);
+    counting->failNextPut.store(true);
+    EXPECT_EQ(manager.createSession(), nullptr);
+    EXPECT_EQ(manager.activeSessions(), 1U);
+
+    // Sweep shard honors maxEvict bound.
+    const std::size_t shard = inner->shardIndexFor(s1->id());
+    clock->advance(std::chrono::seconds{11});
+    // Put another expired session in the exact same shard.
+    auto sameShardId = kValidIdA;
+    for (std::size_t i = 0; i < 1024; ++i) {
+        auto candidate = httpserver::SessionManager::generateSessionId();
+        ASSERT_TRUE(candidate.has_value());
+        if (inner->shardIndexFor(*candidate) == shard) {
+            sameShardId = *candidate;
+            break;
+        }
+    }
+    auto sExtra = std::make_shared<httpserver::Session>(
+        sameShardId, clock->current - std::chrono::seconds{20}, clock->current - std::chrono::seconds{1});
+    ASSERT_TRUE(inner->put(sExtra));
+    EXPECT_EQ(inner->sweepShard(shard, clock->current, 1), 1U);
+    EXPECT_EQ(inner->sweepShard(shard, clock->current, 10), 1U);
+    // Sync manager count for the directly inserted/swept session wasn't tracked by manager,
+    // so verify activeSessions on inner storage is exact 0.
+    EXPECT_EQ(inner->activeSessions(), 0U);
+}
+
+TEST(SessionManagerTest, CreateRetriesOnceAfterSweepingExpiredTargetShard) {
+    auto clock = std::make_shared<FakeClock>();
+    auto inner = std::make_shared<httpserver::MemorySessionStorage>();
+
+    httpserver::SessionConfig cfg;
+    cfg.ttl = std::chrono::seconds{5};
+    cfg.maxLifetime = std::chrono::seconds{20};
+    cfg.maxSessions = 1;
+    cfg.maxEvictPerShard = 8;
+    cfg.clock = [clock]() { return clock->operator()(); };
+    httpserver::SessionManager manager(cfg, inner);
+
+    auto first = manager.createSession();
+    ASSERT_NE(first, nullptr);
+    const std::size_t shard = inner->shardIndexFor(first->id());
+
+    // Advance past first's TTL without reading it.
+    clock->advance(std::chrono::seconds{6});
+
+    // Retry creating sessions until one hashes to the same shard (usually ~64 tries).
+    // If it hashes to a different shard, cap stays full and returns nullptr.
+    // Once a retry targets the expired shard, the 1-shot sweep frees the slot and succeeds.
+    std::shared_ptr<httpserver::Session> replacement;
+    for (int attempt = 0; attempt < 2048 && !replacement; ++attempt) {
+        replacement = manager.createSession();
+    }
+    ASSERT_NE(replacement, nullptr);
+    EXPECT_EQ(inner->shardIndexFor(replacement->id()), shard);
+    EXPECT_EQ(manager.activeSessions(), 1U);
+    EXPECT_EQ(inner->activeSessions(), 1U);
+}
+
+TEST(SessionMiddlewareTest, LazyLoadsValidCookieAndEmitsAtMostOneSetCookie) {
+    auto clock = std::make_shared<FakeClock>();
+    httpserver::SessionConfig cfg;
+    cfg.ttl = std::chrono::seconds{10};
+    cfg.maxLifetime = std::chrono::seconds{60};
+    cfg.clock = [clock]() { return clock->operator()(); };
+    auto manager = std::make_shared<httpserver::SessionManager>(cfg);
+
+    httpserver::MiddlewareChain chain;
+    ASSERT_TRUE(chain.use(std::make_shared<httpserver::SessionMiddleware>(manager)));
+    ASSERT_TRUE(chain.freeze());
+
+    // 1. Anonymous request: never creates a session, emits zero Set-Cookie.
+    {
+        httpserver::RequestContext ctx;
+        chain.execute(ctx, [](httpserver::RequestContext& c) {
+            EXPECT_EQ(c.session(), nullptr);
+            c.response.setStatus(httpserver::HttpStatus::kOk);
+        });
+        EXPECT_EQ(manager->activeSessions(), 0U);
+        EXPECT_TRUE(ctx.response.headers().getAll("set-cookie").empty());
+    }
+
+    // 2. Invalid/duplicate cookie: never creates a session, emits zero Set-Cookie.
+    {
+        httpserver::RequestContext ctx;
+        ASSERT_TRUE(ctx.request.headers().add("Cookie", "SID=bad"));
+        chain.execute(ctx, [](httpserver::RequestContext& c) {
+            EXPECT_EQ(c.session(), nullptr);
+        });
+        EXPECT_EQ(manager->activeSessions(), 0U);
+        EXPECT_TRUE(ctx.response.headers().getAll("set-cookie").empty());
+    }
+
+    // 3. Explicit create in handler -> exactly 1 Set-Cookie.
+    std::string sid;
+    {
+        httpserver::RequestContext ctx;
+        chain.execute(ctx, [](httpserver::RequestContext& c) {
+            auto s = c.createSession();
+            ASSERT_NE(s, nullptr);
+            ASSERT_TRUE(s->set("k", "v"));
+        });
+        const auto cookies = ctx.response.headers().getAll("set-cookie");
+        ASSERT_EQ(cookies.size(), 1U);
+        EXPECT_NE(cookies[0].find("Max-Age=10"), std::string_view::npos);
+        EXPECT_NE(cookies[0].find("SameSite=Lax"), std::string_view::npos);
+        EXPECT_NE(cookies[0].find("HttpOnly"), std::string_view::npos);
+
+        const std::size_t eq = cookies[0].find('=');
+        const std::size_t semi = cookies[0].find(';');
+        sid = std::string(cookies[0].substr(eq + 1, semi - eq - 1));
+    }
+
+    // 4. Sliding renewal triggered AND handler rotates -> STILL exactly 1 Set-Cookie (new ID).
+    std::string rotatedSid;
+    clock->advance(std::chrono::seconds{6});
+    {
+        httpserver::RequestContext ctx;
+        ASSERT_TRUE(ctx.request.headers().add("Cookie", "SID=" + sid));
+        chain.execute(ctx, [&](httpserver::RequestContext& c) {
+            ASSERT_NE(c.session(), nullptr);
+            EXPECT_EQ(c.session()->get("k"), "v");
+            auto rotated = c.regenerateSession();
+            ASSERT_NE(rotated, nullptr);
+            rotatedSid = rotated->id();
+        });
+        const auto cookies = ctx.response.headers().getAll("set-cookie");
+        ASSERT_EQ(cookies.size(), 1U);
+        EXPECT_NE(cookies[0].find(rotatedSid), std::string_view::npos);
+    }
+
+    // 5. Destroy emits exactly 1 clearing Set-Cookie with matching attributes.
+    {
+        httpserver::RequestContext ctx;
+        ASSERT_TRUE(ctx.request.headers().add("Cookie", "SID=" + rotatedSid));
+        chain.execute(ctx, [](httpserver::RequestContext& c) {
+            ASSERT_NE(c.session(), nullptr);
+            EXPECT_TRUE(c.destroySession());
+        });
+        const auto cookies = ctx.response.headers().getAll("set-cookie");
+        ASSERT_EQ(cookies.size(), 1U);
+        EXPECT_EQ(cookies[0], "SID=; Path=/; Max-Age=0; SameSite=Lax; HttpOnly");
+        EXPECT_EQ(manager->activeSessions(), 0U);
+    }
+}
+
+} // namespace

@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -14,6 +15,15 @@
 #include <vector>
 
 namespace httpserver {
+
+class Session;
+class SessionManager;
+
+enum class CookieAction : std::uint8_t {
+    kUnchanged,
+    kEmitCookie,
+    kClearCookie,
+};
 
 using RouteParam = std::pair<std::string, std::string>;
 using AttributeEntry = std::pair<std::string, std::string>;
@@ -90,9 +100,35 @@ public:
         cancelToken_ = std::move(token);
     }
 
+    // Session accessors and single CookieAction state machine (at most one Set-Cookie per request).
+    std::shared_ptr<Session> session() const noexcept { return session_; }
+    SessionManager* sessionManager() const noexcept { return sessionManager_; }
+    void bindSessionManager(SessionManager* manager) noexcept { sessionManager_ = manager; }
+
+    void attachLoadedSession(std::shared_ptr<Session> session,
+                             bool shouldEmitCookie = false,
+                             std::int64_t maxAgeSeconds = 0);
+    void setSession(std::shared_ptr<Session> session, std::int64_t maxAgeSeconds);
+    void clearSession();
+
+    // Convenience session lifecycle helpers backed by the bound SessionManager.
+    std::shared_ptr<Session> createSession();
+    std::shared_ptr<Session> getOrCreateSession();
+    std::shared_ptr<Session> regenerateSession();
+    bool destroySession();
+
+    CookieAction cookieAction() const noexcept { return cookieAction_; }
+    const std::string& pendingSessionId() const noexcept { return pendingSessionId_; }
+    std::int64_t pendingCookieMaxAge() const noexcept { return pendingCookieMaxAgeSeconds_; }
+
 private:
     const bool* localCancelFlag_ = nullptr;
     std::shared_ptr<const std::atomic<bool>> cancelToken_;
+    std::shared_ptr<Session> session_;
+    SessionManager* sessionManager_ = nullptr;
+    CookieAction cookieAction_ = CookieAction::kUnchanged;
+    std::string pendingSessionId_;
+    std::int64_t pendingCookieMaxAgeSeconds_ = 0;
 };
 
 using Handler = std::function<void(RequestContext&)>;
