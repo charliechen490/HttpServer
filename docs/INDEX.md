@@ -9,6 +9,10 @@
 ### 现有文档
 
 - `../AGENTS.md`：Agent 全局铁律、工作区结构与一级导航入口。
+- `../GLOSSARY.md`：自研 HTTP/HTTPS 服务框架核心领域术语表。
+- `adr/0001-connid-lookup-and-loop-confined-connection-ownership.md`：ADR-0001（`ConnId` 查表与归属 I/O 线程独占连接所有权）。
+- `adr/0002-hybrid-io-worker-offload-and-nonblocking-three-phase-shutdown.md`：ADR-0002（混合 I/O 同步/有界名额卸载与非阻塞三阶段停机）。
+- `adr/0003-socket-free-transport-and-memory-bio-tls.md`：ADR-0003（`Connection` 独占 socket 与无 socket 依赖 `Transport` / Memory BIO TLS 分层）。
 - `agents/issue-tracker.md`：本地 Markdown 任务与 spec 追踪约定（`.scratch/<feature-slug>/`）。
 - `agents/triage-labels.md`：五个标准 triage 角色标签映射。
 - `agents/domain.md`：单领域文档结构与消费规则（`GLOSSARY.md` + `docs/adr/`）。
