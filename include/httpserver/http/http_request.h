@@ -31,6 +31,7 @@ public:
     void setRawQuery(std::string query);
 
     // Lazily parsed application/x-www-form-urlencoded query parameters.
+    // Not synchronized for concurrent reads across multiple threads.
     const QueryParamList& queryParams() const;
     std::optional<std::string_view> queryParam(std::string_view key) const;
     std::vector<std::string_view> queryParamsAll(std::string_view key) const;

@@ -208,6 +208,19 @@ TEST(HttpParserComplianceTest, EnforcesMethodTargetAndOversizedRequestLineClassi
         EXPECT_EQ(o.status, httpserver::ParseStatus::kError);
         EXPECT_EQ(o.errorStatus, httpserver::HttpStatus::kUriTooLong);
     }
+    {
+        // Control char or embedded CR in oversized target without LF -> 400.
+        const std::string ctlTarget = std::string("GET /a\x01", 7) + std::string(40, 'a');
+        const auto o = parseAll(ctlTarget, smallLimits);
+        EXPECT_EQ(o.status, httpserver::ParseStatus::kError);
+        EXPECT_EQ(o.errorStatus, httpserver::HttpStatus::kBadRequest);
+    }
+    {
+        const std::string crTarget = "GET /a\r" + std::string(40, 'a');
+        const auto o = parseAll(crTarget, smallLimits);
+        EXPECT_EQ(o.status, httpserver::ParseStatus::kError);
+        EXPECT_EQ(o.errorStatus, httpserver::HttpStatus::kBadRequest);
+    }
 }
 
 TEST(HttpParserComplianceTest, ParsesIncrementalChunkedWithExtensionsTrailersAndPipelining) {

@@ -7,19 +7,18 @@
 #include <charconv>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace httpserver {
 namespace {
 
 constexpr std::size_t kMaxInitialBodyReserve = 65536;
-constexpr std::size_t kMaxReasonableMethodBytes = 16;
+// Heuristic cutoff to classify an oversized request line with an abnormally
+// long method token as 400 Bad Request rather than 414 URI Too Long.
+constexpr std::size_t kMaxMethodBytesForUriTooLong = 16;
 
 bool isOws(char ch) noexcept {
     return ch == ' ' || ch == '\t';
-}
-
-bool isAsciiHexDigit(char ch) noexcept {
-    return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
 }
 
 std::string_view trimOws(std::string_view sv) noexcept {
@@ -39,10 +38,7 @@ std::string_view trimTrailingOws(std::string_view sv) noexcept {
     return sv;
 }
 
-bool isValidOriginFormTarget(std::string_view target) noexcept {
-    if (target.empty() || target.front() != '/') {
-        return false;
-    }
+bool isValidTargetBytes(std::string_view target) noexcept {
     for (const char ch : target) {
         const unsigned char u = static_cast<unsigned char>(ch);
         if (u <= 0x20 || u >= 0x7F || ch == '#') {
@@ -52,10 +48,8 @@ bool isValidOriginFormTarget(std::string_view target) noexcept {
     return true;
 }
 
-bool isHttpVersionLike(std::string_view text) noexcept {
-    return text.size() == 8 && text.substr(0, 5) == "HTTP/" &&
-           text[5] >= '0' && text[5] <= '9' && text[6] == '.' &&
-           text[7] >= '0' && text[7] <= '9';
+bool isValidOriginFormTarget(std::string_view target) noexcept {
+    return !target.empty() && target.front() == '/' && isValidTargetBytes(target);
 }
 
 bool isHttpVersionPrefix(std::string_view text) noexcept {
@@ -69,7 +63,7 @@ bool isHttpVersionPrefix(std::string_view text) noexcept {
                 return false;
             }
         } else if (i == 5 || i == 7) {
-            if (text[i] < '0' || text[i] > '9') {
+            if (!detail::isAsciiDigit(text[i])) {
                 return false;
             }
         } else if (i == 6) {
@@ -78,6 +72,31 @@ bool isHttpVersionPrefix(std::string_view text) noexcept {
             }
         }
     }
+    return true;
+}
+
+bool isHttpVersionLike(std::string_view text) noexcept {
+    return text.size() == 8 && isHttpVersionPrefix(text);
+}
+
+bool splitRequestLine(std::string_view line,
+                      std::string_view& outMethod,
+                      std::string_view& outTarget,
+                      std::string_view& outVersion) noexcept {
+    const std::size_t sp1 = line.find(' ');
+    if (sp1 == std::string_view::npos) {
+        return false;
+    }
+    const std::size_t sp2 = line.find(' ', sp1 + 1);
+    if (sp2 == std::string_view::npos) {
+        return false;
+    }
+    if (line.find(' ', sp2 + 1) != std::string_view::npos) {
+        return false;
+    }
+    outMethod = line.substr(0, sp1);
+    outTarget = line.substr(sp1 + 1, sp2 - sp1 - 1);
+    outVersion = line.substr(sp2 + 1);
     return true;
 }
 
@@ -90,17 +109,23 @@ HttpStatus classifyOversizedRequestLine(std::string_view line, bool hasCrlf) noe
         return HttpStatus::kBadRequest;
     }
     const std::string_view methodStr = line.substr(0, sp1);
-    if (!detail::isToken(methodStr) || methodStr.size() > kMaxReasonableMethodBytes) {
+    if (!detail::isToken(methodStr) || methodStr.size() > kMaxMethodBytesForUriTooLong) {
         return HttpStatus::kBadRequest;
     }
     const std::size_t sp2 = line.find(' ', sp1 + 1);
     if (sp2 == std::string_view::npos) {
-        return hasCrlf ? HttpStatus::kBadRequest : HttpStatus::kUriTooLong;
-    }
-    if (sp2 == sp1 + 1) {
-        return HttpStatus::kBadRequest;
+        if (hasCrlf) {
+            return HttpStatus::kBadRequest;
+        }
+        const std::string_view partialTarget = line.substr(sp1 + 1);
+        return isValidTargetBytes(partialTarget) ? HttpStatus::kUriTooLong
+                                                 : HttpStatus::kBadRequest;
     }
     if (line.find(' ', sp2 + 1) != std::string_view::npos) {
+        return HttpStatus::kBadRequest;
+    }
+    const std::string_view targetStr = line.substr(sp1 + 1, sp2 - sp1 - 1);
+    if (targetStr.empty() || !isValidTargetBytes(targetStr)) {
         return HttpStatus::kBadRequest;
     }
     const std::string_view versionStr = line.substr(sp2 + 1);
@@ -110,19 +135,23 @@ HttpStatus classifyOversizedRequestLine(std::string_view line, bool hasCrlf) noe
     return isHttpVersionPrefix(versionStr) ? HttpStatus::kUriTooLong : HttpStatus::kBadRequest;
 }
 
-bool parseNonNegativeSize(std::string_view text, std::size_t& out) noexcept {
+template <typename DigitPred>
+bool parseUnsignedSize(std::string_view text,
+                       int base,
+                       DigitPred isDigit,
+                       std::size_t& out) noexcept {
     if (text.empty()) {
         return false;
     }
     for (const char ch : text) {
-        if (ch < '0' || ch > '9') {
+        if (!isDigit(ch)) {
             return false;
         }
     }
     std::size_t value = 0;
     const char* begin = text.data();
     const char* end = text.data() + text.size();
-    const auto [ptr, ec] = std::from_chars(begin, end, value, 10);
+    const auto [ptr, ec] = std::from_chars(begin, end, value, base);
     if (ec != std::errc{} || ptr != end) {
         return false;
     }
@@ -130,24 +159,22 @@ bool parseNonNegativeSize(std::string_view text, std::size_t& out) noexcept {
     return true;
 }
 
-bool parseHexSize(std::string_view text, std::size_t& out) noexcept {
-    if (text.empty()) {
-        return false;
-    }
-    for (const char ch : text) {
-        if (!isAsciiHexDigit(ch)) {
-            return false;
+template <typename Fn>
+void forEachCommaToken(const std::vector<std::string_view>& headerValues, Fn&& fn) {
+    for (std::string_view header : headerValues) {
+        std::size_t start = 0;
+        while (start <= header.size()) {
+            const std::size_t comma = header.find(',', start);
+            const std::string_view token = trimOws(
+                comma == std::string_view::npos ? header.substr(start)
+                                                : header.substr(start, comma - start));
+            fn(token);
+            if (comma == std::string_view::npos) {
+                break;
+            }
+            start = comma + 1;
         }
     }
-    std::size_t value = 0;
-    const char* begin = text.data();
-    const char* end = text.data() + text.size();
-    const auto [ptr, ec] = std::from_chars(begin, end, value, 16);
-    if (ec != std::errc{} || ptr != end) {
-        return false;
-    }
-    out = value;
-    return true;
 }
 
 bool validateHeaderFieldLine(std::string_view line,
@@ -180,56 +207,56 @@ bool validateHeaderFieldLine(std::string_view line,
     return true;
 }
 
+std::size_t consumeBodyBytes(Buffer& input,
+                             std::size_t remaining,
+                             std::string& body,
+                             std::size_t& totalRead) {
+    const std::size_t available = input.readableBytes();
+    if (available == 0 || remaining == 0) {
+        return 0;
+    }
+    const std::size_t toTake = std::min(remaining, available);
+    const std::string_view data = input.readableView().substr(0, toTake);
+    body.append(data.data(), data.size());
+    input.retrieve(toTake);
+    totalRead += toTake;
+    return toTake;
+}
+
 } // namespace
 
 HttpParser::HttpParser(HttpParserLimits limits) : limits_(limits) {}
 
 ParseOutcome HttpParser::parse(Buffer& input) {
     for (;;) {
+        ParseOutcome outcome;
         switch (state_.phase) {
-            case Phase::kRequestLine: {
-                const ParseOutcome outcome = parseRequestLine(input);
-                if (outcome.status != ParseStatus::kComplete) {
-                    return outcome;
-                }
+            case Phase::kRequestLine:
+                outcome = parseRequestLine(input);
                 break;
-            }
-            case Phase::kHeaders: {
-                const ParseOutcome outcome = parseHeaders(input);
-                if (outcome.status != ParseStatus::kComplete) {
-                    return outcome;
-                }
+            case Phase::kHeaders:
+                outcome = parseHeaders(input);
                 break;
-            }
             case Phase::kBodyContentLength:
                 return parseBodyContentLength(input);
-            case Phase::kChunkSize: {
-                const ParseOutcome outcome = parseChunkSize(input);
-                if (outcome.status != ParseStatus::kComplete) {
-                    return outcome;
-                }
+            case Phase::kChunkSize:
+                outcome = parseChunkSize(input);
                 break;
-            }
-            case Phase::kChunkData: {
-                const ParseOutcome outcome = parseChunkData(input);
-                if (outcome.status != ParseStatus::kComplete) {
-                    return outcome;
-                }
+            case Phase::kChunkData:
+                outcome = parseChunkData(input);
                 break;
-            }
-            case Phase::kChunkDataCrlf: {
-                const ParseOutcome outcome = parseChunkDataCrlf(input);
-                if (outcome.status != ParseStatus::kComplete) {
-                    return outcome;
-                }
+            case Phase::kChunkDataCrlf:
+                outcome = parseChunkDataCrlf(input);
                 break;
-            }
             case Phase::kChunkTrailers:
                 return parseChunkTrailers(input);
             case Phase::kComplete:
                 return ParseOutcome{ParseStatus::kComplete, HttpStatus::kOk};
             case Phase::kError:
                 return ParseOutcome{ParseStatus::kError, state_.errorStatus};
+        }
+        if (outcome.status != ParseStatus::kComplete) {
+            return outcome;
         }
     }
 }
@@ -267,21 +294,12 @@ ParseOutcome HttpParser::parseRequestLine(Buffer& input) {
         return fail(HttpStatus::kRequestHeaderFieldsTooLarge);
     }
 
-    const std::size_t sp1 = line.find(' ');
-    if (sp1 == std::string_view::npos) {
+    std::string_view methodStr;
+    std::string_view targetStr;
+    std::string_view versionStr;
+    if (!splitRequestLine(line, methodStr, targetStr, versionStr)) {
         return fail(HttpStatus::kBadRequest);
     }
-    const std::size_t sp2 = line.find(' ', sp1 + 1);
-    if (sp2 == std::string_view::npos) {
-        return fail(HttpStatus::kBadRequest);
-    }
-    if (line.find(' ', sp2 + 1) != std::string_view::npos) {
-        return fail(HttpStatus::kBadRequest);
-    }
-
-    const std::string_view methodStr = line.substr(0, sp1);
-    const std::string_view targetStr = line.substr(sp1 + 1, sp2 - sp1 - 1);
-    const std::string_view versionStr = line.substr(sp2 + 1);
 
     if (!detail::isToken(methodStr)) {
         return fail(HttpStatus::kBadRequest);
@@ -390,25 +408,13 @@ ParseOutcome HttpParser::finalizeHeaders(const Buffer& input) {
     // Parse Connection tokens case-insensitively; "close" overrides "keep-alive".
     bool sawClose = false;
     bool sawKeepAlive = false;
-    for (std::string_view connHeader : headers.getAll("connection")) {
-        std::size_t start = 0;
-        while (start <= connHeader.size()) {
-            const std::size_t comma = connHeader.find(',', start);
-            const std::string_view token = trimOws(
-                comma == std::string_view::npos
-                    ? connHeader.substr(start)
-                    : connHeader.substr(start, comma - start));
-            if (detail::equalsAsciiIgnoreCase(token, "close")) {
-                sawClose = true;
-            } else if (detail::equalsAsciiIgnoreCase(token, "keep-alive")) {
-                sawKeepAlive = true;
-            }
-            if (comma == std::string_view::npos) {
-                break;
-            }
-            start = comma + 1;
+    forEachCommaToken(headers.getAll("connection"), [&](std::string_view token) {
+        if (detail::equalsAsciiIgnoreCase(token, "close")) {
+            sawClose = true;
+        } else if (detail::equalsAsciiIgnoreCase(token, "keep-alive")) {
+            sawKeepAlive = true;
         }
-    }
+    });
     const bool keepAlive =
         sawClose ? false : (sawKeepAlive ? true : (request_.version() == HttpVersion::kHttp11));
     request_.setKeepAlive(keepAlive);
@@ -423,25 +429,13 @@ ParseOutcome HttpParser::finalizeHeaders(const Buffer& input) {
     if (!teValues.empty()) {
         std::size_t tokenCount = 0;
         bool singleTokenIsChunked = false;
-        for (std::string_view teHeader : teValues) {
-            std::size_t start = 0;
-            while (start <= teHeader.size()) {
-                const std::size_t comma = teHeader.find(',', start);
-                const std::string_view token = trimOws(
-                    comma == std::string_view::npos
-                        ? teHeader.substr(start)
-                        : teHeader.substr(start, comma - start));
-                if (!token.empty()) {
-                    ++tokenCount;
-                    singleTokenIsChunked =
-                        (tokenCount == 1) && detail::equalsAsciiIgnoreCase(token, "chunked");
-                }
-                if (comma == std::string_view::npos) {
-                    break;
-                }
-                start = comma + 1;
+        forEachCommaToken(teValues, [&](std::string_view token) {
+            if (!token.empty()) {
+                ++tokenCount;
+                singleTokenIsChunked =
+                    (tokenCount == 1) && detail::equalsAsciiIgnoreCase(token, "chunked");
             }
-        }
+        });
         if (tokenCount != 1 || !singleTokenIsChunked) {
             return fail(HttpStatus::kNotImplemented);
         }
@@ -453,7 +447,7 @@ ParseOutcome HttpParser::finalizeHeaders(const Buffer& input) {
         if (clValues.size() > 1) {
             return fail(HttpStatus::kBadRequest);
         }
-        if (!parseNonNegativeSize(clValues[0], contentLength)) {
+        if (!parseUnsignedSize(clValues[0], 10, detail::isAsciiDigit, contentLength)) {
             return fail(HttpStatus::kBadRequest);
         }
         if (contentLength > limits_.maxBodyBytes) {
@@ -503,16 +497,9 @@ ParseOutcome HttpParser::parseBodyContentLength(Buffer& input) {
         return ParseOutcome{ParseStatus::kComplete, HttpStatus::kOk};
     }
 
-    const std::size_t available = input.readableBytes();
-    if (available == 0) {
+    if (consumeBodyBytes(input, remaining, request_.mutableBody(), state_.bodyBytesRead) == 0) {
         return ParseOutcome{ParseStatus::kNeedMoreData, HttpStatus::kOk};
     }
-
-    const std::size_t toTake = std::min(remaining, available);
-    const std::string_view chunk = input.readableView().substr(0, toTake);
-    request_.mutableBody().append(chunk.data(), chunk.size());
-    input.retrieve(toTake);
-    state_.bodyBytesRead += toTake;
 
     if (state_.bodyBytesRead == state_.contentLength) {
         state_.phase = Phase::kComplete;
@@ -554,7 +541,7 @@ ParseOutcome HttpParser::parseChunkSize(Buffer& input) {
     }
 
     std::size_t chunkSize = 0;
-    if (!parseHexSize(sizePart, chunkSize)) {
+    if (!parseUnsignedSize(sizePart, 16, detail::isAsciiHexDigit, chunkSize)) {
         return fail(HttpStatus::kBadRequest);
     }
 
@@ -582,17 +569,12 @@ ParseOutcome HttpParser::parseChunkData(Buffer& input) {
         return ParseOutcome{ParseStatus::kComplete, HttpStatus::kOk};
     }
 
-    const std::size_t available = input.readableBytes();
-    if (available == 0) {
+    const std::size_t taken = consumeBodyBytes(
+        input, state_.currentChunkRemaining, request_.mutableBody(), state_.bodyBytesRead);
+    if (taken == 0) {
         return ParseOutcome{ParseStatus::kNeedMoreData, HttpStatus::kOk};
     }
-
-    const std::size_t toTake = std::min(state_.currentChunkRemaining, available);
-    const std::string_view data = input.readableView().substr(0, toTake);
-    request_.mutableBody().append(data.data(), data.size());
-    input.retrieve(toTake);
-    state_.currentChunkRemaining -= toTake;
-    state_.bodyBytesRead += toTake;
+    state_.currentChunkRemaining -= taken;
 
     if (state_.currentChunkRemaining == 0) {
         state_.phase = Phase::kChunkDataCrlf;

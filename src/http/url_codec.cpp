@@ -1,22 +1,8 @@
 #include "httpserver/http/url_codec.h"
 
+#include "http/ascii_utils.h"
+
 namespace httpserver {
-namespace {
-
-int hexDigitValue(char ch) noexcept {
-    if (ch >= '0' && ch <= '9') {
-        return ch - '0';
-    }
-    if (ch >= 'a' && ch <= 'f') {
-        return 10 + (ch - 'a');
-    }
-    if (ch >= 'A' && ch <= 'F') {
-        return 10 + (ch - 'A');
-    }
-    return -1;
-}
-
-} // namespace
 
 std::string decodeQueryComponent(std::string_view encoded) {
     std::string out;
@@ -28,8 +14,8 @@ std::string decodeQueryComponent(std::string_view encoded) {
             continue;
         }
         if (ch == '%' && i + 2 < encoded.size()) {
-            const int hi = hexDigitValue(encoded[i + 1]);
-            const int lo = hexDigitValue(encoded[i + 2]);
+            const int hi = detail::hexDigitValue(encoded[i + 1]);
+            const int lo = detail::hexDigitValue(encoded[i + 2]);
             if (hi >= 0 && lo >= 0) {
                 out.push_back(static_cast<char>((hi << 4) | lo));
                 i += 2;
@@ -78,8 +64,8 @@ std::optional<std::string> decodePathPercent(std::string_view encoded) {
             if (i + 2 >= encoded.size()) {
                 return std::nullopt;
             }
-            const int hi = hexDigitValue(encoded[i + 1]);
-            const int lo = hexDigitValue(encoded[i + 2]);
+            const int hi = detail::hexDigitValue(encoded[i + 1]);
+            const int lo = detail::hexDigitValue(encoded[i + 2]);
             if (hi < 0 || lo < 0) {
                 return std::nullopt;
             }

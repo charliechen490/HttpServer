@@ -240,10 +240,15 @@ void Connection::processAppInput(bool peerClosed) {
                 appInputBuffer_.retrieveAll();
                 break;
             }
-            if (!loop_.isDraining() && parser_.consumeExpectContinueNeeded()) {
-                // Queue 100 Continue into the unified FIFO outbound queue so it never
-                // jumps ahead of a prior pipelined response.
-                send("HTTP/1.1 100 Continue\r\n\r\n");
+            if (!loop_.isDraining() && parser_.consumeExpectContinueNeeded() &&
+                totalInboundPending() == 0) {
+                // Serialize 100 Continue via HttpResponse and enqueue into the unified
+                // FIFO outbound queue so it never jumps ahead of a prior pipelined response.
+                HttpResponse continueResp;
+                continueResp.setStatus(HttpStatus::kContinue);
+                Buffer continueBuf;
+                continueResp.serializeTo(continueBuf, parser_.request().method(), true);
+                send(continueBuf.readableView());
                 if (closed_) {
                     return;
                 }

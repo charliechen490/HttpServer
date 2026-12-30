@@ -79,4 +79,25 @@ inline bool isToken(std::string_view text) noexcept {
     return true;
 }
 
+inline int hexDigitValue(char ch) noexcept {
+    if (ch >= '0' && ch <= '9') {
+        return ch - '0';
+    }
+    if (ch >= 'a' && ch <= 'f') {
+        return 10 + (ch - 'a');
+    }
+    if (ch >= 'A' && ch <= 'F') {
+        return 10 + (ch - 'A');
+    }
+    return -1;
+}
+
+inline bool isAsciiHexDigit(char ch) noexcept {
+    return hexDigitValue(ch) >= 0;
+}
+
+inline bool isAsciiDigit(char ch) noexcept {
+    return ch >= '0' && ch <= '9';
+}
+
 } // namespace httpserver::detail
