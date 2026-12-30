@@ -26,6 +26,9 @@ include(GoogleTest)
 # Explicit source lists (no file(GLOB) / file(GLOB_RECURSE)).
 set(HTTPSERVER_UNIT_TEST_SOURCES
     unit/build_info_test.cpp
+    unit/buffer_test.cpp
+    unit/http_message_test.cpp
+    unit/plain_transport_test.cpp
 )
 
 add_executable(httpserver_unit_tests ${HTTPSERVER_UNIT_TEST_SOURCES})
@@ -45,6 +48,7 @@ gtest_discover_tests(httpserver_unit_tests
 
 set(HTTPSERVER_INTEGRATION_TEST_SOURCES
     integration/smoke_integration_test.cpp
+    integration/single_loop_http_test.cpp
 )
 
 add_executable(httpserver_integration_tests ${HTTPSERVER_INTEGRATION_TEST_SOURCES})

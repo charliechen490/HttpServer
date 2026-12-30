@@ -34,6 +34,17 @@ configure_file(
 # Explicit module source list (no file(GLOB) / file(GLOB_RECURSE)).
 set(HTTPSERVER_CORE_SOURCES
     src/build_info.cpp
+    src/net/buffer.cpp
+    src/net/socket_ops.cpp
+    src/net/epoll_poller.cpp
+    src/net/connection.cpp
+    src/net/event_loop.cpp
+    src/net/server.cpp
+    src/http/header_map.cpp
+    src/http/http_types.cpp
+    src/http/http_response.cpp
+    src/http/http_parser.cpp
+    src/transport/plain_transport.cpp
 )
 
 add_library(httpserver_core STATIC ${HTTPSERVER_CORE_SOURCES})
