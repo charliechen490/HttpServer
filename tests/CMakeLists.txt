@@ -9,10 +9,6 @@ if(NOT DEFINED FETCHCONTENT_SOURCE_DIR_GOOGLETEST OR FETCHCONTENT_SOURCE_DIR_GOO
         set(FETCHCONTENT_SOURCE_DIR_GOOGLETEST
             "$ENV{FETCHCONTENT_SOURCE_DIR_GOOGLETEST}"
             CACHE PATH "Path to pre-cached GoogleTest source tree" FORCE)
-    elseif(EXISTS "/opt/third_party/googletest/CMakeLists.txt")
-        set(FETCHCONTENT_SOURCE_DIR_GOOGLETEST
-            "/opt/third_party/googletest"
-            CACHE PATH "Path to pre-cached GoogleTest source tree" FORCE)
     endif()
 endif()
 

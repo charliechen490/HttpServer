@@ -37,20 +37,14 @@ elif ! docker image inspect "${IMAGE_NAME}" >/dev/null 2>&1; then
     build_image
 fi
 
-DOCKER_TTY_ARGS=()
+DOCKER_TTY_ARGS=(-i)
+if [[ -t 0 && -t 1 ]]; then
+    DOCKER_TTY_ARGS=(-it)
+fi
+
 if [[ "$#" -eq 0 ]]; then
-    if [[ -t 0 && -t 1 ]]; then
-        DOCKER_TTY_ARGS=(-it)
-    else
-        DOCKER_TTY_ARGS=(-i)
-    fi
     CMD=(/bin/bash)
 else
-    if [[ -t 0 && -t 1 ]]; then
-        DOCKER_TTY_ARGS=(-it)
-    else
-        DOCKER_TTY_ARGS=(-i)
-    fi
     CMD=("$@")
 fi
 
