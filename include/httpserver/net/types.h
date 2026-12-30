@@ -26,12 +26,22 @@ struct ServerConfig {
     std::size_t ioThreads = 0;
     int listenBacklog = 1024;
     std::size_t maxConnections = 10000;
+    std::size_t reservedFds = 64;
     std::size_t perRoundAcceptBudget = 64;
     std::size_t perRoundReadBudget = 65536;
     std::size_t perRoundWriteBudget = 65536;
+    std::size_t readHighWaterMark = 256 * 1024;
+    std::size_t readLowWaterMark = 128 * 1024;
+    std::size_t maxAppInputBytes = 1024 * 1024;
     std::size_t maxWriteBufferBytes = 4 * 1024 * 1024;
+    std::chrono::milliseconds acceptBackoff{50};
     std::chrono::milliseconds drainTimeout{5000};
+    std::chrono::milliseconds handshakeTimeout{10000};
+    std::chrono::milliseconds headerTimeout{10000};
+    std::chrono::milliseconds bodyTimeout{30000};
     std::chrono::milliseconds idleTimeout{60000};
+    std::chrono::milliseconds shutdownTimeout{5000};
+    std::chrono::milliseconds writeStallTimeout{15000};
     HttpParserLimits parserLimits{};
 };
 

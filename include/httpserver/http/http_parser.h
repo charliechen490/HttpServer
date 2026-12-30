@@ -36,6 +36,12 @@ public:
     const HttpRequest& request() const noexcept { return request_; }
     HttpRequest takeRequest() noexcept;
 
+    bool inBodyPhase() const noexcept { return state_.phase == Phase::kBodyContentLength; }
+    bool hasParsedRequestLine() const noexcept {
+        return state_.phase == Phase::kHeaders || state_.phase == Phase::kBodyContentLength ||
+               state_.phase == Phase::kComplete;
+    }
+
     // Value-semantics full reset to prevent stale fields on Keep-Alive reuse.
     void reset() noexcept {
         state_ = ParseState{};

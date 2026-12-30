@@ -9,13 +9,20 @@
 
 namespace httpserver::detail {
 
-EventLoop::EventLoop(ServerConfig config, RequestHandler requestHandler)
-    : config_(std::move(config)),
-      requestHandler_(std::move(requestHandler)) {}
+EventLoop::EventLoop(LoopRole role,
+                     ServerConfig config,
+                     RequestHandler requestHandler,
+                     std::shared_ptr<SharedServerState> sharedState,
+                     std::vector<EventLoop*> subLoops)
+    : role_(role),
+      config_(std::move(config)),
+      requestHandler_(std::move(requestHandler)),
+      sharedState_(std::move(sharedState)),
+      subLoops_(std::move(subLoops)) {}
 
 bool EventLoop::init(std::uint16_t& outBoundPort) {
     outBoundPort = 0;
-    if (!poller_.valid()) {
+    if (!poller_.valid() || !sharedState_) {
         return false;
     }
 
@@ -29,26 +36,28 @@ bool EventLoop::init(std::uint16_t& outBoundPort) {
         return false;
     }
 
-    std::uint16_t boundPort = 0;
-    listenFd_ = socket_ops::createListenSocket(
-        config_.host, config_.port, config_.listenBacklog, boundPort, err);
-    if (!listenFd_) {
-        poller_.remove(wakeupFd_.get());
-        wakeupFd_.reset();
-        return false;
-    }
-    if (!poller_.add(listenFd_.get(), kListenFdSentinelId, kEventRead)) {
-        listenFd_.reset();
-        poller_.remove(wakeupFd_.get());
-        wakeupFd_.reset();
-        return false;
+    if (role_ == LoopRole::kMain) {
+        std::uint16_t boundPort = 0;
+        listenFd_ = socket_ops::createListenSocket(
+            config_.host, config_.port, config_.listenBacklog, boundPort, err);
+        if (!listenFd_) {
+            (void)poller_.remove(wakeupFd_.get());
+            wakeupFd_.reset();
+            return false;
+        }
+        if (!poller_.add(listenFd_.get(), kListenFdSentinelId, kEventRead)) {
+            listenFd_.reset();
+            (void)poller_.remove(wakeupFd_.get());
+            wakeupFd_.reset();
+            return false;
+        }
+        outBoundPort = boundPort;
     }
 
     {
         std::lock_guard<std::mutex> lock(pendingMutex_);
         acceptingTasks_ = true;
     }
-    outBoundPort = boundPort;
     return true;
 }
 
@@ -63,7 +72,7 @@ void EventLoop::run() {
 
         for (const PollerEvent& ev : activeEvents) {
             if (ev.id == kListenFdSentinelId) {
-                if (!draining_) {
+                if (!draining_ && !listenPaused_) {
                     handleAccept();
                 }
                 continue;
@@ -95,15 +104,33 @@ void EventLoop::run() {
 }
 
 void EventLoop::requestStop() noexcept {
+    postTask([this]() { beginDrain(); });
+}
+
+void EventLoop::postTask(Task task) noexcept {
     try {
         std::lock_guard<std::mutex> lock(pendingMutex_);
         if (!acceptingTasks_ || !wakeupFd_) {
             return;
         }
-        pendingTasks_.emplace_back([this]() { beginDrain(); });
+        pendingTasks_.push_back(std::move(task));
         socket_ops::notifyEventFd(wakeupFd_.get());
     } catch (...) {
-        // Best-effort noexcept stop path.
+        // Best-effort noexcept wakeup path.
+    }
+}
+
+void EventLoop::postIncomingConnection(PendingConnection&& pending) noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(pendingMutex_);
+        if (!acceptingTasks_ || !wakeupFd_) {
+            // pending destructs here, closing fd and releasing activeConnections slot.
+            return;
+        }
+        pendingConnections_.push_back(std::move(pending));
+        socket_ops::notifyEventFd(wakeupFd_.get());
+    } catch (...) {
+        // pending destructs here, closing fd and releasing activeConnections slot.
     }
 }
 
@@ -120,6 +147,13 @@ void EventLoop::updateConnectionTimer(Connection& conn, Clock::time_point deadli
     conn.setTimer(iter);
 }
 
+void EventLoop::cancelConnectionTimer(Connection& conn) noexcept {
+    if (conn.hasTimer()) {
+        timers_.erase(conn.timerIter());
+        conn.clearTimer();
+    }
+}
+
 void EventLoop::closeConnection(ConnId id) {
     const auto it = connections_.find(id);
     if (it == connections_.end()) {
@@ -130,7 +164,7 @@ void EventLoop::closeConnection(ConnId id) {
     // 1. Erase ConnId from loop connection table (invalidates ID).
     std::shared_ptr<Connection> conn = std::move(it->second);
     connections_.erase(it);
-    activeConnections_.fetch_sub(1, std::memory_order_release);
+    sharedState_->activeConnections.fetch_sub(1, std::memory_order_acq_rel);
 
     // 2. Remove active timer entry.
     if (conn->hasTimer()) {
@@ -150,50 +184,106 @@ void EventLoop::closeConnection(ConnId id) {
 
 void EventLoop::handleAccept() {
     for (std::size_t attempts = 0; attempts < config_.perRoundAcceptBudget; ++attempts) {
-        int err = 0;
-        UniqueFd clientFd = socket_ops::acceptNonBlocking(listenFd_.get(), err);
-        if (!clientFd) {
+        if (draining_ || sharedState_->isDraining()) {
             break;
         }
 
-        if (draining_ || connections_.size() >= config_.maxConnections) {
+        int err = 0;
+        UniqueFd clientFd = socket_ops::acceptNonBlocking(listenFd_.get(), err);
+        if (!clientFd) {
+            if (err == EAGAIN || err == EWOULDBLOCK) {
+                break;
+            }
+            if (err == ECONNABORTED || err == EPROTO) {
+                continue;
+            }
+            if (err == EMFILE || err == ENFILE) {
+                // Pause listenFd EPOLLIN and retry after acceptBackoff timer.
+                (void)poller_.remove(listenFd_.get());
+                listenPaused_ = true;
+                hasAcceptBackoffTimer_ = true;
+                acceptBackoffDeadline_ = Clock::now() + config_.acceptBackoff;
+                break;
+            }
+            break;
+        }
+
+        if (draining_ || sharedState_->isDraining()) {
+            break;
+        }
+
+        const std::size_t current = sharedState_->activeConnections.load(std::memory_order_acquire);
+        if (current >= config_.maxConnections) {
+            // clientFd closes automatically on scope exit.
             continue;
         }
 
+        sharedState_->activeConnections.fetch_add(1, std::memory_order_acq_rel);
         const ConnId connId = nextConnId_++;
-        constexpr std::uint32_t kInitialEvents = kEventRead | kEventRdHup;
-        if (!poller_.add(clientFd.get(), connId, kInitialEvents)) {
-            continue;
-        }
+        PendingConnection pending(connId, std::move(clientFd), sharedState_);
 
-        auto transport = std::make_unique<PlainTransport>();
-        auto conn = std::make_shared<Connection>(
-            *this,
-            connId,
-            std::move(clientFd),
-            std::move(transport),
-            kInitialEvents,
-            config_,
-            requestHandler_);
-        connections_.emplace(connId, conn);
-        activeConnections_.fetch_add(1, std::memory_order_release);
-        conn->refreshIdleTimer();
+        if (subLoops_.empty()) {
+            adoptConnection(std::move(pending));
+        } else {
+            EventLoop* target = subLoops_[nextSubLoopIndex_];
+            nextSubLoopIndex_ = (nextSubLoopIndex_ + 1) % subLoops_.size();
+            target->postIncomingConnection(std::move(pending));
+        }
     }
 }
 
+void EventLoop::adoptConnection(PendingConnection pending) {
+    if (draining_ || sharedState_->isDraining()) {
+        // PendingConnection destructor closes fd and releases slot quota.
+        return;
+    }
+
+    const ConnId connId = pending.id();
+    UniqueFd clientFd = pending.takeFd();
+    if (!clientFd) {
+        return;
+    }
+
+    constexpr std::uint32_t kInitialEvents = kEventRead | kEventRdHup;
+    if (!poller_.add(clientFd.get(), connId, kInitialEvents)) {
+        // PendingConnection destructor releases slot quota.
+        return;
+    }
+
+    // Slot ownership transfers from PendingConnection to connections_.
+    pending.releaseSlotOwnership();
+
+    auto transport = std::make_unique<PlainTransport>();
+    auto conn = std::make_shared<Connection>(
+        *this,
+        connId,
+        std::move(clientFd),
+        std::move(transport),
+        kInitialEvents,
+        config_,
+        requestHandler_);
+    connections_.emplace(connId, conn);
+    conn->start();
+}
+
 void EventLoop::handleWakeup() {
-    // Always drain eventfd counter FIRST, then swap queue under mutex,
-    // and execute tasks outside the lock (zero lost-wakeup protocol).
+    // Always drain eventfd counter FIRST, then swap queues under mutex,
+    // and execute outside the lock (zero lost-wakeup protocol).
     socket_ops::drainEventFd(wakeupFd_.get());
 
     std::vector<Task> tasks;
+    std::vector<PendingConnection> incoming;
     {
         std::lock_guard<std::mutex> lock(pendingMutex_);
         tasks.swap(pendingTasks_);
+        incoming.swap(pendingConnections_);
     }
 
     for (Task& task : tasks) {
         task();
+    }
+    for (PendingConnection& pending : incoming) {
+        adoptConnection(std::move(pending));
     }
 }
 
@@ -203,28 +293,92 @@ void EventLoop::beginDrain() {
     }
     draining_ = true;
     drainDeadline_ = Clock::now() + config_.drainTimeout;
+    sharedState_->publishDrain(drainDeadline_);
 
+    hasAcceptBackoffTimer_ = false;
     if (listenFd_) {
-        (void)poller_.remove(listenFd_.get());
+        if (!listenPaused_) {
+            (void)poller_.remove(listenFd_.get());
+        }
+        listenPaused_ = false;
         listenFd_.reset();
+    }
+
+    if (!subLoops_.empty()) {
+        for (EventLoop* sub : subLoops_) {
+            sub->postTask([sub]() { sub->onDrainRequested(); });
+        }
+        exitLoop_ = true;
+        return;
+    }
+
+    std::vector<ConnId> ids;
+    ids.reserve(connections_.size());
+    for (const auto& entry : connections_) {
+        ids.push_back(entry.first);
+    }
+    for (const ConnId id : ids) {
+        const auto it = connections_.find(id);
+        if (it != connections_.end()) {
+            std::shared_ptr<Connection> conn = it->second;
+            conn->onServerDrain(drainDeadline_);
+        }
+    }
+
+    checkDrainProgress(Clock::now());
+}
+
+void EventLoop::onDrainRequested() {
+    if (draining_) {
+        return;
+    }
+    draining_ = true;
+    drainDeadline_ = sharedState_->drainDeadline();
+
+    std::vector<ConnId> ids;
+    ids.reserve(connections_.size());
+    for (const auto& entry : connections_) {
+        ids.push_back(entry.first);
+    }
+    for (const ConnId id : ids) {
+        const auto it = connections_.find(id);
+        if (it != connections_.end()) {
+            std::shared_ptr<Connection> conn = it->second;
+            conn->onServerDrain(drainDeadline_);
+        }
     }
 
     checkDrainProgress(Clock::now());
 }
 
 void EventLoop::processExpiredTimers(Clock::time_point now) {
+    if (hasAcceptBackoffTimer_ && now >= acceptBackoffDeadline_) {
+        hasAcceptBackoffTimer_ = false;
+        if (!draining_ && listenFd_ && listenPaused_) {
+            if (poller_.add(listenFd_.get(), kListenFdSentinelId, kEventRead)) {
+                listenPaused_ = false;
+            } else {
+                hasAcceptBackoffTimer_ = true;
+                acceptBackoffDeadline_ = now + config_.acceptBackoff;
+            }
+        }
+    }
+
     while (!timers_.empty()) {
         const auto it = timers_.begin();
         if (it->first > now) {
             break;
         }
         const ConnId id = it->second;
+        timers_.erase(it);
+
         const auto connIt = connections_.find(id);
         if (connIt == connections_.end()) {
-            timers_.erase(it);
             continue;
         }
-        closeConnection(id);
+        std::shared_ptr<Connection> conn = connIt->second;
+        conn->clearTimer();
+        conn->onTimerExpired(now);
     }
 }
 
@@ -234,17 +388,6 @@ void EventLoop::checkDrainProgress(Clock::time_point now) {
         exitLoop_ = true;
         return;
     }
-
-    std::vector<ConnId> idleIds;
-    for (const auto& entry : connections_) {
-        if (entry.second->totalOutboundPending() == 0) {
-            idleIds.push_back(entry.first);
-        }
-    }
-    for (const ConnId id : idleIds) {
-        closeConnection(id);
-    }
-
     if (connections_.empty()) {
         exitLoop_ = true;
     }
@@ -257,6 +400,12 @@ int EventLoop::computePollTimeoutMs(Clock::time_point now) const noexcept {
     if (!timers_.empty()) {
         earliest = timers_.begin()->first;
         hasDeadline = true;
+    }
+    if (hasAcceptBackoffTimer_) {
+        if (!hasDeadline || acceptBackoffDeadline_ < earliest) {
+            earliest = acceptBackoffDeadline_;
+            hasDeadline = true;
+        }
     }
     if (draining_) {
         if (!hasDeadline || drainDeadline_ < earliest) {
@@ -292,14 +441,19 @@ void EventLoop::closeAllRemainingConnections() {
 }
 
 void EventLoop::teardownControlFds() {
+    hasAcceptBackoffTimer_ = false;
     if (listenFd_) {
-        (void)poller_.remove(listenFd_.get());
+        if (!listenPaused_) {
+            (void)poller_.remove(listenFd_.get());
+        }
+        listenPaused_ = false;
         listenFd_.reset();
     }
 
     std::lock_guard<std::mutex> lock(pendingMutex_);
     acceptingTasks_ = false;
     pendingTasks_.clear();
+    pendingConnections_.clear();
     if (wakeupFd_) {
         (void)poller_.remove(wakeupFd_.get());
         wakeupFd_.reset();

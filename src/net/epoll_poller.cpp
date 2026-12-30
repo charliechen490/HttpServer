@@ -33,14 +33,15 @@ bool EpollPoller::remove(int fd) noexcept {
 
 int EpollPoller::poll(int timeoutMs, std::vector<PollerEvent>& outEvents) {
     outEvents.clear();
-    int n = 0;
-    do {
-        n = ::epoll_wait(
-            epollFd_.get(),
-            rawEvents_.data(),
-            static_cast<int>(rawEvents_.size()),
-            timeoutMs);
-    } while (n < 0 && errno == EINTR);
+    const int n = ::epoll_wait(
+        epollFd_.get(),
+        rawEvents_.data(),
+        static_cast<int>(rawEvents_.size()),
+        timeoutMs);
+    if (n < 0 && errno == EINTR) {
+        // Return immediately so EventLoop rechecks absolute deadlines.
+        return 0;
+    }
 
     if (n <= 0) {
         return n;

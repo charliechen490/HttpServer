@@ -6,6 +6,7 @@
 #include <netinet/in.h>
 #include <string>
 #include <sys/eventfd.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -91,6 +92,33 @@ ssize_t sendNoSignal(int fd, const void* data, std::size_t len, int& outErrno) {
         outErrno = errno;
     }
     return n;
+}
+
+ssize_t recvDiscard(int fd, void* buf, std::size_t len, int& outErrno) noexcept {
+    outErrno = 0;
+    ssize_t n = 0;
+    do {
+        n = ::recv(fd, buf, len, 0);
+    } while (n < 0 && errno == EINTR);
+
+    if (n < 0) {
+        outErrno = errno;
+    }
+    return n;
+}
+
+bool checkNofileLimit(std::size_t maxConnections, std::size_t reservedFds) noexcept {
+    struct rlimit rl{};
+    if (::getrlimit(RLIMIT_NOFILE, &rl) != 0) {
+        return false;
+    }
+    if (rl.rlim_cur == RLIM_INFINITY) {
+        return true;
+    }
+    if (reservedFds >= static_cast<std::size_t>(rl.rlim_cur)) {
+        return false;
+    }
+    return maxConnections <= static_cast<std::size_t>(rl.rlim_cur) - reservedFds;
 }
 
 void shutdownWrite(int fd) noexcept {

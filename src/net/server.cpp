@@ -1,12 +1,16 @@
 #include "httpserver/net/server.h"
 
 #include "net/event_loop.h"
+#include "net/shared_server_state.h"
+#include "net/socket_ops.h"
 
 #include <utility>
 
 namespace httpserver {
 
-Server::Server(ServerConfig config) : config_(std::move(config)) {}
+Server::Server(ServerConfig config)
+    : config_(std::move(config)),
+      sharedState_(std::make_shared<detail::SharedServerState>()) {}
 
 Server::~Server() {
     stop();
@@ -17,28 +21,78 @@ void Server::setRequestHandler(RequestHandler handler) {
     requestHandler_ = std::move(handler);
 }
 
+bool Server::validateConfig() const noexcept {
+    if (config_.maxConnections == 0 || config_.perRoundAcceptBudget == 0 ||
+        config_.perRoundReadBudget == 0 || config_.perRoundWriteBudget == 0 ||
+        config_.maxWriteBufferBytes == 0) {
+        return false;
+    }
+
+    const HttpParserLimits& limits = config_.parserLimits;
+    if (limits.maxRequestLineBytes == 0 || limits.maxRequestLineBytes >= limits.maxHeaderBytes) {
+        return false;
+    }
+
+    if (limits.maxHeaderBytes > config_.readHighWaterMark ||
+        config_.readLowWaterMark > config_.readHighWaterMark ||
+        config_.readHighWaterMark > config_.maxAppInputBytes) {
+        return false;
+    }
+
+    if (!detail::socket_ops::checkNofileLimit(config_.maxConnections, config_.reservedFds)) {
+        return false;
+    }
+
+    return true;
+}
+
 bool Server::start() {
     std::lock_guard<std::mutex> lock(lifecycleMutex_);
     if (started_.load(std::memory_order_acquire)) {
         return false;
     }
-    // Single-loop mode only for Issue 12 (multi-Sub-Loop reactor lands in Issue 13).
-    if (config_.ioThreads != 0) {
+    if (!validateConfig()) {
         return false;
     }
 
-    auto loop = std::make_unique<detail::EventLoop>(config_, requestHandler_);
+    sharedState_->resetForStart();
+
+    std::vector<std::unique_ptr<detail::EventLoop>> subLoops;
+    std::vector<detail::EventLoop*> subLoopPtrs;
+    subLoops.reserve(config_.ioThreads);
+    subLoopPtrs.reserve(config_.ioThreads);
+
+    for (std::size_t i = 0; i < config_.ioThreads; ++i) {
+        auto sub = std::make_unique<detail::EventLoop>(
+            detail::LoopRole::kSub, config_, requestHandler_, sharedState_);
+        std::uint16_t ignoredPort = 0;
+        if (!sub->init(ignoredPort)) {
+            return false;
+        }
+        subLoopPtrs.push_back(sub.get());
+        subLoops.push_back(std::move(sub));
+    }
+
+    auto mainLoop = std::make_unique<detail::EventLoop>(
+        detail::LoopRole::kMain, config_, requestHandler_, sharedState_, std::move(subLoopPtrs));
     std::uint16_t port = 0;
-    if (!loop->init(port)) {
+    if (!mainLoop->init(port)) {
         return false;
     }
 
-    mainLoop_ = std::move(loop);
+    subLoops_ = std::move(subLoops);
+    mainLoop_ = std::move(mainLoop);
     boundPort_.store(port, std::memory_order_release);
     stopRequested_.store(false, std::memory_order_release);
     started_.store(true, std::memory_order_release);
 
-    loopThread_ = std::thread([this]() { mainLoop_->run(); });
+    subThreads_.reserve(subLoops_.size());
+    for (auto& sub : subLoops_) {
+        detail::EventLoop* subPtr = sub.get();
+        subThreads_.emplace_back([subPtr]() { subPtr->run(); });
+    }
+    detail::EventLoop* mainPtr = mainLoop_.get();
+    mainThread_ = std::thread([mainPtr]() { mainPtr->run(); });
     return true;
 }
 
@@ -53,24 +107,27 @@ void Server::stop() noexcept {
 }
 
 void Server::wait() {
-    std::thread toJoin;
+    std::thread mainToJoin;
+    std::vector<std::thread> subsToJoin;
     {
         std::lock_guard<std::mutex> lock(lifecycleMutex_);
-        if (loopThread_.joinable()) {
-            toJoin = std::move(loopThread_);
+        if (mainThread_.joinable()) {
+            mainToJoin = std::move(mainThread_);
         }
+        subsToJoin = std::move(subThreads_);
     }
-    if (toJoin.joinable()) {
-        toJoin.join();
+    if (mainToJoin.joinable()) {
+        mainToJoin.join();
+    }
+    for (std::thread& t : subsToJoin) {
+        if (t.joinable()) {
+            t.join();
+        }
     }
 }
 
 std::size_t Server::activeConnections() const noexcept {
-    std::lock_guard<std::mutex> lock(lifecycleMutex_);
-    if (mainLoop_) {
-        return mainLoop_->activeConnections();
-    }
-    return 0;
+    return sharedState_->activeConnections.load(std::memory_order_acquire);
 }
 
 } // namespace httpserver

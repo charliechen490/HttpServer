@@ -3,9 +3,9 @@
 #include "httpserver/net/types.h"
 #include "net/connection.h"
 #include "net/epoll_poller.h"
+#include "net/shared_server_state.h"
 #include "net/unique_fd.h"
 
-#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -18,66 +18,92 @@
 
 namespace httpserver::detail {
 
-// Single-Loop Main Loop (ioThreads == 0). Owns listenFd, wakeupFd, the
-// ConnId -> shared_ptr<Connection> table, and the single multimap timer set.
+enum class LoopRole : std::uint8_t {
+    kMain,
+    kSub,
+};
+
+// One-Loop-Per-Thread epoll EventLoop.
+// - In multi-loop mode (ioThreads > 0), Main Loop owns listenFd and dispatches
+//   accepted connections via round-robin to Sub Loops using move-only PendingConnection.
+// - In single-loop mode (ioThreads == 0), Main Loop owns both listenFd and Connections.
 class EventLoop {
 public:
     using Clock = std::chrono::steady_clock;
     using Task = std::function<void()>;
 
-    EventLoop(ServerConfig config, RequestHandler requestHandler);
+    EventLoop(LoopRole role,
+              ServerConfig config,
+              RequestHandler requestHandler,
+              std::shared_ptr<SharedServerState> sharedState,
+              std::vector<EventLoop*> subLoops = {});
     ~EventLoop() = default;
 
     EventLoop(const EventLoop&) = delete;
     EventLoop& operator=(const EventLoop&) = delete;
 
-    // Initializes epoll, wakeup eventfd, and listening socket synchronously.
+    // Initializes epoll, wakeup eventfd, and (for Main Loop) listening socket synchronously.
     [[nodiscard]] bool init(std::uint16_t& outBoundPort);
 
     // Runs the event loop until graceful stop completes.
     void run();
 
-    // Thread-safe, idempotent, asynchronous graceful stop trigger.
+    // Thread-safe, idempotent, asynchronous graceful stop trigger (Main Loop).
     void requestStop() noexcept;
 
-    bool isDraining() const noexcept { return draining_; }
-    std::size_t activeConnections() const noexcept {
-        return activeConnections_.load(std::memory_order_acquire);
+    // Thread-safe cross-thread task and connection handoff (no atomic wakeup dedupe).
+    void postTask(Task task) noexcept;
+    void postIncomingConnection(PendingConnection&& pending) noexcept;
+
+    bool isDraining() const noexcept { return draining_ || sharedState_->isDraining(); }
+    Clock::time_point drainDeadline() const noexcept {
+        return draining_ ? drainDeadline_ : sharedState_->drainDeadline();
     }
 
     // Loop-thread-only helpers invoked by Connection.
     bool modifyPoller(int fd, ConnId id, std::uint32_t events) noexcept;
     void updateConnectionTimer(Connection& conn, Clock::time_point deadline);
+    void cancelConnectionTimer(Connection& conn) noexcept;
     void closeConnection(ConnId id);
 
 private:
     void handleAccept();
     void handleWakeup();
+    void adoptConnection(PendingConnection pending);
     void beginDrain();
+    void onDrainRequested();
     void processExpiredTimers(Clock::time_point now);
     void checkDrainProgress(Clock::time_point now);
     int computePollTimeoutMs(Clock::time_point now) const noexcept;
     void closeAllRemainingConnections();
     void teardownControlFds();
 
+    LoopRole role_;
     ServerConfig config_;
     RequestHandler requestHandler_;
+    std::shared_ptr<SharedServerState> sharedState_;
+    std::vector<EventLoop*> subLoops_;
 
     EpollPoller poller_;
     UniqueFd listenFd_;
     UniqueFd wakeupFd_;
 
-    // Plain non-atomic monotonic counter owned strictly by the Main Loop.
+    // Plain non-atomic counters owned strictly by the Main Loop thread.
     ConnId nextConnId_ = kFirstConnId;
+    std::size_t nextSubLoopIndex_ = 0;
+
     std::unordered_map<ConnId, std::shared_ptr<Connection>> connections_;
     Connection::TimerMap timers_;
-
-    std::atomic<std::size_t> activeConnections_{0};
 
     // Guarded strictly by pendingMutex_ for wakeup submission and teardown.
     std::mutex pendingMutex_;
     std::vector<Task> pendingTasks_;
+    std::vector<PendingConnection> pendingConnections_;
     bool acceptingTasks_ = false;
+
+    bool listenPaused_ = false;
+    bool hasAcceptBackoffTimer_ = false;
+    Clock::time_point acceptBackoffDeadline_{};
 
     bool draining_ = false;
     bool exitLoop_ = false;

@@ -49,6 +49,7 @@ gtest_discover_tests(httpserver_unit_tests
 set(HTTPSERVER_INTEGRATION_TEST_SOURCES
     integration/smoke_integration_test.cpp
     integration/single_loop_http_test.cpp
+    integration/multi_loop_reactor_test.cpp
 )
 
 add_executable(httpserver_integration_tests ${HTTPSERVER_INTEGRATION_TEST_SOURCES})
