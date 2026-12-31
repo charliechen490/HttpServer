@@ -1,6 +1,7 @@
 #include "net/socket_ops.h"
 
 #include <arpa/inet.h>
+#include <array>
 #include <cerrno>
 #include <cstring>
 #include <netinet/in.h>
@@ -8,6 +9,7 @@
 #include <sys/eventfd.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <type_traits>
 #include <unistd.h>
 
 namespace httpserver::detail::socket_ops {
@@ -107,18 +109,34 @@ ssize_t recvDiscard(int fd, void* buf, std::size_t len, int& outErrno) noexcept 
     return n;
 }
 
-bool checkNofileLimit(std::size_t maxConnections, std::size_t reservedFds) noexcept {
+bool checkNofileLimit(std::size_t maxConnections,
+                      std::size_t reservedFds,
+                      std::size_t* outSoftLimit,
+                      int* outErrno) noexcept {
+    if (outSoftLimit != nullptr) {
+        *outSoftLimit = 0;
+    }
+    if (outErrno != nullptr) {
+        *outErrno = 0;
+    }
     struct rlimit rl{};
     if (::getrlimit(RLIMIT_NOFILE, &rl) != 0) {
+        if (outErrno != nullptr) {
+            *outErrno = errno;
+        }
         return false;
     }
     if (rl.rlim_cur == RLIM_INFINITY) {
         return true;
     }
-    if (reservedFds >= static_cast<std::size_t>(rl.rlim_cur)) {
+    const std::size_t softLimit = static_cast<std::size_t>(rl.rlim_cur);
+    if (outSoftLimit != nullptr) {
+        *outSoftLimit = softLimit;
+    }
+    if (reservedFds >= softLimit) {
         return false;
     }
-    return maxConnections <= static_cast<std::size_t>(rl.rlim_cur) - reservedFds;
+    return maxConnections <= softLimit - reservedFds;
 }
 
 void shutdownWrite(int fd) noexcept {
@@ -169,6 +187,16 @@ void notifyEventFd(int fd) noexcept {
         }
         // EAGAIN means the counter is saturated and a wakeup is already pending.
         return;
+    }
+}
+
+std::string errnoToString(int err) {
+    std::array<char, 256> buf{};
+    auto rc = ::strerror_r(err, buf.data(), buf.size());
+    if constexpr (std::is_pointer_v<decltype(rc)>) {
+        return rc != nullptr ? std::string(rc) : ("errno " + std::to_string(err));
+    } else {
+        return rc == 0 ? std::string(buf.data()) : ("errno " + std::to_string(err));
     }
 }
 

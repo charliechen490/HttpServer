@@ -103,26 +103,37 @@ bool Server::use(MiddlewareFn fn) {
     return middlewareChain_.use(std::move(fn));
 }
 
-bool Server::validateConfig() const noexcept {
+bool Server::validateConfig(std::string* errorOut) const {
+    auto setError = [errorOut](std::string msg) {
+        if (errorOut != nullptr) {
+            *errorOut = std::move(msg);
+        }
+    };
+
     if (router_.hasWorkerPoolRoutes() && config_.workerThreads == 0) {
+        setError("worker pool routes require workerThreads > 0");
         return false;
     }
     if (config_.workerThreads > 0 && config_.maxOutstandingTasks == 0) {
+        setError("maxOutstandingTasks must be > 0 when workerThreads > 0");
         return false;
     }
     if (config_.workerTimeout.count() < 0) {
+        setError("workerTimeout must be >= 0");
         return false;
     }
 
     if (config_.maxConnections == 0 || config_.perRoundAcceptBudget == 0 ||
         config_.perRoundReadBudget == 0 || config_.perRoundWriteBudget == 0 ||
         config_.maxWriteBufferBytes == 0 || config_.acceptBackoff.count() <= 0) {
+        setError("connection/buffer limits, per-round budgets, and acceptBackoff must be positive");
         return false;
     }
 
     const HttpParserLimits& limits = config_.parserLimits;
     if (limits.maxRequestLineBytes == 0 || limits.maxHeaderCount == 0 ||
         limits.maxRequestLineBytes >= limits.maxHeaderBytes) {
+        setError("invalid parserLimits: require maxRequestLineBytes > 0, maxHeaderCount > 0, and maxRequestLineBytes < maxHeaderBytes");
         return false;
     }
 
@@ -132,10 +143,12 @@ bool Server::validateConfig() const noexcept {
         if (tls.certChainFile.empty() || tls.privateKeyFile.empty() ||
             tls.maxTlsInputBytes == 0 || tls.tlsWriteHeadroom == 0 ||
             tls.ciphertextPacingWaterMark == 0) {
+            setError("invalid tls config: cert/key paths and TLS buffer thresholds must be non-empty/positive");
             return false;
         }
         if (config_.maxWriteBufferBytes >
             std::numeric_limits<std::size_t>::max() - tls.tlsWriteHeadroom) {
+            setError("maxWriteBufferBytes + tlsWriteHeadroom overflows size_t");
             return false;
         }
         tlsHeaderReserve = kTlsRecordHeadroom;
@@ -145,29 +158,50 @@ bool Server::validateConfig() const noexcept {
         limits.maxHeaderBytes + tlsHeaderReserve > config_.readHighWaterMark ||
         config_.readLowWaterMark > config_.readHighWaterMark ||
         config_.readHighWaterMark > config_.maxAppInputBytes) {
+        setError("invalid read buffer watermarks: require maxHeaderBytes (+ TLS headroom) <= readHighWaterMark <= maxAppInputBytes and readLowWaterMark <= readHighWaterMark");
         return false;
     }
 
-    if (config_.sessionManager && !config_.sessionManager->validateConfig()) {
+    if (config_.sessionManager && !config_.sessionManager->validateConfig(errorOut)) {
         return false;
     }
 
-    if (!detail::socket_ops::checkNofileLimit(config_.maxConnections, config_.reservedFds)) {
+    std::size_t softLimit = 0;
+    int nofileErr = 0;
+    if (!detail::socket_ops::checkNofileLimit(
+            config_.maxConnections, config_.reservedFds, &softLimit, &nofileErr)) {
+        if (nofileErr != 0) {
+            setError("failed to query RLIMIT_NOFILE: " +
+                     detail::socket_ops::errnoToString(nofileErr));
+        } else if (config_.maxConnections <=
+                   std::numeric_limits<std::size_t>::max() - config_.reservedFds) {
+            const std::size_t required = config_.maxConnections + config_.reservedFds;
+            setError("RLIMIT_NOFILE soft limit (" + std::to_string(softLimit) +
+                     ") is too low for maxConnections (" + std::to_string(config_.maxConnections) +
+                     ") + reservedFds (" + std::to_string(config_.reservedFds) +
+                     "); need >= " + std::to_string(required) +
+                     " (try: ulimit -n " + std::to_string(required) + ")");
+        } else {
+            setError("maxConnections + reservedFds overflows size_t");
+        }
         return false;
     }
 
     return true;
 }
 
-bool Server::start() {
+bool Server::start(std::string* errorOut) {
     std::lock_guard<std::mutex> lock(lifecycleMutex_);
     if (started_.load(std::memory_order_acquire)) {
+        if (errorOut != nullptr) {
+            *errorOut = "server is already started";
+        }
         return false;
     }
-    if (!validateConfig()) {
+    if (!validateConfig(errorOut)) {
         return false;
     }
-    if (!middlewareChain_.validate()) {
+    if (!middlewareChain_.validate(errorOut)) {
         return false;
     }
 
@@ -176,6 +210,10 @@ bool Server::start() {
         std::string tlsError;
         tlsContext = TlsContext::create(*config_.tls, &tlsError);
         if (!tlsContext) {
+            if (errorOut != nullptr) {
+                *errorOut = tlsError.empty() ? "failed to initialize TLS context"
+                                             : "failed to initialize TLS context: " + tlsError;
+            }
             return false;
         }
     }
@@ -204,7 +242,7 @@ bool Server::start() {
             tlsContext,
             workerPool.get());
         std::uint16_t ignoredPort = 0;
-        if (!sub->init(ignoredPort)) {
+        if (!sub->init(ignoredPort, errorOut)) {
             return false;
         }
         subLoopPtrs.push_back(sub.get());
@@ -222,16 +260,16 @@ bool Server::start() {
         workerPool.get(),
         std::move(subLoopPtrs));
     std::uint16_t port = 0;
-    if (!mainLoop->init(port)) {
+    if (!mainLoop->init(port, errorOut)) {
         return false;
     }
 
     // Freeze global middleware chain and routing trie before spawning any I/O or worker
     // threads so thread creation establishes a happens-before barrier for lock-free reads.
-    if (!middlewareChain_.freeze()) {
+    if (!middlewareChain_.freeze(errorOut)) {
         return false;
     }
-    if (!router_.freeze(config_.workerThreads)) {
+    if (!router_.freeze(config_.workerThreads, errorOut)) {
         return false;
     }
 

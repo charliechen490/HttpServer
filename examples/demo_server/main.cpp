@@ -785,8 +785,12 @@ int main(int argc, char* argv[]) {
             exitCode = 2;
         }
 
-        if (exitCode == 0 && !server.start()) {
-            std::cerr << "Error: failed to start server\n";
+        if (exitCode == 0 && !server.start(&error)) {
+            std::cerr << "Error: failed to start server";
+            if (!error.empty()) {
+                std::cerr << ": " << error;
+            }
+            std::cerr << '\n';
             exitCode = 1;
         }
 

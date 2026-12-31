@@ -172,19 +172,28 @@ EventLoop::EventLoop(LoopRole role,
       subLoops_(std::move(subLoops)),
       workersJoined_(workerPool_ == nullptr) {}
 
-bool EventLoop::init(std::uint16_t& outBoundPort) {
+bool EventLoop::init(std::uint16_t& outBoundPort, std::string* errorOut) {
+    auto setError = [errorOut](std::string msg) {
+        if (errorOut != nullptr) {
+            *errorOut = std::move(msg);
+        }
+    };
+
     outBoundPort = 0;
     if (!poller_.valid() || !sharedState_) {
+        setError("failed to initialize epoll instance");
         return false;
     }
 
     int err = 0;
     wakeupFd_ = socket_ops::createEventFd(err);
     if (!wakeupFd_) {
+        setError("failed to create wakeup eventfd: " + socket_ops::errnoToString(err));
         return false;
     }
     if (!poller_.add(wakeupFd_.get(), kWakeupFdSentinelId, kEventRead)) {
         wakeupFd_.reset();
+        setError("failed to register wakeup eventfd with epoll");
         return false;
     }
 
@@ -195,12 +204,15 @@ bool EventLoop::init(std::uint16_t& outBoundPort) {
         if (!listenFd_) {
             (void)poller_.remove(wakeupFd_.get());
             wakeupFd_.reset();
+            setError("failed to bind listen socket on " + config_.host + ":" +
+                     std::to_string(config_.port) + ": " + socket_ops::errnoToString(err));
             return false;
         }
         if (!poller_.add(listenFd_.get(), kListenFdSentinelId, kEventRead)) {
             listenFd_.reset();
             (void)poller_.remove(wakeupFd_.get());
             wakeupFd_.reset();
+            setError("failed to register listen socket with epoll");
             return false;
         }
         outBoundPort = boundPort;

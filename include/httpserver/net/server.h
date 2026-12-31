@@ -74,7 +74,7 @@ public:
 
     // Freezes router & middleware chain, validates config invariants, and binds synchronously
     // so boundPort() is immediately valid upon returning true.
-    [[nodiscard]] bool start();
+    [[nodiscard]] bool start(std::string* errorOut = nullptr);
 
     // Thread-safe, idempotent, asynchronous graceful stop.
     void stop() noexcept;
@@ -87,7 +87,7 @@ public:
     MetricsSnapshot metricsSnapshot() const noexcept;
 
 private:
-    bool validateConfig() const noexcept;
+    bool validateConfig(std::string* errorOut = nullptr) const;
 
     ServerConfig config_;
     Router router_;

@@ -18,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -52,7 +53,7 @@ public:
     EventLoop& operator=(const EventLoop&) = delete;
 
     // Initializes epoll, wakeup eventfd, and (for Main Loop) listening socket synchronously.
-    [[nodiscard]] bool init(std::uint16_t& outBoundPort);
+    [[nodiscard]] bool init(std::uint16_t& outBoundPort, std::string* errorOut = nullptr);
 
     // Runs the event loop until graceful stop completes.
     void run();

@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <string_view>
 
 namespace httpserver::detail::socket_ops {
@@ -21,7 +22,10 @@ ssize_t sendNoSignal(int fd, const void* data, std::size_t len, int& outErrno);
 
 ssize_t recvDiscard(int fd, void* buf, std::size_t len, int& outErrno) noexcept;
 
-bool checkNofileLimit(std::size_t maxConnections, std::size_t reservedFds) noexcept;
+bool checkNofileLimit(std::size_t maxConnections,
+                      std::size_t reservedFds,
+                      std::size_t* outSoftLimit = nullptr,
+                      int* outErrno = nullptr) noexcept;
 
 void shutdownWrite(int fd) noexcept;
 
@@ -30,5 +34,7 @@ int getSocketError(int fd) noexcept;
 UniqueFd createEventFd(int& outErrno);
 void drainEventFd(int fd) noexcept;
 void notifyEventFd(int fd) noexcept;
+
+std::string errnoToString(int err);
 
 } // namespace httpserver::detail::socket_ops

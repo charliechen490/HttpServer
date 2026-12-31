@@ -174,7 +174,9 @@ TEST(MultiLoopReactorTest, FailsFastOnNofileAndThresholdInvariants) {
         cfg.maxConnections = static_cast<std::size_t>(rl.rlim_cur);
         cfg.reservedFds = 64;
         httpserver::Server server(cfg);
-        EXPECT_FALSE(server.start());
+        std::string err;
+        EXPECT_FALSE(server.start(&err));
+        EXPECT_NE(err.find("RLIMIT_NOFILE"), std::string::npos);
     }
 
     {
@@ -182,7 +184,9 @@ TEST(MultiLoopReactorTest, FailsFastOnNofileAndThresholdInvariants) {
         cfg.parserLimits.maxRequestLineBytes = 8192;
         cfg.parserLimits.maxHeaderBytes = 8192;
         httpserver::Server server(cfg);
-        EXPECT_FALSE(server.start());
+        std::string err;
+        EXPECT_FALSE(server.start(&err));
+        EXPECT_FALSE(err.empty());
     }
 
     {
@@ -190,7 +194,9 @@ TEST(MultiLoopReactorTest, FailsFastOnNofileAndThresholdInvariants) {
         cfg.parserLimits.maxHeaderBytes = 65536;
         cfg.readHighWaterMark = 32768;
         httpserver::Server server(cfg);
-        EXPECT_FALSE(server.start());
+        std::string err;
+        EXPECT_FALSE(server.start(&err));
+        EXPECT_FALSE(err.empty());
     }
 
     {
@@ -198,7 +204,9 @@ TEST(MultiLoopReactorTest, FailsFastOnNofileAndThresholdInvariants) {
         cfg.readHighWaterMark = 256 * 1024;
         cfg.readLowWaterMark = 256 * 1024 + 1;
         httpserver::Server server(cfg);
-        EXPECT_FALSE(server.start());
+        std::string err;
+        EXPECT_FALSE(server.start(&err));
+        EXPECT_FALSE(err.empty());
     }
 
     {
@@ -206,14 +214,18 @@ TEST(MultiLoopReactorTest, FailsFastOnNofileAndThresholdInvariants) {
         cfg.readHighWaterMark = 256 * 1024;
         cfg.maxAppInputBytes = 128 * 1024;
         httpserver::Server server(cfg);
-        EXPECT_FALSE(server.start());
+        std::string err;
+        EXPECT_FALSE(server.start(&err));
+        EXPECT_FALSE(err.empty());
     }
 
     {
         httpserver::ServerConfig cfg = makeMultiLoopConfig(1);
         cfg.acceptBackoff = std::chrono::milliseconds(0);
         httpserver::Server server(cfg);
-        EXPECT_FALSE(server.start());
+        std::string err;
+        EXPECT_FALSE(server.start(&err));
+        EXPECT_FALSE(err.empty());
     }
 }
 
