@@ -431,6 +431,38 @@ TEST(HttpsTlsTest, Tls13EndToEndKeepAliveHalfCloseAndMultiLoopDrain) {
     EXPECT_EQ(server.activeConnections(), 0U);
 }
 
+TEST(HttpsTlsTest, ServerStopSendsCloseNotifyToIdleKeepAliveClient) {
+    TempTlsCertFiles certs;
+    ASSERT_TRUE(certs.valid());
+
+    ServerConfig cfg = makeTlsServerConfig(certs, TlsVersion::kTls1_3, 2);
+    cfg.drainTimeout = std::chrono::seconds(3);
+    cfg.shutdownTimeout = std::chrono::seconds(5);
+    Server server(cfg);
+    registerHttpsTestRoutes(server);
+    ASSERT_TRUE(server.start());
+
+    TlsClientSocket client(server.boundPort(), TLS1_3_VERSION, TLS1_3_VERSION);
+    ASSERT_TRUE(client.valid());
+    ASSERT_TRUE(client.connectTls());
+    ASSERT_TRUE(client.sendAll("GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+    std::string carry;
+    RawHttpResponse resp;
+    ASSERT_TRUE(client.readHttpResponse(carry, true, resp));
+    EXPECT_EQ(resp.body, "pong");
+    EXPECT_EQ(server.activeConnections(), 1U);
+
+    const auto start = Clock::now();
+    server.stop();
+    ASSERT_TRUE(client.waitForCloseNotify()) << ERR_reason_error_string(ERR_peek_last_error());
+    ASSERT_EQ(client.shutdown(), 1);
+    ASSERT_EQ(::shutdown(client.fd(), SHUT_WR), 0);
+    server.wait();
+
+    EXPECT_LT(Clock::now() - start, cfg.drainTimeout);
+    EXPECT_EQ(server.activeConnections(), 0U);
+}
+
 TEST(HttpsTlsTest, EnforcesHandshakeTimeoutWriteStallTimeoutAndUnexpectedEof) {
     TempTlsCertFiles certs;
     ASSERT_TRUE(certs.valid());

@@ -110,6 +110,7 @@ private:
     void advanceLocalInbound();
     void onPeerClose(bool isTcpEof);
     void sendErrorAndClose(HttpStatus status, HttpMethod requestMethod = HttpMethod::kGet);
+    void closeIdleConnection();
     void beginGracefulClose();
     void enterClosingAfterOutputDrained();
     void anchorCloseDeadline(Clock::time_point now) noexcept;

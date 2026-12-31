@@ -129,6 +129,10 @@ public:
                 conn->handleContinuation();
                 ASSERT_FALSE(conn->isClosed());
             }
+            if ((host->interestEvents() & kEventWrite) != 0) {
+                conn->handleEvent(kEventWrite);
+                ASSERT_FALSE(conn->isClosed());
+            }
             const std::string s2c = host->takeOutbound();
             if (!s2c.empty()) {
                 client.feedWire(s2c);
@@ -1851,6 +1855,128 @@ TEST(ConnectionUnitTest, Tls12PassiveCloseNotifyCancelsInFlightWorkerAndForbidsW
     h.conn->onWorkerResult(std::move(res));
     EXPECT_TRUE(h.host->outboundView().empty());
 }
+
+class TlsIdleConnectionTest : public testing::TestWithParam<int> {
+protected:
+    void startAndHandshake(int maxRounds = 16) {
+        ASSERT_NO_FATAL_FAILURE(harness.init(sharedTestCerts()));
+        harness.conn->start();
+        ASSERT_TRUE(client.valid());
+        harness.completeHandshake(client, maxRounds);
+    }
+
+    void expectBidirectionalClose() {
+        ASSERT_FALSE(harness.conn->isClosed());
+        EXPECT_TRUE(harness.host->writeShutdown());
+        client.feedWire(harness.host->takeOutbound());
+        EXPECT_TRUE(client.readPlaintext().empty());
+        ASSERT_TRUE(client.receivedCloseNotify());
+        ASSERT_EQ(client.shutdown(), 1);
+        const std::string peerAlert = client.drainWire();
+        ASSERT_FALSE(peerAlert.empty());
+        harness.host->pushInbound(peerAlert);
+        harness.host->pushInboundEof();
+        harness.conn->handleEvent(kEventRead | kEventRdHup);
+        EXPECT_TRUE(harness.conn->isClosed());
+        EXPECT_TRUE(harness.host->wireClosed());
+    }
+
+    TlsConnectionHarness harness;
+    MemoryBioTlsClient client{GetParam(), GetParam()};
+};
+
+TEST_P(TlsIdleConnectionTest, IdleTimeoutSendsCloseNotifyBeforeClosing) {
+    harness.config.idleTimeout = std::chrono::milliseconds(200);
+    ASSERT_NO_FATAL_FAILURE(startAndHandshake());
+
+    harness.host->advance(harness.config.idleTimeout);
+    fireDueTimer(*harness.host, *harness.conn);
+
+    EXPECT_EQ(harness.metrics.idleTimeouts.load(), 1U);
+    expectBidirectionalClose();
+}
+
+TEST_P(TlsIdleConnectionTest, ServerDrainSendsCloseNotifyBeforeClosing) {
+    ASSERT_NO_FATAL_FAILURE(startAndHandshake());
+
+    const auto deadline = harness.host->now() + std::chrono::seconds(1);
+    harness.host->beginDrain(deadline);
+    harness.conn->onServerDrain(deadline);
+
+    expectBidirectionalClose();
+}
+
+TEST_P(TlsIdleConnectionTest, CloseNotifyResumesAfterBlockedAndBudgetLimitedWrites) {
+    harness.config.idleTimeout = std::chrono::milliseconds(200);
+    harness.config.perRoundWriteBudget = 16;
+    ASSERT_NO_FATAL_FAILURE(startAndHandshake(256));
+
+    harness.host->setBlockWrites(true);
+    harness.host->advance(harness.config.idleTimeout);
+    fireDueTimer(*harness.host, *harness.conn);
+
+    ASSERT_NE(harness.host->interestEvents() & kEventWrite, 0U);
+    harness.conn->handleEvent(kEventWrite);
+    EXPECT_TRUE(harness.host->outboundView().empty());
+    EXPECT_FALSE(harness.host->writeShutdown());
+    ASSERT_FALSE(harness.conn->isClosed());
+    ASSERT_NE(harness.host->interestEvents() & kEventWrite, 0U);
+
+    harness.host->setBlockWrites(false);
+    harness.host->setMaxBytesPerWriteCall(3);
+    harness.conn->handleEvent(kEventWrite);
+    EXPECT_EQ(harness.host->outboundView().size(), harness.config.perRoundWriteBudget);
+    EXPECT_FALSE(harness.host->writeShutdown());
+
+    for (int round = 0; round < 8 && !harness.host->writeShutdown(); ++round) {
+        ASSERT_NE(harness.host->interestEvents() & kEventWrite, 0U);
+        harness.conn->handleEvent(kEventWrite);
+    }
+    EXPECT_EQ(harness.host->interestEvents() & kEventWrite, 0U);
+    expectBidirectionalClose();
+}
+
+TEST_P(TlsIdleConnectionTest, ShutdownTimeoutClosesIdleConnectionWhenPeerRemainsSilent) {
+    harness.config.idleTimeout = std::chrono::milliseconds(200);
+    harness.config.shutdownTimeout = std::chrono::milliseconds(300);
+    ASSERT_NO_FATAL_FAILURE(startAndHandshake());
+
+    harness.host->advance(harness.config.idleTimeout);
+    fireDueTimer(*harness.host, *harness.conn);
+    ASSERT_TRUE(harness.host->writeShutdown());
+    EXPECT_FALSE(harness.conn->isClosed());
+
+    const auto deadline = harness.host->now() + harness.config.shutdownTimeout;
+    EXPECT_EQ(harness.host->activeTimer(), deadline);
+    harness.host->setNow(deadline);
+    fireDueTimer(*harness.host, *harness.conn);
+    EXPECT_TRUE(harness.conn->isClosed());
+    EXPECT_TRUE(harness.host->wireClosed());
+}
+
+TEST_P(TlsIdleConnectionTest, DrainDeadlineClosesIdleConnectionWhenPeerRemainsSilent) {
+    harness.config.shutdownTimeout = std::chrono::seconds(5);
+    ASSERT_NO_FATAL_FAILURE(startAndHandshake());
+
+    const auto deadline = harness.host->now() + std::chrono::seconds(1);
+    harness.host->beginDrain(deadline);
+    harness.conn->onServerDrain(deadline);
+    ASSERT_TRUE(harness.host->writeShutdown());
+    EXPECT_FALSE(harness.conn->isClosed());
+
+    EXPECT_EQ(harness.host->activeTimer(), deadline);
+    harness.host->setNow(deadline);
+    fireDueTimer(*harness.host, *harness.conn);
+    EXPECT_TRUE(harness.conn->isClosed());
+    EXPECT_TRUE(harness.host->wireClosed());
+}
+
+INSTANTIATE_TEST_SUITE_P(TlsVersions,
+                         TlsIdleConnectionTest,
+                         testing::Values(TLS1_2_VERSION, TLS1_3_VERSION),
+                         [](const testing::TestParamInfo<int>& info) {
+                             return info.param == TLS1_2_VERSION ? "Tls12" : "Tls13";
+                         });
 
 TEST(ConnectionUnitTest, TlsActiveCloseDiscardsViaWireInputUntilCloseNotifyThenZeroCopy) {
     TlsConnectionHarness h(ServerConfig{}, TlsVersion::kTls1_3);

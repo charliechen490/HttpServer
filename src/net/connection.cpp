@@ -908,6 +908,15 @@ void Connection::anchorCloseDeadline(Clock::time_point now) noexcept {
     tightenDeadline(closeDeadline_, deadline);
 }
 
+void Connection::closeIdleConnection() {
+    const TransportStep step = transport_->state();
+    if (step.phase == TransportPhase::kOpen && step.needsClosingWireDiscard) {
+        beginGracefulClose();
+    } else {
+        closeNow();
+    }
+}
+
 void Connection::beginGracefulClose() {
     if (closed_ || state_ != State::kOpen) {
         return;
@@ -1066,7 +1075,7 @@ void Connection::onTimerExpired(Clock::time_point now) {
     }
     if (idleDeadline_ && now >= *idleDeadline_) {
         loopMetrics_.idleTimeouts.inc();
-        closeNow();
+        closeIdleConnection();
         return;
     }
     syncTimer();
@@ -1100,7 +1109,7 @@ void Connection::onServerDrain(Clock::time_point drainDeadline) {
                !wireInputBuffer_.empty()) {
         beginGracefulClose();
     } else {
-        closeNow();
+        closeIdleConnection();
     }
 }
 
