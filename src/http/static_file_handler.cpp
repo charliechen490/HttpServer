@@ -1,7 +1,7 @@
 #include "httpserver/http/static_file_handler.h"
 
 #include "http/ascii_utils.h"
-#include "httpserver/http/url_codec.h"
+#include "http/url_codec_internal.h"
 #include "httpserver/log/async_logger.h"
 
 #include <algorithm>
@@ -123,45 +123,31 @@ bool isUniformNotFoundErrno(int err) noexcept {
 
 enum class StaticPathType { kLiteral, kWildcardUrl };
 
-std::optional<std::string> decodeWildcardPath(std::string_view rawPath) {
-    // Raw slashes delimit segments. Reject escapes that could introduce new
-    // separators and decode the remaining escapes exactly once.
-    for (std::size_t i = 0; i < rawPath.size(); ++i) {
-        const char ch = rawPath[i];
-        if (ch == '\0' || ch == '\\') {
-            return std::nullopt;
-        }
-        if (ch == '%') {
-            if (i + 2 >= rawPath.size()) {
-                return std::nullopt;
-            }
-            const int hi = detail::hexDigitValue(rawPath[i + 1]);
-            const int lo = detail::hexDigitValue(rawPath[i + 2]);
-            if (hi < 0 || lo < 0) {
-                return std::nullopt;
-            }
-            const unsigned int byte = static_cast<unsigned int>((hi << 4) | lo);
-            if (byte == 0U || byte == '/' || byte == '\\') {
-                return std::nullopt;
-            }
-            i += 2;
-        }
-    }
-    return decodePathPercent(rawPath);
-}
-
-bool splitStaticPath(std::string_view path, std::vector<std::string>& segmentsOut) {
+bool splitStaticPath(std::string_view path,
+                     StaticPathType pathType,
+                     std::vector<std::string>& segmentsOut) {
     while (true) {
+        // Split the raw path first so a decoded slash can never become a separator.
         const std::size_t slash = path.find('/');
-        const std::string_view seg = path.substr(0, slash);
-        if (seg.empty() || seg == "." || seg == "..") {
+        std::string_view segment = path.substr(0, slash);
+        std::optional<std::string> decoded;
+        if (pathType == StaticPathType::kWildcardUrl) {
+            decoded = detail::decodePathSegment(segment);
+            if (!decoded) {
+                return false;
+            }
+            segment = *decoded;
+        }
+        if (segment.empty() || segment == "." || segment == ".." ||
+            segment.find('\\') != std::string_view::npos ||
+            segment.find('\0') != std::string_view::npos) {
             return false;
         }
-        if (seg.find('\0') != std::string_view::npos ||
-            seg.find('\\') != std::string_view::npos) {
-            return false;
+        if (decoded) {
+            segmentsOut.push_back(std::move(*decoded));
+        } else {
+            segmentsOut.emplace_back(segment);
         }
-        segmentsOut.emplace_back(seg);
         if (slash == std::string_view::npos) {
             return true;
         }
@@ -258,19 +244,8 @@ struct StaticFileHandler::Impl {
             return;
         }
 
-        std::string_view path = rawPath;
-        std::optional<std::string> decodedPath;
-        if (pathType == StaticPathType::kWildcardUrl) {
-            decodedPath = decodeWildcardPath(rawPath);
-            if (!decodedPath.has_value()) {
-                writeErrorResponse(ctx.response, HttpStatus::kBadRequest, "400 Bad Request\n");
-                return;
-            }
-            path = *decodedPath;
-        }
-
         std::vector<std::string> segments;
-        if (!splitStaticPath(path, segments)) {
+        if (!splitStaticPath(rawPath, pathType, segments)) {
             writeErrorResponse(ctx.response, HttpStatus::kBadRequest, "400 Bad Request\n");
             return;
         }

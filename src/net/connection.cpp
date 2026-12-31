@@ -70,6 +70,10 @@ void Connection::handleEvent(std::uint32_t events) {
     if (closed_) {
         return;
     }
+    if (isCloseOrDrainExpired(host_->now())) {
+        closeNow();
+        return;
+    }
 
     roundWriteBudgetRemaining_ = perRoundWriteBudget_;
 
@@ -118,6 +122,10 @@ void Connection::handleContinuation() {
     inboundContinuationPending_ = false;
     continuationScheduled_ = false;
     if (closed_) {
+        return;
+    }
+    if (isCloseOrDrainExpired(host_->now())) {
+        closeNow();
         return;
     }
     roundWriteBudgetRemaining_ = perRoundWriteBudget_;
@@ -301,6 +309,10 @@ bool Connection::finalizeAndSendResponse(HttpResponse& response,
                                          bool requestKeepAlive,
                                          bool peerClosed) {
     const bool draining = host_->isDraining();
+    if (draining && host_->now() >= host_->drainDeadline()) {
+        closeNow();
+        return true;
+    }
     if (peerClosed || draining) {
         response.setCloseConnection(true);
     }

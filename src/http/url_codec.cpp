@@ -1,6 +1,7 @@
 #include "httpserver/http/url_codec.h"
 
 #include "http/ascii_utils.h"
+#include "http/url_codec_internal.h"
 
 namespace httpserver {
 
@@ -52,16 +53,17 @@ QueryParamList parseQueryString(std::string_view rawQuery) {
     return params;
 }
 
-std::optional<std::string> decodePathPercent(std::string_view encoded) {
+namespace {
+
+enum class PathDecode { kPath, kSegment };
+
+std::optional<std::string> decodePath(std::string_view encoded, PathDecode mode) {
     std::string out;
     out.reserve(encoded.size());
     for (std::size_t i = 0; i < encoded.size(); ++i) {
-        const char ch = encoded[i];
-        if (ch == '\0') {
-            return std::nullopt;
-        }
+        char ch = encoded[i];
         if (ch == '%') {
-            if (i + 2 >= encoded.size()) {
+            if (encoded.size() - i < 3) {
                 return std::nullopt;
             }
             const int hi = detail::hexDigitValue(encoded[i + 1]);
@@ -69,17 +71,25 @@ std::optional<std::string> decodePathPercent(std::string_view encoded) {
             if (hi < 0 || lo < 0) {
                 return std::nullopt;
             }
-            const unsigned int decoded = static_cast<unsigned int>((hi << 4) | lo);
-            if (decoded == 0U) {
-                return std::nullopt;
-            }
-            out.push_back(static_cast<char>(decoded));
+            ch = static_cast<char>((hi << 4) | lo);
             i += 2;
-            continue;
+        }
+        if (ch == '\0' || (mode == PathDecode::kSegment && (ch == '/' || ch == '\\'))) {
+            return std::nullopt;
         }
         out.push_back(ch);
     }
     return out;
+}
+
+} // namespace
+
+std::optional<std::string> decodePathPercent(std::string_view encoded) {
+    return decodePath(encoded, PathDecode::kPath);
+}
+
+std::optional<std::string> detail::decodePathSegment(std::string_view encoded) {
+    return decodePath(encoded, PathDecode::kSegment);
 }
 
 } // namespace httpserver

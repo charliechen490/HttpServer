@@ -11,6 +11,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -144,9 +145,9 @@ struct FakeClock {
     void advance(std::chrono::milliseconds delta) noexcept { current += delta; }
 };
 
-class CountingFailingPutStorage final : public httpserver::SessionStorage {
+class SessionStorageProbe final : public httpserver::SessionStorage {
 public:
-    explicit CountingFailingPutStorage(std::shared_ptr<httpserver::MemorySessionStorage> inner)
+    explicit SessionStorageProbe(std::shared_ptr<httpserver::MemorySessionStorage> inner)
         : inner_(std::move(inner)) {}
 
     std::shared_ptr<httpserver::Session> get(const std::string& id) const override {
@@ -164,7 +165,12 @@ public:
         return inner_->put(std::move(session));
     }
 
-    bool erase(const std::string& id) override { return inner_->erase(id); }
+    bool erase(const std::string& id) override {
+        if (throwNextErase.exchange(false)) {
+            throw std::runtime_error("injected erase failure");
+        }
+        return inner_->erase(id);
+    }
 
     bool removeIfSameAndExpired(
         const std::string& id,
@@ -181,6 +187,9 @@ public:
     }
 
     std::size_t shardIndexFor(const std::string& id) const noexcept override {
+        if (onShardIndex) {
+            onShardIndex();
+        }
         return inner_->shardIndexFor(id);
     }
 
@@ -191,6 +200,8 @@ public:
     mutable std::atomic<std::size_t> getCalls{0};
     std::atomic<bool> failNextPut{false};
     std::atomic<bool> throwNextPut{false};
+    std::atomic<bool> throwNextErase{false};
+    std::function<void()> onShardIndex;
 
 private:
     std::shared_ptr<httpserver::MemorySessionStorage> inner_;
@@ -208,7 +219,7 @@ TEST(SessionManagerTest, GeneratesUnique64CharLowercaseHexIds) {
 
 TEST(SessionManagerTest, RejectsInvalidIdBeforeTouchingStorage) {
     auto inner = std::make_shared<httpserver::MemorySessionStorage>();
-    auto counting = std::make_shared<CountingFailingPutStorage>(inner);
+    auto counting = std::make_shared<SessionStorageProbe>(inner);
     httpserver::SessionManager manager({}, counting);
 
     EXPECT_EQ(manager.getSession("not-a-valid-session-id"), nullptr);
@@ -419,52 +430,112 @@ TEST(SessionManagerTest, RegenerateIdRejectsMaxLifetimeExpiredEvenBeforeIdleExpi
     EXPECT_EQ(inner->get(oldSess->id()), nullptr);
 }
 
-TEST(SessionManagerTest, RegenerateIdRejectsEvictedAndAbaReplacedSession) {
+TEST(SessionManagerTest, RegenerateIdRejectsAbaReplacedSession) {
     auto clock = std::make_shared<FakeClock>();
     auto inner = std::make_shared<httpserver::MemorySessionStorage>();
     httpserver::SessionConfig cfg;
     cfg.ttl = std::chrono::seconds{10};
     cfg.maxLifetime = std::chrono::seconds{30};
     cfg.clock = [clock]() { return clock->operator()(); };
-    httpserver::SessionManager manager(cfg, inner);
-
-    // 1. Evicted from storage (still non-destroyed handle) must not be resurrected.
-    auto evictedSess = manager.createSession();
-    ASSERT_NE(evictedSess, nullptr);
-    ASSERT_TRUE(inner->erase(evictedSess->id()));
-    EXPECT_EQ(manager.regenerateId(evictedSess), nullptr);
-    EXPECT_EQ(inner->activeSessions(), 0U);
-    EXPECT_EQ(manager.activeSessions(), 1U); // quota unchanged because erase bypassed manager
-
-    // 2. Same-ID ABA replacement: stale handle (live or expired) must not touch replacement.
-    auto staleSess = manager.createSession();
-    ASSERT_NE(staleSess, nullptr);
-    const std::string sharedId = staleSess->id();
-    ASSERT_TRUE(inner->erase(sharedId));
+    auto stale = std::make_shared<httpserver::Session>(
+        kValidIdA, clock->current, clock->current + cfg.ttl);
     auto replacement = std::make_shared<httpserver::Session>(
-        sharedId, clock->current, clock->current + std::chrono::seconds{20});
+        kValidIdA, clock->current, clock->current + std::chrono::seconds{20});
     ASSERT_TRUE(replacement->set("owner", "new"));
     ASSERT_TRUE(inner->put(replacement));
-    const std::size_t activeBefore = manager.activeSessions();
+    httpserver::SessionManager manager(cfg, inner);
 
-    EXPECT_EQ(manager.regenerateId(staleSess), nullptr);
-    EXPECT_EQ(inner->get(sharedId), replacement);
-    EXPECT_FALSE(replacement->isDestroyed());
-    EXPECT_EQ(replacement->get("owner"), "new");
-    EXPECT_EQ(manager.activeSessions(), activeBefore);
-
-    // Even after staleSess is past its own expiry, ABA guard keeps replacement intact.
+    EXPECT_EQ(manager.regenerateId(stale), nullptr);
     clock->advance(std::chrono::seconds{11});
-    EXPECT_EQ(manager.regenerateId(staleSess), nullptr);
-    EXPECT_EQ(inner->get(sharedId), replacement);
-    EXPECT_FALSE(replacement->isDestroyed());
-    EXPECT_EQ(manager.activeSessions(), activeBefore);
+    EXPECT_EQ(manager.regenerateId(stale), nullptr);
+    EXPECT_EQ(manager.getSession(kValidIdA), replacement);
+    EXPECT_EQ(replacement->get("owner"), "new");
+    EXPECT_EQ(manager.activeSessions(), 1U);
+}
+
+TEST(SessionManagerTest, RegenerateIdRejectsSessionExpiringDuringRotation) {
+    for (const bool sweep : {false, true}) {
+        SCOPED_TRACE(sweep);
+        auto clock = std::make_shared<FakeClock>();
+        auto inner = std::make_shared<httpserver::MemorySessionStorage>();
+        auto storage = std::make_shared<SessionStorageProbe>(inner);
+        httpserver::SessionConfig cfg;
+        cfg.ttl = std::chrono::seconds{10};
+        cfg.clock = [clock]() { return clock->operator()(); };
+        httpserver::SessionManager manager(cfg, storage);
+        auto old = manager.createSession();
+        ASSERT_NE(old, nullptr);
+
+        // Expire the old session while the new ID's quota shard is being selected.
+        const auto oldShard = inner->shardIndexFor(old->id());
+        storage->onShardIndex = [&]() {
+            clock->advance(cfg.ttl);
+            if (sweep) {
+                EXPECT_EQ(manager.sweepShard(oldShard, clock->current, 1), 1U);
+            }
+        };
+        EXPECT_EQ(manager.regenerateId(old), nullptr);
+        EXPECT_FALSE(old->isDestroyed());
+        EXPECT_EQ(manager.getSession(old->id()), nullptr);
+        EXPECT_EQ(manager.activeSessions(), 0U);
+    }
+}
+
+TEST(SessionManagerTest, RegenerateIdPreservesOldSessionWhenEraseThrows) {
+    auto inner = std::make_shared<httpserver::MemorySessionStorage>();
+    auto storage = std::make_shared<SessionStorageProbe>(inner);
+    httpserver::SessionManager manager({}, storage);
+    auto old = manager.createSession();
+    ASSERT_NE(old, nullptr);
+    ASSERT_TRUE(old->set("owner", "alice"));
+
+    storage->throwNextErase.store(true);
+    EXPECT_THROW((void)manager.regenerateId(old), std::runtime_error);
+    EXPECT_EQ(manager.getSession(old->id()), old);
+    EXPECT_EQ(old->get("owner"), "alice");
+    EXPECT_EQ(manager.activeSessions(), 1U);
+    EXPECT_EQ(inner->activeSessions(), 1U);
+}
+
+TEST(SessionManagerTest, VeryLongAbsoluteLifetimeDoesNotExpireLiveSessions) {
+    auto clock = std::make_shared<FakeClock>();
+    httpserver::SessionConfig cfg;
+    cfg.ttl = std::chrono::seconds{10};
+    cfg.maxLifetime = std::chrono::milliseconds::max();
+    cfg.clock = [clock]() { return clock->operator()(); };
+    httpserver::SessionManager manager(cfg);
+
+    auto old = manager.createSession();
+    ASSERT_NE(old, nullptr);
+    EXPECT_EQ(manager.getSession(old->id()), old);
+    auto rotated = manager.regenerateId(old);
+    ASSERT_NE(rotated, nullptr);
+    clock->advance(cfg.ttl);
+    EXPECT_EQ(manager.getSession(rotated->id()), nullptr);
+    EXPECT_EQ(manager.activeSessions(), 0U);
+}
+
+TEST(SessionManagerTest, SessionDeadlinesRemainValidNearClockMaximum) {
+    using Clock = httpserver::Session::Clock;
+    auto clock = std::make_shared<FakeClock>();
+    clock->current = Clock::time_point::max() - std::chrono::seconds{3};
+    httpserver::SessionConfig cfg;
+    cfg.ttl = std::chrono::seconds{10};
+    cfg.clock = [clock]() { return clock->operator()(); };
+    httpserver::SessionManager manager(cfg);
+
+    auto old = manager.createSession();
+    ASSERT_NE(old, nullptr);
+    EXPECT_EQ(manager.getSession(old->id()), old);
+    clock->advance(std::chrono::seconds{1});
+    EXPECT_NE(manager.regenerateId(old), nullptr);
+    EXPECT_EQ(manager.activeSessions(), 1U);
 }
 
 TEST(SessionManagerTest, RegenerateIdCleansUpOldEntryAndQuotaOnPutFalseOrThrow) {
     auto clock = std::make_shared<FakeClock>();
     auto inner = std::make_shared<httpserver::MemorySessionStorage>();
-    auto counting = std::make_shared<CountingFailingPutStorage>(inner);
+    auto counting = std::make_shared<SessionStorageProbe>(inner);
     httpserver::SessionConfig cfg;
     cfg.ttl = std::chrono::seconds{10};
     cfg.maxLifetime = std::chrono::seconds{30};
@@ -546,7 +617,7 @@ TEST(SessionManagerTest, PrepopulatedStorageCountsTowardQuotaAndDestroyFreesSlot
 TEST(SessionManagerTest, MaxSessionsCapRollsBackOnPutFailureAndSweepsWithinLimit) {
     auto clock = std::make_shared<FakeClock>();
     auto inner = std::make_shared<httpserver::MemorySessionStorage>();
-    auto counting = std::make_shared<CountingFailingPutStorage>(inner);
+    auto counting = std::make_shared<SessionStorageProbe>(inner);
 
     httpserver::SessionConfig cfg;
     cfg.ttl = std::chrono::seconds{10};

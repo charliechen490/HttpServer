@@ -20,3 +20,6 @@
 - [x] Linux 容器内 `graceful_shutdown_test` 在 `debug`、`asan-ubsan` 与 `tsan`（重复运行）及 `./scripts/check.sh` 全部通过。
 
 ## Comments
+
+- 并发 `wait()` 回归由运行中的 Worker 控制释放时机，在 `stop()` 前及 Drain Window 结束后分别验证两个调用均阻塞，并记录每个调用返回时的连接及 Worker 任务计数。
+- Ubuntu 24.04 上，集成基线 `348ebf6` 在 `debug`、启用 LSan 的 `asan-ubsan`、`tsan` 下各通过 204 项测试，两种 Sanitizer 各将 58 项集成测试重复运行 5 次。`./scripts/check.sh --require-shellcheck` 通过。

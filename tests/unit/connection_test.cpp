@@ -16,6 +16,7 @@
 #include <cerrno>
 #include <chrono>
 #include <memory>
+#include <stdexcept>
 #include <string>
 
 namespace {
@@ -1366,6 +1367,40 @@ TEST(ConnectionUnitTest, WorkerTimeoutAndStaleOrLateResultsAreHandledSafely) {
 
 // --- Drain Window & Plain / TLS 1.2 / TLS 1.3 Graceful Close ---
 
+TEST(ConnectionUnitTest, IoLoopResponseHonorsDrainDeadlineAfterHandler) {
+    for (const bool throws : {false, true}) {
+        for (const bool elapsed : {false, true}) {
+            SCOPED_TRACE(throws);
+            SCOPED_TRACE(elapsed);
+            PlainConnectionHarness h;
+            ASSERT_TRUE(h.router.addRoute(HttpMethod::kGet, "/work", [&](RequestContext& ctx) {
+                const auto deadline = h.host->now() + std::chrono::seconds(1);
+                h.host->beginDrain(deadline);
+                h.host->setNow(elapsed ? deadline : deadline - std::chrono::milliseconds(1));
+                ctx.response.setStatus(HttpStatus::kOk);
+                if (throws) {
+                    throw std::runtime_error("failed in IoLoop");
+                }
+            }));
+            h.init();
+            h.conn->start();
+
+            h.host->pushInbound("GET /work HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            h.conn->handleEvent(kEventRead);
+
+            if (elapsed) {
+                EXPECT_TRUE(h.conn->isClosed());
+                EXPECT_TRUE(h.host->outboundView().empty());
+            } else {
+                const auto out = h.host->outboundView();
+                const auto status = throws ? "500 Internal Server Error" : "200 OK";
+                EXPECT_NE(out.find(status), std::string::npos);
+                EXPECT_NE(out.find("connection: close\r\n"), std::string::npos);
+            }
+        }
+    }
+}
+
 TEST(ConnectionUnitTest, DrainWindowIdleInFlightAndCloseDeadlineTightening) {
     // 1. Idle connection closes immediately on Drain Window.
     {
@@ -1934,6 +1969,41 @@ TEST_P(TlsIdleConnectionTest, CloseNotifyResumesAfterBlockedAndBudgetLimitedWrit
     }
     EXPECT_EQ(harness.host->interestEvents() & kEventWrite, 0U);
     expectBidirectionalClose();
+}
+
+TEST_P(TlsIdleConnectionTest, WriteEventCannotSendBlockedCloseNotifyAtShutdownTimeout) {
+    harness.config.idleTimeout = std::chrono::milliseconds(200);
+    harness.config.shutdownTimeout = std::chrono::milliseconds(300);
+    ASSERT_NO_FATAL_FAILURE(startAndHandshake());
+
+    harness.host->setBlockWrites(true);
+    harness.host->advance(harness.config.idleTimeout);
+    fireDueTimer(*harness.host, *harness.conn);
+    ASSERT_NE(harness.host->interestEvents() & kEventWrite, 0U);
+    ASSERT_TRUE(harness.host->outboundView().empty());
+
+    harness.host->advance(harness.config.shutdownTimeout);
+    harness.host->setBlockWrites(false);
+    harness.conn->handleEvent(kEventWrite);
+    EXPECT_TRUE(harness.conn->isClosed());
+    EXPECT_TRUE(harness.host->outboundView().empty());
+}
+
+TEST_P(TlsIdleConnectionTest, ContinuationCannotSendBlockedCloseNotifyAtDrainDeadline) {
+    ASSERT_NO_FATAL_FAILURE(startAndHandshake());
+
+    harness.host->setBlockWrites(true);
+    const auto deadline = harness.host->now() + std::chrono::milliseconds(100);
+    harness.host->beginDrain(deadline);
+    harness.conn->onServerDrain(deadline);
+    ASSERT_NE(harness.host->interestEvents() & kEventWrite, 0U);
+    ASSERT_TRUE(harness.host->outboundView().empty());
+
+    harness.host->setNow(deadline);
+    harness.host->setBlockWrites(false);
+    harness.conn->handleContinuation();
+    EXPECT_TRUE(harness.conn->isClosed());
+    EXPECT_TRUE(harness.host->outboundView().empty());
 }
 
 TEST_P(TlsIdleConnectionTest, ShutdownTimeoutClosesIdleConnectionWhenPeerRemainsSilent) {

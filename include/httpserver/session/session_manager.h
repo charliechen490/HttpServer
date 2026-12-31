@@ -26,7 +26,7 @@ struct SessionConfig {
     std::size_t maxEvictPerShard = 256;
     CookieConfig cookie{};
     // Optional time source for session expiry, defaulting to steady_clock::now.
-    // Must be thread-safe and non-throwing, including when called by the Main Loop sweeper.
+    // Must support concurrent calls. If it throws on the Main Loop, that sweep is skipped.
     ClockFn clock;
 };
 
@@ -72,11 +72,11 @@ public:
                                         bool* outShouldEmitCookie = nullptr,
                                         std::int64_t* outMaxAgeSeconds = nullptr);
 
-    // Safely rotates a session ID without nested locks: validates oldSession membership
-    // and expiration first (ABA-safe eviction if expired), reserves quota (leaving
-    // oldSession untouched when at maxSessions), locks only oldSession to snapshot data
-    // and mark destroyed, inserts new session (resetting createdAt/expiresAt to now),
-    // and erases old ID (rolling back quota and cleaning up destroyed old entry on put failure).
+    // Rotates a live stored session without nested locks. Reserves a replacement slot
+    // before revalidating and removing the old entry. At capacity the old session
+    // remains usable. After erasure, snapshots and destroys the old session, then
+    // inserts the replacement with fresh timestamps. A failed insertion releases
+    // the reservation and leaves the old ID retired.
     std::shared_ptr<Session> regenerateId(const std::shared_ptr<Session>& oldSession,
                                           std::int64_t* outNewMaxAgeSeconds = nullptr);
 

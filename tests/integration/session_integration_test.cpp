@@ -9,6 +9,7 @@
 #include <chrono>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -480,6 +481,39 @@ TEST(SessionIntegrationTest, MainLoopSweepsUseSessionClockForExpiry) {
 
     elapsedMs.store(scfg.ttl.count() + 1);
     EXPECT_TRUE(waitFor([&]() { return server.metricsSnapshot().activeSessions == 0U; }));
+}
+
+TEST(SessionIntegrationTest, MainLoopSweepRecoversFromThrowingSessionClock) {
+    using Clock = httpserver::Session::Clock;
+    std::atomic<bool> failNextRead{false};
+    std::atomic<bool> readFailed{false};
+    std::atomic<std::chrono::milliseconds::rep> elapsedMs{0};
+    httpserver::SessionConfig scfg;
+    scfg.ttl = std::chrono::milliseconds{80};
+    scfg.sweepShardsPerSecond = 1000 * httpserver::MemorySessionStorage::kShardCount;
+    scfg.clock = [&]() {
+        if (failNextRead.exchange(false)) {
+            readFailed.store(true);
+            throw std::runtime_error("injected session clock failure");
+        }
+        return Clock::time_point{std::chrono::milliseconds{elapsedMs.load()}};
+    };
+    auto manager = std::make_shared<httpserver::SessionManager>(scfg);
+    httpserver::ServerConfig config;
+    config.sessionManager = manager;
+    httpserver::Server server(config);
+    ASSERT_NE(manager->createSession(), nullptr);
+
+    elapsedMs.store(scfg.ttl.count());
+    failNextRead.store(true);
+    ASSERT_TRUE(server.start());
+
+    const auto deadline = Clock::now() + std::chrono::seconds{3};
+    while (server.metricsSnapshot().activeSessions != 0U && Clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    }
+    EXPECT_TRUE(readFailed.load());
+    EXPECT_EQ(server.metricsSnapshot().activeSessions, 0U);
 }
 
 } // namespace

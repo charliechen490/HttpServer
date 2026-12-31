@@ -158,6 +158,8 @@ if VIRT_REASON="$(detect_container_or_vm)"; then
 else
     report_pass "No container or VM marker detected."
 fi
+# Stable machine-readable field consumed by run-benchmarks.sh.
+printf '[META] virtualization_reason=%s\n' "${VIRT_REASON}"
 
 if command -v nproc >/dev/null 2>&1; then
     CPU_CORES="$(nproc)"

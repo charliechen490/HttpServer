@@ -225,8 +225,8 @@ elif (( PREFLIGHT_RC != 0 )); then
     exit "${PREFLIGHT_RC}"
 fi
 
-# Use the archived preflight warning for both the report flag and its reason.
-VIRT_NOTE="$(sed -n 's#^\[WARN\] Container/VM environment detected (\(.*\))\..*#\1#p' "${OUTPUT_DIR}/preflight.txt")"
+# Use the same virtualization result as the archived preflight.
+VIRT_NOTE="$(sed -n 's/^\[META\] virtualization_reason=//p' "${OUTPUT_DIR}/preflight.txt")"
 IS_VIRTUALIZED=0
 if [[ -n "${VIRT_NOTE}" ]]; then
     IS_VIRTUALIZED=1

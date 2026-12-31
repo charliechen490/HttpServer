@@ -20,3 +20,6 @@
 - [x] Linux 容器内 `debug` / `asan-ubsan` / `tsan` 对应测试与 `./scripts/check.sh` 全部通过。
 
 ## Comments
+
+- 干净的 IoLoop 500、同一 Loop 后续请求和 Demo 非法 UTF-8 回归均包含在集成验证中。评审补充虚拟时钟用例，覆盖 Handler 正常返回及抛出时的 Drain Window 边界。在截止前继续发送响应，到截止时直接关闭连接。
+- Ubuntu 24.04 上，集成基线 `348ebf6` 在 `debug`、启用 LSan 的 `asan-ubsan`、`tsan` 下各通过 204 项测试，两种 Sanitizer 各将 58 项集成测试重复运行 5 次。`./scripts/check.sh --require-shellcheck` 通过。

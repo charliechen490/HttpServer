@@ -1,5 +1,7 @@
 #include "httpserver/session/session_storage.h"
 
+#include "session/session_time.h"
+
 #include <functional>
 #include <mutex>
 #include <string_view>
@@ -68,7 +70,8 @@ bool MemorySessionStorage::removeIfSameAndExpired(
         if (it != shard.sessions.end() && it->second == expected) {
             const bool idleExpired = now >= it->second->expiresAt();
             const bool absExpired =
-                maxLifetime.has_value() && now >= (it->second->createdAt() + *maxLifetime);
+                maxLifetime.has_value() &&
+                now >= detail::addSessionDuration(it->second->createdAt(), *maxLifetime);
             if (idleExpired || absExpired) {
                 shard.sessions.erase(it);
                 evicted = true;

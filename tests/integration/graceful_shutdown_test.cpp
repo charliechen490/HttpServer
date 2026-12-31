@@ -648,6 +648,7 @@ TEST(GracefulShutdownTest, ConcurrentWaitCallsAllBlockUntilFullReclamation) {
         std::future<void> startedFuture = started.get_future();
         std::promise<void> done;
         std::future<void> doneFuture = done.get_future();
+        httpserver::MetricsSnapshot metricsAtReturn;
         std::thread thread;
     };
     Waiter waiters[2];
@@ -655,14 +656,17 @@ TEST(GracefulShutdownTest, ConcurrentWaitCallsAllBlockUntilFullReclamation) {
         w.thread = std::thread([&server, &w]() {
             w.started.set_value();
             server.wait();
+            w.metricsAtReturn = server.metricsSnapshot();
             w.done.set_value();
         });
     }
     for (Waiter& w : waiters) {
         EXPECT_EQ(w.startedFuture.wait_for(std::chrono::seconds(2)), std::future_status::ready);
     }
-    // Give both waiters a brief moment to enter wait() before the third thread triggers stop().
-    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    // Each caller must remain blocked while the worker runs, even before stop().
+    for (Waiter& w : waiters) {
+        EXPECT_EQ(w.doneFuture.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+    }
 
     std::thread stopper([&]() { server.stop(); });
     stopper.join();
@@ -678,10 +682,9 @@ TEST(GracefulShutdownTest, ConcurrentWaitCallsAllBlockUntilFullReclamation) {
     for (Waiter& w : waiters) {
         EXPECT_EQ(w.doneFuture.wait_for(std::chrono::seconds(5)), std::future_status::ready);
         w.thread.join();
+        EXPECT_EQ(w.metricsAtReturn.activeConnections, 0U);
+        EXPECT_EQ(w.metricsAtReturn.outstandingWorkerTasks, 0U);
     }
-
-    EXPECT_EQ(server.activeConnections(), 0U);
-    EXPECT_EQ(server.metricsSnapshot().outstandingWorkerTasks, 0U);
 }
 
 } // namespace

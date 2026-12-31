@@ -17,7 +17,7 @@ HTTP 本身无状态，跨请求的用户登录态需要服务端 Session 承载
   - 读时结合空闲 `ttl` 与绝对 `maxLifetime` 执行 ABA 安全的惰性淘汰。
   - 当剩余寿命不足 `ttl / 2` 且有效剩余 `>= 1s` 时，经 CAS 门控滑动续期并补发一次 `Set-Cookie`。
   - [Main Loop](01-overview-and-reactor.md#main-loop-and-sub-loop) 低频限量调用 `sweepNextShards()` 增量回收过期内存，不引入额外后台线程。
-  - 登录提权时通过 `regenerateId()` 轮换 ID：先校验旧会话存储归属与空闲/绝对过期（过期则 ABA 安全淘汰）并预占新配额（满额直接失败且保留旧会话），再单独锁旧 Session 快照数据并标毁，最后插入新 Session 并淘汰旧 ID（若写入失败同步清理已标毁旧条目并回滚配额），全程无嵌套锁，防御会话固定攻击。
+  - 登录提权时通过 `regenerateId()` 轮换 ID：先校验旧会话存储归属与空闲/绝对过期（过期则 ABA 安全淘汰）并预占新配额（满额直接失败且保留旧会话），再重新校验并移除旧 ID、归还旧槽位，然后单独锁旧 Session 快照数据并标毁，最后插入新 Session（若写入失败则归还预占槽位），全程无嵌套锁，防御会话固定攻击。
 - **严格 Cookie 与惰性中间件**：[`CookieConfig`](../api/session.md#cookieconfig) 校验要求 `SameSite=None` 必须开启 `secure = true`；[`parseSessionCookie`](../api/session.md#parsesessioncookie) 遍历全部 `Cookie` 头并精确匹配名称、拒绝同名重复与非法十六进制值。全局 [`SessionMiddleware`](../api/session.md#sessionmiddleware) 仅在收到合法有效 Cookie 时惰性加载 Session，绝不为匿名请求创建 Session，并在洋葱回溯阶段依据 [`RequestContext`](../api/http.md#requestcontext) 的单一 [`CookieAction`](../api/http.md#cookieaction) 至多输出一条 `Set-Cookie`。
 
 ### 示例
