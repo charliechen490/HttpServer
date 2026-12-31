@@ -13,7 +13,7 @@
 | 执行人 | `<name>` |
 | 环境类型 | `裸机 Linux`（严禁填写 Docker/VM） |
 | Git Commit SHA | `<full sha>`（dirty: `no`） |
-| 构建元信息 (`--version`) | `<HttpServer x.y.z \| Build: Release \| Clang ... \| Sanitizers: none>` |
+| 构建元信息 (`--version`) | `<httpserver x.y.z \| Build: Release \| Clang ... \| Sanitizers: none \| OpenSSL 3.x.y ...>` |
 | 预检结果 (`preflight.sh`) | `PASS=<N> WARN=<N> FAIL=0`（无 Sanitizer 符号） |
 | 压测拓扑 | `单机 taskset 核隔离` / `双机独立压测机` |
 | 结果归档目录 | `benchmarks/results/<timestamp>/`（已纳入 `.gitignore`） |

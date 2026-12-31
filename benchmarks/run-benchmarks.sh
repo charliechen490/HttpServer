@@ -196,20 +196,6 @@ cleanup_all() {
 }
 trap cleanup_all EXIT
 
-# Container / virtualization detection
-IS_VIRTUALIZED=0
-VIRT_NOTE=""
-if [[ -f /.dockerenv || -f /run/.containerenv ]]; then
-    IS_VIRTUALIZED=1
-    VIRT_NOTE="Container environment marker detected"
-elif [[ -r /proc/1/cgroup ]] && grep -Eq '(docker|containerd|kubepods|lxc|podman)' /proc/1/cgroup 2>/dev/null; then
-    IS_VIRTUALIZED=1
-    VIRT_NOTE="Container cgroup detected"
-elif [[ "$(uname -r 2>/dev/null || true)" =~ (linuxkit|microsoft|WSL|wsl) ]]; then
-    IS_VIRTUALIZED=1
-    VIRT_NOTE="Virtualized kernel ($(uname -r))"
-fi
-
 # 1. Read-only preflight + Release anti-footgun gate
 echo "=== Running Read-Only Preflight ==="
 PREFLIGHT_ARGS=()
@@ -224,7 +210,11 @@ fi
 
 PREFLIGHT_RC=0
 if ! "${SCRIPT_DIR}/preflight.sh" ${PREFLIGHT_ARGS[@]+"${PREFLIGHT_ARGS[@]}"} | tee "${OUTPUT_DIR}/preflight.txt"; then
-    PREFLIGHT_RC="${PIPESTATUS[0]}"
+    preflight_status=("${PIPESTATUS[@]}")
+    PREFLIGHT_RC="${preflight_status[0]}"
+    if (( preflight_status[1] != 0 )); then
+        exit "${preflight_status[1]}"
+    fi
 fi
 
 if (( PREFLIGHT_RC == 2 )); then
@@ -235,7 +225,11 @@ elif (( PREFLIGHT_RC != 0 )); then
     exit "${PREFLIGHT_RC}"
 fi
 
-if (( IS_VIRTUALIZED == 1 )); then
+# Use the archived preflight warning for both the report flag and its reason.
+VIRT_NOTE="$(sed -n 's#^\[WARN\] Container/VM environment detected (\(.*\))\..*#\1#p' "${OUTPUT_DIR}/preflight.txt")"
+IS_VIRTUALIZED=0
+if [[ -n "${VIRT_NOTE}" ]]; then
+    IS_VIRTUALIZED=1
     echo
     echo "**********************************************************************"
     echo "WARNING: ${VIRT_NOTE}."

@@ -72,16 +72,9 @@ std::string formatBuildInfo() {
     out.append(info.compilerVersion);
     out.append(" | Sanitizers: ");
     out.append(info.sanitizers);
+    out.append(" | ");
+    out.append(OpenSSL_version(OPENSSL_VERSION));
     return out;
 }
-
-namespace detail {
-
-std::string_view opensslVersionText() noexcept {
-    const char* text = OpenSSL_version(OPENSSL_VERSION);
-    return text != nullptr ? std::string_view(text) : std::string_view{};
-}
-
-} // namespace detail
 
 } // namespace httpserver

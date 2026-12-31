@@ -17,10 +17,4 @@ struct BuildInfo {
 BuildInfo buildInfo() noexcept;
 std::string formatBuildInfo();
 
-namespace detail {
-
-std::string_view opensslVersionText() noexcept;
-
-} // namespace detail
-
 } // namespace httpserver
