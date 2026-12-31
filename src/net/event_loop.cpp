@@ -618,7 +618,8 @@ void EventLoop::removeAndCloseListenFd() noexcept {
 void EventLoop::processExpiredTimers(Clock::time_point now) {
     if (hasSessionSweepTimer_ && now >= sessionSweepDeadline_) {
         if (!draining_ && config_.sessionManager) {
-            (void)config_.sessionManager->sweepNextShards(now, sessionSweepBatch_);
+            (void)config_.sessionManager->sweepNextShards(config_.sessionManager->now(),
+                                                          sessionSweepBatch_);
             sessionSweepDeadline_ = now + sessionSweepInterval_;
         } else {
             hasSessionSweepTimer_ = false;

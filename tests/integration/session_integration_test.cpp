@@ -437,4 +437,37 @@ TEST(SessionIntegrationTest, MainLoopTimerSweepsExpiredSessionsWithoutExtraThrea
     EXPECT_EQ(server.metricsSnapshot().outstandingWorkerTasks, 0U);
 }
 
+TEST(SessionIntegrationTest, MainLoopSweepsUseSessionClockForExpiry) {
+    using Clock = httpserver::Session::Clock;
+    const auto fakeEpoch = Clock::now() - std::chrono::hours{1};
+    std::atomic<std::chrono::milliseconds::rep> elapsedMs{0};
+    httpserver::SessionConfig scfg;
+    scfg.ttl = std::chrono::milliseconds{80};
+    // Cover every shard on each 1 ms sweep tick.
+    scfg.sweepShardsPerSecond = 1000 * httpserver::MemorySessionStorage::kShardCount;
+    scfg.clock = [fakeEpoch, &elapsedMs]() {
+        return fakeEpoch + std::chrono::milliseconds{elapsedMs.load()};
+    };
+    auto manager = std::make_shared<httpserver::SessionManager>(scfg);
+
+    httpserver::ServerConfig config;
+    config.ioThreads = 0;
+    config.sessionManager = manager;
+    httpserver::Server server(config);
+    ASSERT_NE(manager->createSession(), nullptr);
+    ASSERT_EQ(server.metricsSnapshot().activeSessions, 1U);
+    ASSERT_TRUE(server.start());
+
+    // Let the Main Loop sweep repeatedly while session time is frozen.
+    std::this_thread::sleep_for(std::chrono::milliseconds{100});
+    ASSERT_EQ(server.metricsSnapshot().activeSessions, 1U);
+
+    elapsedMs.store(scfg.ttl.count() + 1);
+    const auto deadline = Clock::now() + std::chrono::seconds{3};
+    while (server.metricsSnapshot().activeSessions != 0U && Clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    }
+    EXPECT_EQ(server.metricsSnapshot().activeSessions, 0U);
+}
+
 } // namespace
