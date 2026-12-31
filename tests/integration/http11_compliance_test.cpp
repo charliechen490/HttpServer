@@ -11,11 +11,9 @@
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
-#include <thread>
 
 namespace {
 
-using Clock = std::chrono::steady_clock;
 using httpserver::test_util::connectLoopback;
 using httpserver::test_util::RawHttpResponse;
 using httpserver::test_util::readHttpResponse;
@@ -74,10 +72,6 @@ void registerComplianceRoutes(httpserver::Server& server) {
     ASSERT_TRUE(server.Get("/blob1m", [](httpserver::RequestContext& ctx) {
         ctx.response.setStatus(httpserver::HttpStatus::kOk);
         ctx.response.setBody(std::string(1024 * 1024, 'B'));
-    }));
-    ASSERT_TRUE(server.Get("/blob3m", [](httpserver::RequestContext& ctx) {
-        ctx.response.setStatus(httpserver::HttpStatus::kOk);
-        ctx.response.setBody(std::string(3 * 1024 * 1024, 'S'));
     }));
     ASSERT_TRUE(server.Get("/ping", [](httpserver::RequestContext& ctx) {
         ctx.response.setStatus(httpserver::HttpStatus::kOk);
@@ -497,91 +491,44 @@ TEST(Http11ComplianceIntegrationTest, HandlesExpect100ContinueFifoOrderingAndBod
     EXPECT_EQ(server.activeConnections(), 0U);
 }
 
-TEST(Http11ComplianceIntegrationTest, IdleTimeoutWaitsForOutboundDrainAndHardCapBeatsErrorResponse) {
-    // 1. idleTimeout must NOT fire while a slow large outbound response is draining.
-    {
-        httpserver::ServerConfig cfg = makeComplianceConfig(1);
-        cfg.idleTimeout = std::chrono::milliseconds(150);
-        cfg.writeStallTimeout = std::chrono::milliseconds(5000);
-        httpserver::Server server(cfg);
-        registerComplianceRoutes(server);
-        ASSERT_TRUE(server.start());
-
-        ScopedFd client(connectLoopback(server.boundPort(), 4096));
-        ASSERT_GE(client.fd, 0);
-        ASSERT_TRUE(sendAll(client.fd, "GET /blob3m HTTP/1.1\r\nHost: localhost\r\n\r\n"));
-
-        const std::size_t expectedBody = 3 * 1024 * 1024;
-        std::string received;
-        received.reserve(expectedBody + 256);
-        char buf[32 * 1024];
-        const auto start = Clock::now();
-        while (received.size() < expectedBody) {
-            const ssize_t n = ::recv(client.fd, buf, sizeof(buf), 0);
-            if (n > 0) {
-                received.append(buf, static_cast<std::size_t>(n));
-                if (received.size() < expectedBody) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(3));
-                }
-            } else if (n < 0 && errno == EINTR) {
-                continue;
-            } else {
-                FAIL() << "connection closed prematurely while draining outbound response";
-            }
-        }
-        const auto elapsedMs =
-            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
-        EXPECT_GT(elapsedMs, 180);
-        const std::size_t hdrEnd = received.find("\r\n\r\n");
-        ASSERT_NE(hdrEnd, std::string::npos);
-        EXPECT_NE(received.substr(0, hdrEnd + 4).find("HTTP/1.1 200 OK\r\n"), std::string::npos);
-
-        // Once outbound has drained to 0, idleTimeout closes the idle keep-alive socket.
-        EXPECT_TRUE(waitForEof(client.fd));
-        server.stop();
-        server.wait();
-        EXPECT_EQ(server.activeConnections(), 0U);
-    }
-
-    // 2. Tight cap strictly smaller than 400 and 408 error responses guarantees
+TEST(Http11ComplianceIntegrationTest, OutboundHardCapBeatsErrorResponses) {
+    // Tight cap strictly smaller than 400 and 408 error responses guarantees
     // outbound hard cap takes precedence (zero error bytes emitted, immediate close).
+    httpserver::ServerConfig cfg = makeComplianceConfig(1);
+    cfg.maxWriteBufferBytes = 32;
+    cfg.headerTimeout = std::chrono::milliseconds(120);
+    cfg.bodyTimeout = std::chrono::milliseconds(120);
+    cfg.writeStallTimeout = std::chrono::milliseconds(5000);
+    cfg.idleTimeout = std::chrono::milliseconds(5000);
+    httpserver::Server server(cfg);
+    registerComplianceRoutes(server);
+    ASSERT_TRUE(server.start());
+
+    // Malformed request -> 400 exceeds maxWriteBufferBytes -> immediate close.
     {
-        httpserver::ServerConfig cfg = makeComplianceConfig(1);
-        cfg.maxWriteBufferBytes = 32;
-        cfg.headerTimeout = std::chrono::milliseconds(120);
-        cfg.bodyTimeout = std::chrono::milliseconds(120);
-        cfg.writeStallTimeout = std::chrono::milliseconds(5000);
-        cfg.idleTimeout = std::chrono::milliseconds(5000);
-        httpserver::Server server(cfg);
-        registerComplianceRoutes(server);
-        ASSERT_TRUE(server.start());
-
-        // Malformed request -> 400 exceeds maxWriteBufferBytes -> immediate close.
-        {
-            ScopedFd client(connectLoopback(server.boundPort()));
-            ASSERT_GE(client.fd, 0);
-            ASSERT_TRUE(sendAll(client.fd, "BAD\r\n\r\n"));
-            char buf[256];
-            const ssize_t n = ::recv(client.fd, buf, sizeof(buf), 0);
-            EXPECT_LE(n, 0);
-            EXPECT_TRUE(waitUntilActiveConnectionsZero(server, std::chrono::milliseconds(1000)));
-        }
-
-        // Header timeout -> 408 exceeds maxWriteBufferBytes -> immediate close.
-        {
-            ScopedFd client(connectLoopback(server.boundPort()));
-            ASSERT_GE(client.fd, 0);
-            ASSERT_TRUE(sendAll(client.fd, "GET /ping HTTP/1.1\r\nHost: loc"));
-            char buf[256];
-            const ssize_t n = ::recv(client.fd, buf, sizeof(buf), 0);
-            EXPECT_LE(n, 0);
-            EXPECT_TRUE(waitUntilActiveConnectionsZero(server, std::chrono::milliseconds(1000)));
-        }
-
-        server.stop();
-        server.wait();
-        EXPECT_EQ(server.activeConnections(), 0U);
+        ScopedFd client(connectLoopback(server.boundPort()));
+        ASSERT_GE(client.fd, 0);
+        ASSERT_TRUE(sendAll(client.fd, "BAD\r\n\r\n"));
+        char buf[256];
+        const ssize_t n = ::recv(client.fd, buf, sizeof(buf), 0);
+        EXPECT_LE(n, 0);
+        EXPECT_TRUE(waitUntilActiveConnectionsZero(server, std::chrono::milliseconds(1000)));
     }
+
+    // Header timeout -> 408 exceeds maxWriteBufferBytes -> immediate close.
+    {
+        ScopedFd client(connectLoopback(server.boundPort()));
+        ASSERT_GE(client.fd, 0);
+        ASSERT_TRUE(sendAll(client.fd, "GET /ping HTTP/1.1\r\nHost: loc"));
+        char buf[256];
+        const ssize_t n = ::recv(client.fd, buf, sizeof(buf), 0);
+        EXPECT_LE(n, 0);
+        EXPECT_TRUE(waitUntilActiveConnectionsZero(server, std::chrono::milliseconds(1000)));
+    }
+
+    server.stop();
+    server.wait();
+    EXPECT_EQ(server.activeConnections(), 0U);
 }
 
 TEST(Http11ComplianceIntegrationTest, FailsFastOnInvalidCrossLayerThresholdsAndServesWireFeatures) {

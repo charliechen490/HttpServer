@@ -666,6 +666,50 @@ TEST(ConnectionUnitTest, IdleTimeoutExpiresAndClosesImmediately) {
     EXPECT_TRUE(h.host->outboundView().empty());
 }
 
+TEST(ConnectionUnitTest, IdleTimeoutWaitsForOutboundDrainBeforeArming) {
+    PlainConnectionHarness h;
+    h.config.idleTimeout = std::chrono::milliseconds(500);
+    h.config.writeStallTimeout = std::chrono::milliseconds(5000);
+    h.config.perRoundWriteBudget = 64;
+    ASSERT_TRUE(h.router.addRoute(HttpMethod::kGet, "/blob", [](RequestContext& ctx) {
+        ctx.response.setStatus(HttpStatus::kOk);
+        ctx.response.setBody(std::string(256, 'S'));
+    }));
+    h.init();
+    h.conn->start();
+
+    const auto tReq = h.host->now();
+    h.host->pushInbound("GET /blob HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    h.conn->handleEvent(kEventRead);
+    ASSERT_GT(h.conn->totalOutboundPending(), 0U);
+    // Outbound drain suppresses idleTimeout (500ms); writeStallTimeout (5000ms) governs.
+    ASSERT_TRUE(h.host->activeTimer().has_value());
+    EXPECT_EQ(*h.host->activeTimer(), tReq + h.config.writeStallTimeout);
+
+    // Advance well past idleTimeout while making slow outbound progress.
+    while (h.conn->totalOutboundPending() > 0) {
+        h.host->advance(std::chrono::milliseconds(600));
+        EXPECT_FALSE(h.host->popDueTimer());
+        EXPECT_FALSE(h.conn->isClosed());
+        h.conn->handleEvent(kEventWrite);
+    }
+
+    EXPECT_EQ(h.metrics.idleTimeouts.load(), 0U);
+    const std::string resp = h.host->takeOutbound();
+    EXPECT_NE(resp.find("HTTP/1.1 200 OK\r\n"), std::string::npos);
+    EXPECT_NE(resp.find(std::string(256, 'S')), std::string::npos);
+
+    // Once outbound reaches 0, idleTimeout arms from the drain completion timestamp.
+    const auto drainedAt = h.host->now();
+    ASSERT_TRUE(h.host->activeTimer().has_value());
+    EXPECT_EQ(*h.host->activeTimer(), drainedAt + h.config.idleTimeout);
+
+    h.host->setNow(drainedAt + h.config.idleTimeout);
+    fireDueTimer(*h.host, *h.conn);
+    EXPECT_TRUE(h.conn->isClosed());
+    EXPECT_EQ(h.metrics.idleTimeouts.load(), 1U);
+}
+
 TEST(ConnectionUnitTest, WriteStallTimeoutSlidesOnProgressDoesNotResetOnAppendAndExpires) {
     PlainConnectionHarness h;
     h.config.idleTimeout = std::chrono::milliseconds(60000);

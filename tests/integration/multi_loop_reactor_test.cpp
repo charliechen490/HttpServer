@@ -69,16 +69,6 @@ void registerMultiLoopRoutes(httpserver::Server& server) {
         (void)ctx.response.setHeader("Content-Type", "application/octet-stream");
         ctx.response.setBody(std::string(1024 * 1024, 'B'));
     }));
-    ASSERT_TRUE(server.Get("/blob2m", [](httpserver::RequestContext& ctx) {
-        ctx.response.setStatus(httpserver::HttpStatus::kOk);
-        (void)ctx.response.setHeader("Content-Type", "application/octet-stream");
-        ctx.response.setBody(std::string(2 * 1024 * 1024, 'W'));
-    }));
-    ASSERT_TRUE(server.Get("/blob3m", [](httpserver::RequestContext& ctx) {
-        ctx.response.setStatus(httpserver::HttpStatus::kOk);
-        (void)ctx.response.setHeader("Content-Type", "application/octet-stream");
-        ctx.response.setBody(std::string(3 * 1024 * 1024, 'S'));
-    }));
 }
 
 httpserver::ServerConfig makeMultiLoopConfig(std::size_t ioThreads = 2) {
@@ -362,77 +352,6 @@ TEST(MultiLoopReactorTest, EnforcesHeaderBodyAndIdleTimeouts) {
     }
 
     EXPECT_TRUE(waitUntilActiveConnectionsZero(server, std::chrono::milliseconds(1000)));
-    server.stop();
-    server.wait();
-    EXPECT_EQ(server.activeConnections(), 0U);
-}
-
-TEST(MultiLoopReactorTest, WriteStallTimeoutFiresWithoutProgressAndSlidesOnRealSends) {
-    httpserver::ServerConfig cfg = makeMultiLoopConfig(2);
-    cfg.writeStallTimeout = std::chrono::milliseconds(200);
-    cfg.idleTimeout = std::chrono::milliseconds(5000);
-    cfg.headerTimeout = std::chrono::milliseconds(5000);
-    cfg.bodyTimeout = std::chrono::milliseconds(5000);
-
-    httpserver::Server server(cfg);
-    registerMultiLoopRoutes(server);
-    ASSERT_TRUE(server.start());
-    const std::uint16_t port = server.boundPort();
-
-    // 1. Stalled client: appends a second pipelined request mid-stall, which must NOT reset timer.
-    {
-        ScopedFd client(connectLoopback(port, 4096));
-        ASSERT_GE(client.fd, 0);
-        const auto start = Clock::now();
-        ASSERT_TRUE(sendAll(client.fd, "GET /blob2m HTTP/1.1\r\nHost: localhost\r\n\r\n"));
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        // Appending more outbound data must NOT slide writeStallTimeout.
-        (void)sendAll(client.fd, "GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n");
-
-        ASSERT_TRUE(waitUntilActiveConnectionsZero(server, std::chrono::milliseconds(1000)));
-        const auto elapsedMs =
-            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
-        EXPECT_LT(elapsedMs, 900);
-    }
-
-    // 2. Slowly reading client: real socket progress slides writeStallTimeout until full 3 MiB arrives.
-    {
-        ScopedFd client(connectLoopback(port, 4096));
-        ASSERT_GE(client.fd, 0);
-        ASSERT_TRUE(sendAll(client.fd,
-                            "GET /blob3m HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
-
-        const std::size_t expectedBody = 3 * 1024 * 1024;
-        std::string received;
-        received.reserve(expectedBody + 256);
-        char buf[32 * 1024];
-        const auto start = Clock::now();
-
-        for (;;) {
-            const ssize_t n = ::recv(client.fd, buf, sizeof(buf), 0);
-            if (n > 0) {
-                received.append(buf, static_cast<std::size_t>(n));
-                if (received.size() < expectedBody) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(3));
-                }
-            } else if (n == 0) {
-                break;
-            } else if (errno == EINTR) {
-                continue;
-            } else {
-                FAIL() << "recv failed prematurely with errno=" << errno;
-            }
-        }
-
-        const auto elapsedMs =
-            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
-        EXPECT_GT(elapsedMs, 200);
-        const std::size_t hdrEnd = received.find("\r\n\r\n");
-        ASSERT_NE(hdrEnd, std::string::npos);
-        EXPECT_NE(received.substr(0, hdrEnd + 4).find("HTTP/1.1 200 OK\r\n"), std::string::npos);
-        EXPECT_EQ(received.size() - (hdrEnd + 4), expectedBody);
-    }
-
     server.stop();
     server.wait();
     EXPECT_EQ(server.activeConnections(), 0U);
