@@ -62,7 +62,8 @@ std::optional<std::string> SessionManager::generateSessionId() {
 
 SessionManager::SessionManager(SessionConfig config, std::shared_ptr<SessionStorage> storage)
     : config_(std::move(config)),
-      storage_(storage ? std::move(storage) : std::make_shared<MemorySessionStorage>()) {}
+      storage_(storage ? std::move(storage) : std::make_shared<MemorySessionStorage>()),
+      activeSessions_(storage_->activeSessions()) {}
 
 bool SessionManager::validateConfig(std::string* errorOut) const {
     return validateConfig(config_, errorOut);

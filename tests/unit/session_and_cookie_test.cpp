@@ -520,6 +520,29 @@ TEST(SessionManagerTest, RegenerateIdAtMaxSessionsCapPreservesOldSession) {
     EXPECT_EQ(inner->activeSessions(), 1U);
 }
 
+TEST(SessionManagerTest, PrepopulatedStorageCountsTowardQuotaAndDestroyFreesSlot) {
+    auto clock = std::make_shared<FakeClock>();
+    auto storage = std::make_shared<httpserver::MemorySessionStorage>();
+    httpserver::SessionConfig cfg;
+    cfg.maxSessions = 2;
+    cfg.clock = [clock]() { return clock->operator()(); };
+
+    const auto expiresAt = clock->current + cfg.ttl;
+    auto first = std::make_shared<httpserver::Session>(kValidIdA, clock->current, expiresAt);
+    ASSERT_TRUE(storage->put(first));
+    ASSERT_TRUE(storage->put(
+        std::make_shared<httpserver::Session>(kValidIdB, clock->current, expiresAt)));
+
+    httpserver::SessionManager manager(cfg, storage);
+    EXPECT_EQ(manager.activeSessions(), cfg.maxSessions);
+    EXPECT_EQ(manager.createSession(), nullptr);
+
+    ASSERT_TRUE(manager.destroySession(first));
+    EXPECT_EQ(manager.activeSessions(), cfg.maxSessions - 1);
+    EXPECT_NE(manager.createSession(), nullptr);
+    EXPECT_EQ(manager.activeSessions(), cfg.maxSessions);
+}
+
 TEST(SessionManagerTest, MaxSessionsCapSweepsTargetShardAndRollsBackOnPutFailure) {
     auto clock = std::make_shared<FakeClock>();
     auto inner = std::make_shared<httpserver::MemorySessionStorage>();

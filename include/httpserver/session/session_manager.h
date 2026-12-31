@@ -44,6 +44,9 @@ public:
     // Returns std::nullopt if the CSPRNG fails (never falls back to non-CSPRNG).
     static std::optional<std::string> generateSessionId();
 
+    // Initializes the quota count from existing storage entries. While managed,
+    // all storage inserts, erases, and evictions must go through this instance
+    // to keep the quota count accurate.
     explicit SessionManager(SessionConfig config = {},
                             std::shared_ptr<SessionStorage> storage = nullptr);
 
@@ -105,7 +108,7 @@ private:
     std::shared_ptr<SessionStorage> storage_;
     // Quota reservation counter: intentionally separate from storage's entry
     // count because it also includes in-flight pre-insert reservations.
-    std::atomic<std::size_t> activeSessions_{0};
+    std::atomic<std::size_t> activeSessions_;
     std::atomic<std::size_t> sweepCursor_{0};
 };
 

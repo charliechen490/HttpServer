@@ -323,6 +323,8 @@ public:
 
 线程安全 Session 管理器，不可拷贝。
 
+构造时，`SessionManager` 用存储的现有条目数初始化配额计数，默认空存储的初始计数为 `0`。在存储的接管期间，条目的所有增删（包括 `put()`、`erase()`、惰性淘汰和分片清扫）都须经由接管它的 `SessionManager` 实例，以保持配额计数准确。
+
 - **`generateSessionId()`**：使用 OpenSSL 3 `RAND_priv_bytes(32)` 生成 64 字符小写十六进制 ID，熵源失败返回 `std::nullopt`。
 - **`createSession()`**：原子 CAS 预占 `maxSessions` 槽位（满时对目标分片执行一次清理重试）；失败时自动回滚预占并返回空指针。
 - **`getSession()`**：校验格式、ABA 安全惰性淘汰过期项，并在剩余寿命不足 `ttl / 2` 且有效剩余 `>= 1s` 时经 CAS 滑动续期。
