@@ -34,6 +34,7 @@ jobs:
             curl \
             wrk \
             ccache \
+            python3 \
             shellcheck
 
       - name: Restore ccache

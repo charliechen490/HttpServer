@@ -16,6 +16,7 @@ Enforces mechanical repository invariants:
   3. Core library (src/**) avoids nlohmann/json, .detach(), and sendfile()
   4. CMakeLists.txt files use explicit source lists (no file(GLOB ...))
   5. Shell scripts pass bash -n and shellcheck
+  6. User documentation passes all 5 automated checks (examples, coverage, cross-links, links, redirects)
 
 Options:
   --require-shellcheck   Fail if shellcheck is not installed (default: warn)
@@ -56,7 +57,7 @@ pass() {
     echo "PASS: $1"
 }
 
-echo "=== [1/5] Reference repo read-only check ==="
+echo "=== [1/6] Reference repo read-only check ==="
 kama_failed=0
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     kama_tracked="$(git ls-files -- Kama-HTTPServer/)"
@@ -80,7 +81,7 @@ if [[ "${kama_failed}" -eq 0 ]]; then
     pass "Kama-HTTPServer/ is clean"
 fi
 
-echo "=== [2/5] Public header hygiene (include/httpserver/**) ==="
+echo "=== [2/6] Public header hygiene (include/httpserver/**) ==="
 header_pattern='^[[:space:]]*#[[:space:]]*include[[:space:]]*[<"](sys/|openssl/|netinet/|arpa/|linux/|nlohmann/|unistd\.h|fcntl\.h|poll\.h|signal\.h|pthread\.h|netdb\.h|dirent\.h|sched\.h|dlfcn\.h|syscall\.h)'
 header_rc=0
 header_hits="$(grep -rnE "${header_pattern}" include/httpserver)" || header_rc=$?
@@ -93,7 +94,7 @@ else
     pass "public headers are clean"
 fi
 
-echo "=== [3/5] Core isolation & banned APIs (src/**) ==="
+echo "=== [3/6] Core isolation & banned APIs (src/**) ==="
 src_pattern='nlohmann|(\.|->)[[:space:]]*detach[[:space:]]*\(|(^|[^[:alnum:]_])sendfile[[:space:]]*\('
 src_rc=0
 src_hits="$(grep -rnE "${src_pattern}" src)" || src_rc=$?
@@ -106,7 +107,7 @@ else
     pass "src/ isolation and banned-API check clean"
 fi
 
-echo "=== [4/5] Explicit CMake source lists (no file(GLOB)) ==="
+echo "=== [4/6] Explicit CMake source lists (no file(GLOB)) ==="
 CMAKE_FILES=()
 while IFS= read -r cmake_path; do
     CMAKE_FILES+=("${cmake_path}")
@@ -138,7 +139,7 @@ else
     fi
 fi
 
-echo "=== [5/5] Shell script syntax & shellcheck ==="
+echo "=== [5/6] Shell script syntax & shellcheck ==="
 SHELL_SCRIPTS=()
 while IFS= read -r script_path; do
     SHELL_SCRIPTS+=("${script_path}")
@@ -170,6 +171,17 @@ else
     else
         echo "WARN: shellcheck not installed on host; run inside ./scripts/dev-container.sh ./scripts/check.sh --require-shellcheck"
     fi
+fi
+
+echo "=== [6/6] User documentation verification (scripts/check-docs.py) ==="
+if command -v python3 >/dev/null 2>&1 && command -v clang++ >/dev/null 2>&1; then
+    if python3 scripts/check-docs.py; then
+        pass "documentation checks passed"
+    else
+        fail "documentation checks failed (scripts/check-docs.py)"
+    fi
+else
+    fail "python3 and clang++ are required for scripts/check-docs.py"
 fi
 
 if [[ "${FAILURES}" -ne 0 ]]; then

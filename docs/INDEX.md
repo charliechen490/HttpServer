@@ -4,6 +4,8 @@
 
 ## 1. 文档地图（均相对于仓库根目录）
 
+- `README.md`：项目总入口，链接至快速开始（`docs/quick-start/`）、概念学习（`docs/learn/`）、任务指南（`docs/guides/`）与完整公开 API/CLI 参考（`docs/api/`）。
+- `docs/urls.txt` / `docs/redirects.json`：已发布用户文档的 URL/锚点清单与重定向表（由 `scripts/check-docs.py` 校验）。
 - `AGENTS.md`：全局约束、常用构建/检查命令与一级导航。
 - `GLOSSARY.md`：核心领域术语表（`Main Loop`、`Sub Loop`、`Connection`、`Transport`、`ConnId`、`Worker Pool`、`Offload Quota`、`Drain Window`、`Session`）。
 - `CODING_STANDARDS.md`：代码评审判断规范（供 `/code-review` 消费）。
@@ -30,7 +32,8 @@
 
 - `CMakeLists.txt` / `CMakePresets.json` / `cmake/`：C++17 构建系统、5 套 Ninja 预设（`debug`/`release`/`asan-ubsan`/`tsan`/`gcc-release`）与告警/Sanitizer 配置。
 - `docker/Dockerfile` / `scripts/dev-container.sh`：Ubuntu 24.04 开发容器（Clang/LLD、OpenSSL 3、离线 GoogleTest、`ccache`、`shellcheck`、`wrk`）。
-- `scripts/check.sh`：仓库机械护栏（只读校验、公开头卫生、核心隔离、显式 CMake 源列表、`bash -n` + `shellcheck`）。
+- `scripts/check.sh`：仓库机械护栏（只读校验、公开头卫生、核心隔离、显式 CMake 源列表、`bash -n` + `shellcheck`、用户文档 5 项自动化检查）。
+- `scripts/check-docs.py`：用户文档 5 项自动化检查脚本（C++ 示例与签名编译校验、Clang AST + CLI 双向覆盖率、交叉链接、断链、URL 清单与重定向）。
 - `scripts/githooks/pre-commit`：本地 Git `pre-commit` 钩子（通过 `git config core.hooksPath scripts/githooks` 启用，提交前自动执行 `scripts/check.sh`）。
 - `scripts/verify-sanitizers.sh`：串行 `asan-ubsan` 与 `tsan` 门禁脚本。
 - `scripts/gen-dev-cert.sh`：本地自签 ECDSA P-256 证书生成脚本（默认输出 `.dev-certs/`）。

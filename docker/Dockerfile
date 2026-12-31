@@ -23,6 +23,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ccache \
+        python3 \
         shellcheck \
     && rm -rf /var/lib/apt/lists/*
 
@@ -48,6 +49,7 @@ RUN set -eux; \
     command -v curl; curl --version | head -n 1; \
     command -v wrk; \
     command -v ccache; ccache --version | head -n 1; \
+    command -v python3; python3 --version; \
     command -v shellcheck; shellcheck --version | head -n 2; \
     test -f /opt/third_party/googletest/CMakeLists.txt; \
     printf 'int main(){return 0;}\n' | clang++ -x c++ - -fuse-ld=lld -fsanitize=address,undefined -o /tmp/probe_asan && rm -f /tmp/probe_asan; \
