@@ -260,6 +260,43 @@ TEST(StaticFileHandlerTest, ServesGetHeadMimeTypesFixedFileAndRejectsOtherMethod
     }
 }
 
+TEST(StaticFileHandlerTest, FixedFilePathsUseLiteralFileNames) {
+    TempDir dir;
+    ASSERT_TRUE(dir.valid());
+
+    const struct {
+        const char* path;
+        std::string_view body;
+    } files[] = {
+        {"promo_50%.txt", "literal percent"},
+        {"a%20b.txt", "literal percent 20"},
+        {"a b.txt", "literal space"},
+    };
+    for (const auto& [path, body] : files) {
+        dir.writeFile(path, body);
+    }
+
+    StaticFileConfig cfg;
+    cfg.rootDir = dir.path().string();
+    auto handler = StaticFileHandler::create(cfg);
+    ASSERT_NE(handler, nullptr);
+
+    for (const auto& [path, body] : files) {
+        SCOPED_TRACE(path);
+        RequestContext factoryCtx;
+        factoryCtx.request.setMethod(HttpMethod::kGet);
+        handler->makeFixedFileHandler(path)(factoryCtx);
+        EXPECT_EQ(factoryCtx.response.status(), HttpStatus::kOk);
+        EXPECT_EQ(factoryCtx.response.body(), body);
+
+        RequestContext directCtx;
+        directCtx.request.setMethod(HttpMethod::kGet);
+        handler->handleFixedFile(directCtx, path);
+        EXPECT_EQ(directCtx.response.status(), HttpStatus::kOk);
+        EXPECT_EQ(directCtx.response.body(), body);
+    }
+}
+
 TEST(StaticFileHandlerTest, SinglePercentDecodeAndPathValidationRejections) {
     TempDir dir;
     ASSERT_TRUE(dir.valid());
@@ -331,13 +368,32 @@ TEST(StaticFileHandlerTest, SinglePercentDecodeAndPathValidationRejections) {
         handler->handleRequest(ctx);
         EXPECT_EQ(ctx.response.status(), HttpStatus::kBadRequest);
     }
+}
 
-    // Invalid fixed path uses the same validation and returns 400.
-    {
-        RequestContext ctx;
-        ctx.request.setMethod(HttpMethod::kGet);
-        handler->handleFixedFile(ctx, "../secret");
-        EXPECT_EQ(ctx.response.status(), HttpStatus::kBadRequest);
+TEST(StaticFileHandlerTest, FixedFilePathsRejectInvalidSegments) {
+    TempDir dir;
+    ASSERT_TRUE(dir.valid());
+
+    StaticFileConfig cfg;
+    cfg.rootDir = dir.path().string();
+    auto handler = StaticFileHandler::create(cfg);
+    ASSERT_NE(handler, nullptr);
+
+    const std::string_view invalidPaths[] = {
+        "", "../secret", "./a.txt", "/a.txt", "a.txt/", "a//b.txt", "a\\b.txt",
+        std::string_view("a\0b.txt", 7),
+    };
+    for (const std::string_view path : invalidPaths) {
+        SCOPED_TRACE(std::string(path));
+        RequestContext factoryCtx;
+        factoryCtx.request.setMethod(HttpMethod::kGet);
+        handler->makeFixedFileHandler(std::string(path))(factoryCtx);
+        EXPECT_EQ(factoryCtx.response.status(), HttpStatus::kBadRequest);
+
+        RequestContext directCtx;
+        directCtx.request.setMethod(HttpMethod::kGet);
+        handler->handleFixedFile(directCtx, path);
+        EXPECT_EQ(directCtx.response.status(), HttpStatus::kBadRequest);
     }
 }
 

@@ -43,15 +43,17 @@ public:
         std::string* errorOut = nullptr);
 
     // Builds a Handler that reads the raw undecoded route parameter named
-    // config.paramName (for example from GET /static/*filepath).
+    // config.paramName (for example from GET /static/*filepath) and decodes
+    // URL percent escapes once.
     // Safe to call even if the caller drops its StaticFileHandler handle.
     Handler makeHandler() const;
 
-    // Builds a Handler serving a fixed relative path under rootDir (for example
-    // "index.html" for GET /), sharing the exact same safe open/stat/read path.
+    // Builds a Handler serving a literal relative file path under rootDir (for
+    // example "index.html" for GET /). Percent signs are part of the file name.
     Handler makeFixedFileHandler(std::string relativePath) const;
 
     void handleRequest(RequestContext& ctx) const;
+    // Serves a literal relative file path, like makeFixedFileHandler().
     void handleFixedFile(RequestContext& ctx, std::string_view relativePath) const;
 
     const StaticFileConfig& config() const noexcept;

@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
+#include <optional>
 #include <sys/stat.h>
 #include <type_traits>
 #include <unistd.h>
@@ -120,48 +121,39 @@ bool isUniformNotFoundErrno(int err) noexcept {
     }
 }
 
-bool validateAndSplitStaticPath(std::string_view rawPath, std::vector<std::string>& segmentsOut) {
-    segmentsOut.clear();
-    if (rawPath.empty()) {
-        return false;
-    }
+enum class StaticPathType { kLiteral, kWildcardUrl };
 
-    // Reject raw separators/NUL and encoded %2f/%2F/%5c/%5C/%00/malformed %XX
-    // BEFORE decoding. Single pass preserves %252f as literal "%2f" after decode.
+std::optional<std::string> decodeWildcardPath(std::string_view rawPath) {
+    // Raw slashes delimit segments. Reject escapes that could introduce new
+    // separators and decode the remaining escapes exactly once.
     for (std::size_t i = 0; i < rawPath.size(); ++i) {
         const char ch = rawPath[i];
         if (ch == '\0' || ch == '\\') {
-            return false;
+            return std::nullopt;
         }
         if (ch == '%') {
             if (i + 2 >= rawPath.size()) {
-                return false;
+                return std::nullopt;
             }
             const int hi = detail::hexDigitValue(rawPath[i + 1]);
             const int lo = detail::hexDigitValue(rawPath[i + 2]);
             if (hi < 0 || lo < 0) {
-                return false;
+                return std::nullopt;
             }
             const unsigned int byte = static_cast<unsigned int>((hi << 4) | lo);
             if (byte == 0U || byte == '/' || byte == '\\') {
-                return false;
+                return std::nullopt;
             }
             i += 2;
         }
     }
+    return decodePathPercent(rawPath);
+}
 
-    const std::optional<std::string> decodedOpt = decodePathPercent(rawPath);
-    if (!decodedOpt.has_value()) {
-        return false;
-    }
-    const std::string& decoded = *decodedOpt;
-
-    std::size_t start = 0;
-    while (start <= decoded.size()) {
-        const std::size_t slash = decoded.find('/', start);
-        const std::string_view seg =
-            slash == std::string::npos ? std::string_view(decoded).substr(start)
-                                       : std::string_view(decoded).substr(start, slash - start);
+bool splitStaticPath(std::string_view path, std::vector<std::string>& segmentsOut) {
+    while (true) {
+        const std::size_t slash = path.find('/');
+        const std::string_view seg = path.substr(0, slash);
         if (seg.empty() || seg == "." || seg == "..") {
             return false;
         }
@@ -170,12 +162,11 @@ bool validateAndSplitStaticPath(std::string_view rawPath, std::vector<std::strin
             return false;
         }
         segmentsOut.emplace_back(seg);
-        if (slash == std::string::npos) {
-            break;
+        if (slash == std::string_view::npos) {
+            return true;
         }
-        start = slash + 1;
+        path.remove_prefix(slash + 1);
     }
-    return !segmentsOut.empty();
 }
 
 std::string_view detectMimeType(std::string_view filename) noexcept {
@@ -250,7 +241,16 @@ struct StaticFileHandler::Impl {
     StaticFileConfig config;
     ScopedFd rootFd;
 
-    void serve(RequestContext& ctx, std::string_view rawPath) const {
+    void serveWildcard(RequestContext& ctx) const {
+        const auto rawParam = ctx.params.get(config.paramName);
+        if (!rawParam.has_value()) {
+            writeErrorResponse(ctx.response, HttpStatus::kBadRequest, "400 Bad Request\n");
+            return;
+        }
+        serve(ctx, *rawParam, StaticPathType::kWildcardUrl);
+    }
+
+    void serve(RequestContext& ctx, std::string_view rawPath, StaticPathType pathType) const {
         const HttpMethod method = ctx.request.method();
         if (method != HttpMethod::kGet && method != HttpMethod::kHead) {
             writeErrorResponse(
@@ -258,8 +258,19 @@ struct StaticFileHandler::Impl {
             return;
         }
 
+        std::string_view path = rawPath;
+        std::optional<std::string> decodedPath;
+        if (pathType == StaticPathType::kWildcardUrl) {
+            decodedPath = decodeWildcardPath(rawPath);
+            if (!decodedPath.has_value()) {
+                writeErrorResponse(ctx.response, HttpStatus::kBadRequest, "400 Bad Request\n");
+                return;
+            }
+            path = *decodedPath;
+        }
+
         std::vector<std::string> segments;
-        if (!validateAndSplitStaticPath(rawPath, segments)) {
+        if (!splitStaticPath(path, segments)) {
             writeErrorResponse(ctx.response, HttpStatus::kBadRequest, "400 Bad Request\n");
             return;
         }
@@ -428,34 +439,24 @@ std::shared_ptr<StaticFileHandler> StaticFileHandler::create(const StaticFileCon
 Handler StaticFileHandler::makeHandler() const {
     const std::shared_ptr<const Impl> impl = impl_;
     return [impl](RequestContext& ctx) {
-        const auto rawParam = ctx.params.get(impl->config.paramName);
-        if (!rawParam.has_value()) {
-            writeErrorResponse(ctx.response, HttpStatus::kBadRequest, "400 Bad Request\n");
-            return;
-        }
-        impl->serve(ctx, *rawParam);
+        impl->serveWildcard(ctx);
     };
 }
 
 Handler StaticFileHandler::makeFixedFileHandler(std::string relativePath) const {
     const std::shared_ptr<const Impl> impl = impl_;
     return [impl, path = std::move(relativePath)](RequestContext& ctx) {
-        impl->serve(ctx, path);
+        impl->serve(ctx, path, StaticPathType::kLiteral);
     };
 }
 
 void StaticFileHandler::handleRequest(RequestContext& ctx) const {
-    const auto rawParam = ctx.params.get(impl_->config.paramName);
-    if (!rawParam.has_value()) {
-        writeErrorResponse(ctx.response, HttpStatus::kBadRequest, "400 Bad Request\n");
-        return;
-    }
-    impl_->serve(ctx, *rawParam);
+    impl_->serveWildcard(ctx);
 }
 
 void StaticFileHandler::handleFixedFile(RequestContext& ctx,
                                         std::string_view relativePath) const {
-    impl_->serve(ctx, relativePath);
+    impl_->serve(ctx, relativePath, StaticPathType::kLiteral);
 }
 
 const StaticFileConfig& StaticFileHandler::config() const noexcept {
