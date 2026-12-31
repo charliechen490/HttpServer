@@ -6,7 +6,9 @@
 set -euo pipefail
 
 BINARY="./build/release/examples/httpserver_demo"
+BINARY_EXPLICIT=0
 BUILD_IF_MISSING=0
+CALLER_PWD="$(pwd)"
 
 usage() {
     cat <<'EOF'
@@ -36,8 +38,8 @@ require_opt_val() {
 
 while [[ "$#" -gt 0 ]]; do
     case "$1" in
-        --binary=*) BINARY="${1#*=}"; shift ;;
-        --binary) require_opt_val "$1" "$#"; BINARY="$2"; shift 2 ;;
+        --binary=*) BINARY="${1#*=}"; BINARY_EXPLICIT=1; shift ;;
+        --binary) require_opt_val "$1" "$#"; BINARY="$2"; BINARY_EXPLICIT=1; shift 2 ;;
         --build) BUILD_IF_MISSING=1; shift ;;
         --help|-h) usage; exit 0 ;;
         *)
@@ -56,6 +58,9 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+if [[ "${BINARY_EXPLICIT}" -eq 1 && "${BINARY}" != /* ]]; then
+    BINARY="${CALLER_PWD}/${BINARY}"
+fi
 cd "${REPO_ROOT}"
 
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/httpserver-bench-smoke.XXXXXX")"
@@ -69,9 +74,15 @@ expect_exit() {
     local label="$2"
     shift 2
     local rc=0
-    "$@" >/dev/null 2>&1 || rc=$?
+    local out=""
+    out="$("$@" 2>&1)" || rc=$?
     if [[ "${rc}" -ne "${expected}" ]]; then
         echo "FAIL: ${label} (expected exit ${expected}, got ${rc})" >&2
+        if [[ -n "${out}" ]]; then
+            echo "--- captured output ---" >&2
+            printf '%s\n' "${out}" >&2
+            echo "-----------------------" >&2
+        fi
         exit 1
     fi
     echo "PASS: ${label} (exit=${rc})"
@@ -84,20 +95,17 @@ expect_exit 2 "slow_client_and_sigterm.sh --port missing value" \
     ./benchmarks/scripts/slow_client_and_sigterm.sh --port
 expect_exit 2 "preflight.sh fails on missing binary" \
     ./benchmarks/preflight.sh --binary "${TMP_ROOT}/does_not_exist"
-
-skip_rc=0
-./benchmarks/preflight.sh --skip-binary --binary "${TMP_ROOT}/does_not_exist" >/dev/null 2>&1 || skip_rc=$?
-if [[ "${skip_rc}" -eq 2 ]]; then
-    echo "FAIL: preflight.sh --skip-binary must not exit 2 on missing binary" >&2
-    exit 1
-fi
-echo "PASS: preflight.sh --skip-binary skips missing binary (exit=${skip_rc})"
+expect_exit 0 "preflight.sh --skip-binary skips missing binary" \
+    ./benchmarks/preflight.sh --skip-binary --binary "${TMP_ROOT}/does_not_exist"
 
 echo "=== [2/4] Locate or build Release binary ==="
 if [[ ! -x "${BINARY}" ]]; then
-    if [[ "${BUILD_IF_MISSING}" -eq 1 ]]; then
+    if [[ "${BUILD_IF_MISSING}" -eq 1 && "${BINARY_EXPLICIT}" -eq 0 ]]; then
         cmake --preset release
         cmake --build --preset release --target httpserver_demo
+    elif [[ "${BUILD_IF_MISSING}" -eq 1 ]]; then
+        echo "Error: custom --binary='${BINARY}' not found; --build only builds the default Release target." >&2
+        exit 1
     else
         echo "Error: executable not found at '${BINARY}'. Pass --build or build Release first." >&2
         exit 1
@@ -129,6 +137,9 @@ echo "=== [4/4] Verify generated benchmark artifacts ==="
 for required in \
     "${OUT_DIR}/summary.md" \
     "${OUT_DIR}/preflight.txt" \
+    "${OUT_DIR}/scenario_1_keepalive_io1/metrics_delta.txt" \
+    "${OUT_DIR}/scenario_2_https_tls1.2/metrics_delta.txt" \
+    "${OUT_DIR}/scenario_2_https_tls1.3/metrics_delta.txt" \
     "${OUT_DIR}/scenario_5_session_mix/metrics_delta.txt" \
     "${OUT_DIR}/scenario_6_slow_client_sigterm/summary.txt"; do
     if [[ ! -s "${required}" ]]; then

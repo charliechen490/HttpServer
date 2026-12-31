@@ -7,7 +7,7 @@ Review-time judgement standards enforced by `/code-review`. Mechanical invariant
 - **Honor `GLOSSARY.md` ownership and ADRs**: **Connections** and **Transports** belong exclusively to their owning **Sub Loop** (or **Main Loop** in single-loop mode) and are addressed cross-thread only via **ConnId** (`docs/adr/0001`, `0002`, `0003`). Flag any design that weakens an ADR unless explicitly reopening it.
 - **Avoid nested locks**: Release a shard or storage lock before acquiring a per-object lock (such as a `Session` mutex) or invoking user callbacks.
 - **Make leases and teardown exception-safe**: Acquire bounded resources (such as **Offload Quota** or session capacity) via RAII or explicit rollback on every throw and early-return path. Keep buffer shrink, close, and stop barriers `noexcept` where failure cannot be recovered.
-- **Honor member destruction order**: Declare thread pools, loops, and bridges so members owning callbacks or shared state outlive threads that touch them.
+- **Honor member destruction order**: Declare **Worker Pools**, **Main/Sub Loops**, and bridges so members owning callbacks or shared state outlive threads that touch them.
 
 ## State & Single Source of Truth
 

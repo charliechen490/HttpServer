@@ -57,22 +57,36 @@ pass() {
 }
 
 echo "=== [1/5] Reference repo read-only check ==="
+kama_failed=0
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    kama_dirty="$(git status --porcelain -- Kama-HTTPServer/)"
-    if [[ -n "${kama_dirty}" ]]; then
-        echo "${kama_dirty}" >&2
-        fail "Kama-HTTPServer/ must remain strictly read-only"
-    else
-        pass "Kama-HTTPServer/ is clean"
+    kama_tracked="$(git ls-files -- Kama-HTTPServer/)"
+    kama_status="$(git status --porcelain -- Kama-HTTPServer/)"
+    if [[ -n "${kama_tracked}" || -n "${kama_status}" ]]; then
+        [[ -n "${kama_tracked}" ]] && printf '%s\n' "${kama_tracked}" >&2
+        [[ -n "${kama_status}" ]] && printf '%s\n' "${kama_status}" >&2
+        fail "Kama-HTTPServer/ must never be tracked or modified in parent repo"
+        kama_failed=1
     fi
-else
-    echo "SKIP: not inside a git worktree"
+fi
+if [[ -e "Kama-HTTPServer/.git" ]]; then
+    kama_nested="$(git -C Kama-HTTPServer status --porcelain)"
+    if [[ -n "${kama_nested}" ]]; then
+        printf '%s\n' "${kama_nested}" >&2
+        fail "Kama-HTTPServer/ nested repository has local modifications"
+        kama_failed=1
+    fi
+fi
+if [[ "${kama_failed}" -eq 0 ]]; then
+    pass "Kama-HTTPServer/ is clean"
 fi
 
 echo "=== [2/5] Public header hygiene (include/httpserver/**) ==="
-header_pattern='^[[:space:]]*#[[:space:]]*include[[:space:]]*[<"](sys/|openssl/|unistd\.h|fcntl\.h|poll\.h|signal\.h|pthread\.h|linux/|nlohmann/)'
-header_hits="$(grep -rnE "${header_pattern}" include/httpserver || true)"
-if [[ -n "${header_hits}" ]]; then
+header_pattern='^[[:space:]]*#[[:space:]]*include[[:space:]]*[<"](sys/|openssl/|netinet/|arpa/|linux/|nlohmann/|unistd\.h|fcntl\.h|poll\.h|signal\.h|pthread\.h|netdb\.h|dirent\.h|sched\.h|dlfcn\.h|syscall\.h)'
+header_rc=0
+header_hits="$(grep -rnE "${header_pattern}" include/httpserver)" || header_rc=$?
+if [[ "${header_rc}" -gt 1 ]]; then
+    fail "public header hygiene grep failed (exit ${header_rc})"
+elif [[ -n "${header_hits}" ]]; then
     echo "${header_hits}" >&2
     fail "forbidden OS/OpenSSL/nlohmann include in public headers"
 else
@@ -80,9 +94,12 @@ else
 fi
 
 echo "=== [3/5] Core isolation & banned APIs (src/**) ==="
-src_pattern='nlohmann|\.detach\(|(^|[^[:alnum:]_])sendfile[[:space:]]*\('
-src_hits="$(grep -rnE "${src_pattern}" src || true)"
-if [[ -n "${src_hits}" ]]; then
+src_pattern='nlohmann|(\.|->)[[:space:]]*detach[[:space:]]*\(|(^|[^[:alnum:]_])sendfile[[:space:]]*\('
+src_rc=0
+src_hits="$(grep -rnE "${src_pattern}" src)" || src_rc=$?
+if [[ "${src_rc}" -gt 1 ]]; then
+    fail "core isolation grep failed (exit ${src_rc})"
+elif [[ -n "${src_hits}" ]]; then
     echo "${src_hits}" >&2
     fail "forbidden nlohmann / .detach() / sendfile() usage in src/"
 else
@@ -90,9 +107,21 @@ else
 fi
 
 echo "=== [4/5] Explicit CMake source lists (no file(GLOB)) ==="
-cmake_hits=""
-for cmake_file in CMakeLists.txt tests/CMakeLists.txt examples/CMakeLists.txt; do
-    if [[ -f "${cmake_file}" ]]; then
+CMAKE_FILES=()
+while IFS= read -r cmake_path; do
+    CMAKE_FILES+=("${cmake_path}")
+done < <(
+    find . \
+        \( -path './.git' -o -path './build' -o -path './Kama-HTTPServer' -o -path './.scratch' -o -path './.dev-certs' \) -prune \
+        -o -type f \( -name 'CMakeLists.txt' -o -name '*.cmake' \) -print \
+    | sed 's|^\./||' | LC_ALL=C sort
+)
+
+if [[ "${#CMAKE_FILES[@]}" -eq 0 ]]; then
+    fail "no CMakeLists.txt or *.cmake files found"
+else
+    cmake_hits=""
+    for cmake_file in "${CMAKE_FILES[@]}"; do
         hits="$(awk -v f="${cmake_file}" '
             /^[[:space:]]*#/ { next }
             tolower($0) ~ /file[[:space:]]*\([[:space:]]*glob/ { printf "%s:%d:%s\n", f, NR, $0 }
@@ -100,13 +129,13 @@ for cmake_file in CMakeLists.txt tests/CMakeLists.txt examples/CMakeLists.txt; d
         if [[ -n "${hits}" ]]; then
             cmake_hits="${cmake_hits}${hits}"$'\n'
         fi
+    done
+    if [[ -n "${cmake_hits}" ]]; then
+        printf '%s' "${cmake_hits}" >&2
+        fail "file(GLOB ...) is forbidden in CMake files"
+    else
+        pass "CMake source lists are explicit (${#CMAKE_FILES[@]} files)"
     fi
-done
-if [[ -n "${cmake_hits}" ]]; then
-    printf '%s' "${cmake_hits}" >&2
-    fail "file(GLOB ...) is forbidden in CMakeLists.txt"
-else
-    pass "CMake source lists are explicit"
 fi
 
 echo "=== [5/5] Shell script syntax & shellcheck ==="

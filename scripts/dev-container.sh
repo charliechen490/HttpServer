@@ -57,6 +57,8 @@ if [[ "${HTTPSERVER_NO_CCACHE:-0}" != "1" ]]; then
         -v "${CCACHE_VOLUME}:/root/.cache/ccache"
         -e "CCACHE_DIR=/root/.cache/ccache"
     )
+else
+    CCACHE_ARGS=(-e "CCACHE_DISABLE=1")
 fi
 
 exec docker run --rm \

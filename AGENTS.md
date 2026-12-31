@@ -1,6 +1,6 @@
 # AGENTS.md
 
-`/Users/charlie/repos/HttpServer/` 的 Agent 全局约束与入口导航。本仓库是纯 Linux C++17 HTTP/HTTPS 服务框架（宿主机 macOS 通过 Docker Ubuntu 24.04 容器构建与测试）。
+本仓库是纯 Linux C++17 HTTP/HTTPS 服务框架（宿主机 macOS 通过 Docker Ubuntu 24.04 容器构建与测试），本文件提供 Agent 全局约束与入口导航。
 
 ## 硬性约束
 
@@ -26,7 +26,7 @@
 
 | 关注主题 | 查阅文档 |
 | --- | --- |
-| 自研模块路径索引（`net`/`transport`/`http`/`router`/`middleware`/`session`/`log`/`metrics`） | `docs/INDEX.md` |
+| 自研核心模块路径与测试索引 | `docs/INDEX.md` |
 | 核心领域术语与不可违背的架构决策 | `GLOSSARY.md`、`docs/adr/` |
 | 代码评审判断规范（`/code-review` 必读；机械检查由 `scripts/check.sh` 负责） | `CODING_STANDARDS.md` |
 | Linux 裸机预检、6 场景压测套件与报告模板 | `benchmarks/REPORT_TEMPLATE.md` |
