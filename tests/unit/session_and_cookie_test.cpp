@@ -309,7 +309,7 @@ TEST(SessionManagerTest, SlidingRenewalWhenBelowHalfTtlAndPreventsMaxAgeZero) {
     EXPECT_EQ(manager.activeSessions(), 0U);
 }
 
-TEST(SessionManagerTest, SubSecondRemainingLifetimeDoesNotEmitMaxAgeZero) {
+TEST(SessionManagerTest, SubSecondSessionsReportMaxAgeOneAndExpireAtTtl) {
     auto clock = std::make_shared<FakeClock>();
     httpserver::SessionConfig cfg;
     cfg.ttl = std::chrono::milliseconds{800};

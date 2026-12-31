@@ -7,9 +7,9 @@
 **Status:** done
 
 **References:**
-- `src/session/session_manager.cpp`（`L78` `initialMaxAgeSeconds`、`L141` `createSession`、`L251` `regenerateId`）
-- `tests/unit/session_and_cookie_test.cpp`（`L307` `SubSecondRemainingLifetimeDoesNotEmitMaxAgeZero`）
-- `tests/integration/session_integration_test.cpp`（`L305` `MainLoopTimerSweepsExpiredSessionsWithoutExtraThread`）
+- `src/session/session_manager.cpp`（`L78` `initialMaxAgeSeconds`、`L129` `createSession`、`L216` `regenerateId`）
+- `tests/unit/session_and_cookie_test.cpp`（`L312` `SubSecondSessionsReportMaxAgeOneAndExpireAtTtl`）
+- `tests/integration/session_integration_test.cpp`（`L305` `SubSecondSessionCookiesAndServerExpiry`、`L388` `MainLoopTimerSweepsExpiredSessionsWithoutExtraThread`）
 - RFC 6265 §5.2.2（`Max-Age <= 0` 表示立即过期删除）
 
 ## Acceptance Criteria
