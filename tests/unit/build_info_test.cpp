@@ -28,9 +28,9 @@ TEST(BuildInfoTest, FormatsBuildMetadataSummary) {
     EXPECT_NE(formatted.find("Sanitizers: " + std::string(info.sanitizers)), std::string::npos);
 }
 
-TEST(BuildInfoTest, LinksOpenSsl3Privately) {
-    const std::string_view version = httpserver::detail::opensslVersionText();
-    EXPECT_NE(version.find("OpenSSL 3."), std::string_view::npos) << "Actual: " << version;
+TEST(BuildInfoTest, FormatsRuntimeOpenSslVersion) {
+    const std::string formatted = httpserver::formatBuildInfo();
+    EXPECT_NE(formatted.find(" | OpenSSL 3."), std::string::npos) << "Actual: " << formatted;
 }
 
 } // namespace
