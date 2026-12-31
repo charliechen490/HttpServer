@@ -4,11 +4,31 @@
 
 namespace httpserver {
 
-TransportStatus PlainTransport::onWireInput(Buffer& wireInput,
-                                             Buffer& appInput,
-                                             Buffer& /*wireOutput*/) {
+TransportStep PlainTransport::makeStep(TransportStatus status) const noexcept {
+    TransportStep step;
+    step.status = status;
+    if (localShutdownQueued_) {
+        step.phase = TransportPhase::kLocalShutdownQueued;
+    } else if (peerClosed_) {
+        step.phase = TransportPhase::kPeerClosedWritable;
+    } else {
+        step.phase = TransportPhase::kOpen;
+    }
+    step.wireReadNeed = WireReadNeed::kNone;
+    step.needsClosingWireDiscard = false;
+    step.needsOutboundFlush = false;
+    return step;
+}
+
+TransportStep PlainTransport::state() const noexcept {
+    return makeStep(TransportStatus::kOk);
+}
+
+TransportStep PlainTransport::onWireInput(Buffer& wireInput,
+                                          Buffer& appInput,
+                                          Buffer& /*wireOutput*/) {
     if (wireInput.empty()) {
-        return TransportStatus::kOk;
+        return makeStep(TransportStatus::kOk);
     }
     if (appInput.empty()) {
         appInput.swap(wireInput);
@@ -16,43 +36,43 @@ TransportStatus PlainTransport::onWireInput(Buffer& wireInput,
         appInput.append(wireInput.readableView());
         wireInput.retrieveAll();
     }
-    return TransportStatus::kOk;
+    return makeStep(TransportStatus::kOk);
 }
 
-TransportStatus PlainTransport::onWireEof(Buffer& wireInput,
-                                           Buffer& appInput,
-                                           Buffer& wireOutput) {
+TransportStep PlainTransport::onWireEof(Buffer& wireInput,
+                                        Buffer& appInput,
+                                        Buffer& wireOutput) {
     (void)onWireInput(wireInput, appInput, wireOutput);
     peerClosed_ = true;
-    return TransportStatus::kClosed;
+    return makeStep(TransportStatus::kClosed);
 }
 
-TransportStatus PlainTransport::discardWireInput(Buffer& wireInput) {
+TransportStep PlainTransport::discardWireInput(Buffer& wireInput) {
     wireInput.retrieveAll();
-    return TransportStatus::kOk;
+    return makeStep(TransportStatus::kOk);
 }
 
-TransportStatus PlainTransport::discardWireEof(Buffer& wireInput) {
+TransportStep PlainTransport::discardWireEof(Buffer& wireInput) {
     wireInput.retrieveAll();
     peerClosed_ = true;
-    return TransportStatus::kClosed;
+    return makeStep(TransportStatus::kClosed);
 }
 
-TransportStatus PlainTransport::writePlaintext(std::string_view plaintext, Buffer& wireOutput) {
+TransportStep PlainTransport::writePlaintext(std::string_view plaintext, Buffer& wireOutput) {
     if (localShutdownQueued_) {
-        return TransportStatus::kClosed;
+        return makeStep(TransportStatus::kClosed);
     }
     wireOutput.append(plaintext);
-    return TransportStatus::kOk;
+    return makeStep(TransportStatus::kOk);
 }
 
-TransportStatus PlainTransport::flushOutbound(Buffer& /*wireOutput*/) {
-    return TransportStatus::kOk;
+TransportStep PlainTransport::flushOutbound(Buffer& /*wireOutput*/) {
+    return makeStep(TransportStatus::kOk);
 }
 
-TransportStatus PlainTransport::initiateShutdown(Buffer& /*wireOutput*/) {
+TransportStep PlainTransport::initiateShutdown(Buffer& /*wireOutput*/) {
     localShutdownQueued_ = true;
-    return TransportStatus::kClosed;
+    return makeStep(TransportStatus::kClosed);
 }
 
 } // namespace httpserver

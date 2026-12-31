@@ -50,46 +50,45 @@ TlsTransport::TlsTransport(std::shared_ptr<const TlsContext::Impl> ctxImpl,
       wbio_(wbio),
       limits_(limits) {}
 
-bool TlsTransport::allowsWriteAfterPeerClose() const noexcept {
-    if (fatalError_ || shutdownInitiated_ || localCloseNotifyQueued_) {
-        return false;
+TransportPhase TlsTransport::currentPhase() const noexcept {
+    if (!handshakeComplete_) {
+        return TransportPhase::kHandshaking;
     }
-    if (!peerCloseNotifyReceived_) {
-        return handshakeComplete_;
+    if (localCloseNotifyQueued_) {
+        return TransportPhase::kLocalShutdownQueued;
     }
-    // RFC 8446 §6.1: TLS 1.3 allows completing already-admitted writes after peer close_notify.
-    // RFC 5246 §7.2.1: TLS 1.2 does not.
-    return negotiatedVersion_ >= TLS1_3_VERSION;
+    if (peerCloseNotifyReceived_) {
+        // RFC 8446 §6.1: TLS 1.3 allows completing already-admitted writes after peer close_notify.
+        // RFC 5246 §7.2.1: TLS 1.2 forbids further application writes after peer close_notify.
+        return negotiatedVersion_ >= TLS1_3_VERSION ? TransportPhase::kPeerClosedWritable
+                                                    : TransportPhase::kPeerClosedReadOnly;
+    }
+    return TransportPhase::kOpen;
 }
 
-bool TlsTransport::needsWireInput() const noexcept {
+WireReadNeed TlsTransport::currentWireReadNeed() const noexcept {
     if (fatalError_) {
-        return false;
+        return WireReadNeed::kNone;
     }
     if (!handshakeComplete_) {
-        return handshakeWantsRead_;
+        return handshakeWantsRead_ ? WireReadNeed::kForProgress : WireReadNeed::kNone;
     }
-    if (pendingWriteNeed_ == PendingWriteNeed::kWantRead) {
-        return true;
+    if (pendingWriteNeed_ == PendingWriteNeed::kWantRead || shutdownWantsRead_) {
+        return WireReadNeed::kForWrite;
     }
     if (lastReadWantedMoreWire_ && !peerCloseNotifyReceived_) {
-        return true;
+        return WireReadNeed::kForProgress;
     }
-    return false;
+    return WireReadNeed::kNone;
 }
 
-bool TlsTransport::needsWireInputForWrite() const noexcept {
-    if (fatalError_) {
-        return false;
-    }
-    if (!handshakeComplete_) {
-        return handshakeWantsRead_;
-    }
-    return pendingWriteNeed_ == PendingWriteNeed::kWantRead;
+bool TlsTransport::currentNeedsClosingWireDiscard() const noexcept {
+    return !fatalError_ && !peerCloseNotifyReceived_;
 }
 
-bool TlsTransport::needsOutboundContinuation() const noexcept {
-    if (fatalError_) {
+bool TlsTransport::currentNeedsOutboundFlush(WireReadNeed readNeed) const noexcept {
+    // Hard invariant: when wireReadNeed == kForWrite, needsOutboundFlush MUST be false.
+    if (fatalError_ || readNeed == WireReadNeed::kForWrite) {
         return false;
     }
     if (pendingWbioBytes() > 0) {
@@ -102,6 +101,20 @@ bool TlsTransport::needsOutboundContinuation() const noexcept {
         return true;
     }
     return false;
+}
+
+TransportStep TlsTransport::makeStep(TransportStatus status) const noexcept {
+    TransportStep step;
+    step.status = status;
+    step.phase = currentPhase();
+    step.wireReadNeed = currentWireReadNeed();
+    step.needsClosingWireDiscard = currentNeedsClosingWireDiscard();
+    step.needsOutboundFlush = currentNeedsOutboundFlush(step.wireReadNeed);
+    return step;
+}
+
+TransportStep TlsTransport::state() const noexcept {
+    return makeStep(fatalError_ ? TransportStatus::kError : TransportStatus::kOk);
 }
 
 std::size_t TlsTransport::pendingRbioBytes() const noexcept {
@@ -165,6 +178,7 @@ void TlsTransport::markFatalError(bool checkUnexpectedEof) noexcept {
     fatalError_ = true;
     handshakeWantsRead_ = false;
     lastReadWantedMoreWire_ = false;
+    shutdownWantsRead_ = false;
     pendingWriteNeed_ = PendingWriteNeed::kNone;
     pendingPlaintext_.retrieveAll();
 }
@@ -246,7 +260,7 @@ bool TlsTransport::drainWbio(Buffer& wireOutput) {
     return true;
 }
 
-TransportStatus TlsTransport::advanceHandshake(Buffer& wireOutput) {
+TlsTransport::IoResult TlsTransport::advanceHandshake(Buffer& wireOutput) {
     ERR_clear_error();
     const int ret = SSL_do_handshake(ssl_.get());
     if (ret == 1) {
@@ -254,9 +268,9 @@ TransportStatus TlsTransport::advanceHandshake(Buffer& wireOutput) {
         handshakeWantsRead_ = false;
         negotiatedVersion_ = SSL_version(ssl_.get());
         if (!drainWbio(wireOutput)) {
-            return TransportStatus::kError;
+            return IoResult::kError;
         }
-        return TransportStatus::kOk;
+        return IoResult::kOk;
     }
 
     // Failure: query SSL_get_error() on the same thread BEFORE touching wbio_.
@@ -264,37 +278,37 @@ TransportStatus TlsTransport::advanceHandshake(Buffer& wireOutput) {
     if (sslErr == SSL_ERROR_WANT_READ) {
         handshakeWantsRead_ = true;
         if (!drainWbio(wireOutput)) {
-            return TransportStatus::kError;
+            return IoResult::kError;
         }
-        return TransportStatus::kWantRead;
+        return IoResult::kWantRead;
     }
     if (sslErr == SSL_ERROR_WANT_WRITE) {
         handshakeWantsRead_ = false;
         if (!drainWbio(wireOutput)) {
-            return TransportStatus::kError;
+            return IoResult::kError;
         }
-        return TransportStatus::kWantWrite;
+        return IoResult::kWantWrite;
     }
 
     markFatalError(true);
-    return TransportStatus::kError;
+    return IoResult::kError;
 }
 
-TransportStatus TlsTransport::submitInflightChunk(Buffer& wireOutput) {
+TlsTransport::IoResult TlsTransport::submitInflightChunk(Buffer& wireOutput) {
     ERR_clear_error();
     std::size_t written = 0;
     const int ret = SSL_write_ex(ssl_.get(), inflightChunk_.get(), inflightLen_, &written);
     if (ret == 1) {
         if (written != inflightLen_) {
             markFatalError(false);
-            return TransportStatus::kError;
+            return IoResult::kError;
         }
         inflightLen_ = 0;
         pendingWriteNeed_ = PendingWriteNeed::kNone;
         if (!drainWbio(wireOutput)) {
-            return TransportStatus::kError;
+            return IoResult::kError;
         }
-        return TransportStatus::kOk;
+        return IoResult::kOk;
     }
 
     // Failure: query SSL_get_error() on the same thread BEFORE touching wbio_.
@@ -302,41 +316,42 @@ TransportStatus TlsTransport::submitInflightChunk(Buffer& wireOutput) {
     if (sslErr == SSL_ERROR_WANT_WRITE) {
         pendingWriteNeed_ = PendingWriteNeed::kWantWrite;
         if (!drainWbio(wireOutput)) {
-            return TransportStatus::kError;
+            return IoResult::kError;
         }
-        return TransportStatus::kWantWrite;
+        return IoResult::kWantWrite;
     }
     if (sslErr == SSL_ERROR_WANT_READ) {
         pendingWriteNeed_ = PendingWriteNeed::kWantRead;
         if (!drainWbio(wireOutput)) {
-            return TransportStatus::kError;
+            return IoResult::kError;
         }
-        return TransportStatus::kWantRead;
+        return IoResult::kWantRead;
     }
 
     markFatalError(true);
-    return TransportStatus::kError;
+    return IoResult::kError;
 }
 
-TransportStatus TlsTransport::retryPendingWriteIfNeeded(Buffer& wireOutput, bool onWireRead) {
+TlsTransport::IoResult TlsTransport::retryPendingWriteIfNeeded(Buffer& wireOutput,
+                                                               bool onWireRead) {
     if (pendingWriteNeed_ == PendingWriteNeed::kNone) {
-        return TransportStatus::kOk;
+        return IoResult::kOk;
     }
     if (onWireRead && pendingWriteNeed_ != PendingWriteNeed::kWantRead) {
-        return TransportStatus::kOk;
+        return IoResult::kOk;
     }
     if (inflightLen_ == 0 || inflightChunk_ == nullptr) {
         pendingWriteNeed_ = PendingWriteNeed::kNone;
-        return TransportStatus::kOk;
+        return IoResult::kOk;
     }
     return submitInflightChunk(wireOutput);
 }
 
-TransportStatus TlsTransport::encryptPendingPlaintext(Buffer& wireOutput) {
+TlsTransport::IoResult TlsTransport::encryptPendingPlaintext(Buffer& wireOutput) {
     while (!fatalError_ && (inflightLen_ > 0 || !pendingPlaintext_.empty())) {
         if (pendingWriteNeed_ != PendingWriteNeed::kNone) {
-            const TransportStatus retry = retryPendingWriteIfNeeded(wireOutput, false);
-            if (retry != TransportStatus::kOk) {
+            const IoResult retry = retryPendingWriteIfNeeded(wireOutput, false);
+            if (retry != IoResult::kOk) {
                 return retry;
             }
             continue;
@@ -345,7 +360,7 @@ TransportStatus TlsTransport::encryptPendingPlaintext(Buffer& wireOutput) {
         // Ciphertext pacing watermark: prioritize flushing existing wire ciphertext
         // rather than encrypting further plaintext ahead of slow socket drains.
         if (wireOutput.readableBytes() >= limits_.ciphertextPacingWaterMark) {
-            return TransportStatus::kWantWrite;
+            return IoResult::kWantWrite;
         }
 
         if (inflightLen_ == 0) {
@@ -354,7 +369,7 @@ TransportStatus TlsTransport::encryptPendingPlaintext(Buffer& wireOutput) {
                                        pendingWbioBytes(),
                                        kTlsRecordExpansionAllowance)) {
                 markFatalError(false);
-                return TransportStatus::kError;
+                return IoResult::kError;
             }
 
             if (!inflightChunk_) {
@@ -367,67 +382,75 @@ TransportStatus TlsTransport::encryptPendingPlaintext(Buffer& wireOutput) {
             inflightLen_ = chunkLen;
         }
 
-        const TransportStatus wr = submitInflightChunk(wireOutput);
-        if (wr != TransportStatus::kOk) {
+        const IoResult wr = submitInflightChunk(wireOutput);
+        if (wr != IoResult::kOk) {
             return wr;
         }
     }
 
-    return fatalError_ ? TransportStatus::kError : TransportStatus::kOk;
+    return fatalError_ ? IoResult::kError : IoResult::kOk;
 }
 
-TransportStatus TlsTransport::tryEmitCloseNotify(Buffer& wireOutput) {
+TlsTransport::IoResult TlsTransport::tryEmitCloseNotify(Buffer& wireOutput) {
     if (fatalError_) {
-        return TransportStatus::kError;
+        return IoResult::kError;
     }
     if (localCloseNotifyQueued_) {
+        shutdownWantsRead_ = false;
         if (!drainWbio(wireOutput)) {
-            return TransportStatus::kError;
+            return IoResult::kError;
         }
-        return shutdownComplete_ ? TransportStatus::kClosed : TransportStatus::kOk;
+        return shutdownComplete_ ? IoResult::kClosed : IoResult::kOk;
     }
 
     ERR_clear_error();
     const int ret = SSL_shutdown(ssl_.get());
     if (ret == 1) {
+        shutdownWantsRead_ = false;
         localCloseNotifyQueued_ = true;
         peerCloseNotifyReceived_ = true;
         shutdownComplete_ = true;
         if (!drainWbio(wireOutput)) {
-            return TransportStatus::kError;
+            return IoResult::kError;
         }
-        return TransportStatus::kClosed;
+        return IoResult::kClosed;
     }
     if (ret == 0) {
         // Normal intermediate state: close_notify written to wbio.
         // MUST NOT call SSL_get_error(ssl, 0).
+        shutdownWantsRead_ = false;
         localCloseNotifyQueued_ = true;
-        if (!drainWbio(wireOutput)) {
-            return TransportStatus::kError;
+        if (peerCloseNotifyReceived_) {
+            shutdownComplete_ = true;
         }
-        return peerCloseNotifyReceived_ ? TransportStatus::kClosed : TransportStatus::kOk;
+        if (!drainWbio(wireOutput)) {
+            return IoResult::kError;
+        }
+        return peerCloseNotifyReceived_ ? IoResult::kClosed : IoResult::kOk;
     }
 
     // Only ret < 0 calls SSL_get_error().
     const int sslErr = SSL_get_error(ssl_.get(), ret);
     if (sslErr == SSL_ERROR_WANT_WRITE) {
+        shutdownWantsRead_ = false;
         if (!drainWbio(wireOutput)) {
-            return TransportStatus::kError;
+            return IoResult::kError;
         }
-        return TransportStatus::kWantWrite;
+        return IoResult::kWantWrite;
     }
     if (sslErr == SSL_ERROR_WANT_READ) {
+        shutdownWantsRead_ = true;
         if (!drainWbio(wireOutput)) {
-            return TransportStatus::kError;
+            return IoResult::kError;
         }
-        return TransportStatus::kWantRead;
+        return IoResult::kWantRead;
     }
 
     markFatalError(true);
-    return TransportStatus::kError;
+    return IoResult::kError;
 }
 
-TransportStatus TlsTransport::handlePeerCloseNotify(Buffer& wireOutput) {
+TlsTransport::IoResult TlsTransport::handlePeerCloseNotify(Buffer& wireOutput) {
     peerCloseNotifyReceived_ = true;
     lastReadWantedMoreWire_ = false;
 
@@ -438,18 +461,17 @@ TransportStatus TlsTransport::handlePeerCloseNotify(Buffer& wireOutput) {
         if (inflightLen_ > 0 || pendingWriteNeed_ != PendingWriteNeed::kNone ||
             pendingWbioBytes() > 0 || !wireOutput.empty()) {
             markFatalError(false);
-            return TransportStatus::kError;
+            return IoResult::kError;
         }
 
-        // Discard unencrypted plaintext and reply close_notify promptly.
+        // Discard unencrypted plaintext and transition to kPeerClosedReadOnly
+        // (or kLocalShutdownQueued if local close_notify was already queued).
+        // Caller finishes shutdown by invoking initiateShutdown().
         pendingPlaintext_.retrieveAll();
-        shutdownInitiated_ = true;
-        const TransportStatus shutStatus = tryEmitCloseNotify(wireOutput);
-        if (shutStatus == TransportStatus::kError || !localCloseNotifyQueued_) {
-            markFatalError(false);
-            return TransportStatus::kError;
+        if (localCloseNotifyQueued_) {
+            shutdownComplete_ = true;
         }
-        return TransportStatus::kClosed;
+        return IoResult::kClosed;
     }
 
     // TLS 1.3 (RFC 8446 §6.1): keep pendingPlaintext_ and let Connection finish
@@ -457,10 +479,12 @@ TransportStatus TlsTransport::handlePeerCloseNotify(Buffer& wireOutput) {
     if (localCloseNotifyQueued_) {
         shutdownComplete_ = true;
     }
-    return TransportStatus::kClosed;
+    return IoResult::kClosed;
 }
 
-TransportStatus TlsTransport::readAppData(Buffer& appInput, Buffer& wireOutput, bool fromEof) {
+TlsTransport::IoResult TlsTransport::readAppData(Buffer& appInput,
+                                                 Buffer& wireOutput,
+                                                 bool fromEof) {
     char scratch[kReadScratchSize];
     for (;;) {
         ERR_clear_error();
@@ -472,7 +496,7 @@ TransportStatus TlsTransport::readAppData(Buffer& appInput, Buffer& wireOutput, 
                 appInput.append(scratch, readBytes);
             }
             if (!drainWbio(wireOutput)) {
-                return TransportStatus::kError;
+                return IoResult::kError;
             }
             continue;
         }
@@ -481,38 +505,38 @@ TransportStatus TlsTransport::readAppData(Buffer& appInput, Buffer& wireOutput, 
         const int sslErr = SSL_get_error(ssl_.get(), ret);
         if (sslErr == SSL_ERROR_ZERO_RETURN) {
             if (!drainWbio(wireOutput)) {
-                return TransportStatus::kError;
+                return IoResult::kError;
             }
             return handlePeerCloseNotify(wireOutput);
         }
         if (sslErr == SSL_ERROR_WANT_READ) {
             if (!drainWbio(wireOutput)) {
-                return TransportStatus::kError;
+                return IoResult::kError;
             }
             if (fromEof) {
                 // Unexpected EOF without close_notify after switching rbio to EOF=0.
                 lastReadWantedMoreWire_ = false;
                 unexpectedEof_ = true;
                 markFatalError(false);
-                return TransportStatus::kError;
+                return IoResult::kError;
             }
             lastReadWantedMoreWire_ = true;
-            return TransportStatus::kWantRead;
+            return IoResult::kWantRead;
         }
         if (sslErr == SSL_ERROR_WANT_WRITE) {
             if (!drainWbio(wireOutput)) {
-                return TransportStatus::kError;
+                return IoResult::kError;
             }
             lastReadWantedMoreWire_ = false;
-            return TransportStatus::kWantWrite;
+            return IoResult::kWantWrite;
         }
 
         markFatalError(true);
-        return TransportStatus::kError;
+        return IoResult::kError;
     }
 }
 
-TransportStatus TlsTransport::discardDecryptedData(bool fromEof) {
+TlsTransport::IoResult TlsTransport::discardDecryptedData(bool fromEof) {
     char scratch[kDiscardScratchSize];
     for (;;) {
         ERR_clear_error();
@@ -531,33 +555,33 @@ TransportStatus TlsTransport::discardDecryptedData(bool fromEof) {
             if (localCloseNotifyQueued_) {
                 shutdownComplete_ = true;
             }
-            return TransportStatus::kClosed;
+            return IoResult::kClosed;
         }
         if (sslErr == SSL_ERROR_WANT_READ) {
             if (fromEof) {
                 lastReadWantedMoreWire_ = false;
                 unexpectedEof_ = true;
                 markFatalError(false);
-                return TransportStatus::kError;
+                return IoResult::kError;
             }
             lastReadWantedMoreWire_ = true;
-            return TransportStatus::kWantRead;
+            return IoResult::kWantRead;
         }
         if (sslErr == SSL_ERROR_WANT_WRITE) {
             lastReadWantedMoreWire_ = false;
-            return TransportStatus::kWantWrite;
+            return IoResult::kWantWrite;
         }
 
         markFatalError(true);
-        return TransportStatus::kError;
+        return IoResult::kError;
     }
 }
 
-TransportStatus TlsTransport::onWireInput(Buffer& wireInput,
-                                          Buffer& appInput,
-                                          Buffer& wireOutput) {
+TransportStep TlsTransport::onWireInput(Buffer& wireInput,
+                                        Buffer& appInput,
+                                        Buffer& wireOutput) {
     if (fatalError_) {
-        return TransportStatus::kError;
+        return makeStep(TransportStatus::kError);
     }
 
     bool madeProgress = true;
@@ -566,111 +590,131 @@ TransportStatus TlsTransport::onWireInput(Buffer& wireInput,
         std::size_t fedBytes = 0;
         bool hitCap = false;
         if (!feedRbio(wireInput, fedBytes, hitCap)) {
-            return TransportStatus::kError;
+            return makeStep(TransportStatus::kError);
         }
         if (fedBytes > 0) {
             madeProgress = true;
         }
 
         if (!handshakeComplete_) {
-            const TransportStatus hs = advanceHandshake(wireOutput);
-            if (hs == TransportStatus::kError) {
-                return TransportStatus::kError;
+            const IoResult hs = advanceHandshake(wireOutput);
+            if (hs == IoResult::kError) {
+                return makeStep(TransportStatus::kError);
             }
-            if (hs == TransportStatus::kOk) {
+            if (hs == IoResult::kOk) {
                 madeProgress = true;
                 // Continue loop to process any application data bundled after Finished.
             } else {
                 if (!wireInput.empty()) {
                     if (pendingInboundBytes() >= limits_.maxTlsInputBytes) {
                         markFatalError(false);
-                        return TransportStatus::kError;
+                        return makeStep(TransportStatus::kError);
                     }
                     madeProgress = true;
                     continue;
                 }
                 if (hitCap && !madeProgress) {
                     markFatalError(false);
-                    return TransportStatus::kError;
+                    return makeStep(TransportStatus::kError);
                 }
-                return hs;
+                return makeStep(TransportStatus::kOk);
             }
         }
 
         if (pendingWriteNeed_ == PendingWriteNeed::kWantRead) {
-            const TransportStatus retry = retryPendingWriteIfNeeded(wireOutput, true);
-            if (retry == TransportStatus::kError) {
-                return TransportStatus::kError;
+            const IoResult retry = retryPendingWriteIfNeeded(wireOutput, true);
+            if (retry == IoResult::kError) {
+                return makeStep(TransportStatus::kError);
             }
-            if (retry == TransportStatus::kOk) {
+            if (retry == IoResult::kOk) {
                 madeProgress = true;
-                const TransportStatus enc = encryptPendingPlaintext(wireOutput);
-                if (enc == TransportStatus::kError) {
-                    return TransportStatus::kError;
+                const IoResult enc = encryptPendingPlaintext(wireOutput);
+                if (enc == IoResult::kError) {
+                    return makeStep(TransportStatus::kError);
                 }
                 if (shutdownInitiated_ && !localCloseNotifyQueued_ &&
                     pendingPlaintext_.empty() && inflightLen_ == 0) {
-                    const TransportStatus shut = tryEmitCloseNotify(wireOutput);
-                    if (shut == TransportStatus::kError) {
-                        return TransportStatus::kError;
+                    const IoResult shut = tryEmitCloseNotify(wireOutput);
+                    if (shut == IoResult::kError) {
+                        return makeStep(TransportStatus::kError);
                     }
                 }
             } else if (!wireInput.empty()) {
                 if (pendingInboundBytes() >= limits_.maxTlsInputBytes) {
                     markFatalError(false);
-                    return TransportStatus::kError;
+                    return makeStep(TransportStatus::kError);
                 }
                 madeProgress = true;
                 continue;
             } else {
                 if (hitCap && !madeProgress) {
                     markFatalError(false);
-                    return TransportStatus::kError;
+                    return makeStep(TransportStatus::kError);
                 }
-                return retry;
+                return makeStep(TransportStatus::kOk);
+            }
+        }
+
+        if (shutdownWantsRead_) {
+            const IoResult shut = tryEmitCloseNotify(wireOutput);
+            if (shut == IoResult::kError) {
+                return makeStep(TransportStatus::kError);
+            }
+            if (shut == IoResult::kOk || shut == IoResult::kClosed) {
+                madeProgress = true;
+            } else if (!wireInput.empty()) {
+                if (pendingInboundBytes() >= limits_.maxTlsInputBytes) {
+                    markFatalError(false);
+                    return makeStep(TransportStatus::kError);
+                }
+                madeProgress = true;
+                continue;
+            } else {
+                if (hitCap && !madeProgress) {
+                    markFatalError(false);
+                    return makeStep(TransportStatus::kError);
+                }
+                return makeStep(TransportStatus::kOk);
             }
         }
 
         if (!peerCloseNotifyReceived_) {
             const std::size_t beforeInbound = pendingInboundBytes();
             const std::size_t beforeApp = appInput.readableBytes();
-            const TransportStatus rd = readAppData(appInput, wireOutput, false);
-            if (rd == TransportStatus::kError) {
-                return TransportStatus::kError;
+            const IoResult rd = readAppData(appInput, wireOutput, false);
+            if (rd == IoResult::kError) {
+                return makeStep(TransportStatus::kError);
             }
-            if (rd == TransportStatus::kClosed) {
-                return TransportStatus::kClosed;
+            if (rd == IoResult::kClosed) {
+                return makeStep(TransportStatus::kClosed);
             }
             if (pendingInboundBytes() < beforeInbound || appInput.readableBytes() > beforeApp) {
                 madeProgress = true;
             }
             if (hitCap && !madeProgress && !wireInput.empty()) {
                 markFatalError(false);
-                return TransportStatus::kError;
+                return makeStep(TransportStatus::kError);
             }
             if (wireInput.empty()) {
-                return rd;
+                return makeStep(TransportStatus::kOk);
             }
         } else {
             if (hitCap && !wireInput.empty()) {
                 markFatalError(false);
-                return TransportStatus::kError;
+                return makeStep(TransportStatus::kError);
             }
-            return TransportStatus::kClosed;
+            return makeStep(TransportStatus::kClosed);
         }
     }
 
-    if (fatalError_) {
-        return TransportStatus::kError;
-    }
-    return TransportStatus::kOk;
+    return makeStep(fatalError_ ? TransportStatus::kError : TransportStatus::kOk);
 }
 
-TransportStatus TlsTransport::onWireEof(Buffer& wireInput,
-                                        Buffer& appInput,
-                                        Buffer& wireOutput) {
+TransportStep TlsTransport::onWireEof(Buffer& wireInput,
+                                      Buffer& appInput,
+                                      Buffer& wireOutput) {
     if (fatalError_) {
-        return TransportStatus::kError;
+        return makeStep(TransportStatus::kError);
     }
 
     // Step 1: Drain any leftover wire ciphertext into rbio first.
@@ -678,31 +722,36 @@ TransportStatus TlsTransport::onWireEof(Buffer& wireInput,
         std::size_t fedBytes = 0;
         bool hitCap = false;
         if (!feedRbio(wireInput, fedBytes, hitCap)) {
-            return TransportStatus::kError;
+            return makeStep(TransportStatus::kError);
         }
         if (hitCap && fedBytes == 0) {
             markFatalError(false);
-            return TransportStatus::kError;
+            return makeStep(TransportStatus::kError);
         }
         if (!handshakeComplete_) {
-            const TransportStatus hs = advanceHandshake(wireOutput);
-            if (hs == TransportStatus::kError) {
-                return TransportStatus::kError;
+            const IoResult hs = advanceHandshake(wireOutput);
+            if (hs == IoResult::kError) {
+                return makeStep(TransportStatus::kError);
             }
         } else if (pendingWriteNeed_ == PendingWriteNeed::kWantRead) {
-            const TransportStatus retry = retryPendingWriteIfNeeded(wireOutput, true);
-            if (retry == TransportStatus::kError) {
-                return TransportStatus::kError;
+            const IoResult retry = retryPendingWriteIfNeeded(wireOutput, true);
+            if (retry == IoResult::kError) {
+                return makeStep(TransportStatus::kError);
+            }
+        } else if (shutdownWantsRead_) {
+            const IoResult shut = tryEmitCloseNotify(wireOutput);
+            if (shut == IoResult::kError) {
+                return makeStep(TransportStatus::kError);
             }
         } else if (!peerCloseNotifyReceived_) {
-            const TransportStatus rd = readAppData(appInput, wireOutput, false);
-            if (rd == TransportStatus::kError) {
-                return TransportStatus::kError;
+            const IoResult rd = readAppData(appInput, wireOutput, false);
+            if (rd == IoResult::kError) {
+                return makeStep(TransportStatus::kError);
             }
-            if (rd == TransportStatus::kClosed) {
+            if (rd == IoResult::kClosed) {
                 // Step 2: Still switch rbio to EOF=0 so state reflects true TCP EOF.
                 switchRbioToEof();
-                return TransportStatus::kClosed;
+                return makeStep(TransportStatus::kClosed);
             }
         } else {
             break;
@@ -714,47 +763,59 @@ TransportStatus TlsTransport::onWireEof(Buffer& wireInput,
 
     // Step 3: Advance TLS state machine to distinguish clean close_notify vs UNEXPECTED_EOF.
     if (!handshakeComplete_) {
-        const TransportStatus hs = advanceHandshake(wireOutput);
-        if (hs == TransportStatus::kError) {
-            return TransportStatus::kError;
+        const IoResult hs = advanceHandshake(wireOutput);
+        if (hs == IoResult::kError) {
+            return makeStep(TransportStatus::kError);
         }
         if (!handshakeComplete_) {
             unexpectedEof_ = true;
             markFatalError(false);
-            return TransportStatus::kError;
+            return makeStep(TransportStatus::kError);
         }
     }
 
     if (pendingWriteNeed_ == PendingWriteNeed::kWantRead) {
-        const TransportStatus retry = retryPendingWriteIfNeeded(wireOutput, true);
-        if (retry == TransportStatus::kError) {
-            return TransportStatus::kError;
+        const IoResult retry = retryPendingWriteIfNeeded(wireOutput, true);
+        if (retry == IoResult::kError) {
+            return makeStep(TransportStatus::kError);
         }
         if (pendingWriteNeed_ == PendingWriteNeed::kWantRead) {
             unexpectedEof_ = true;
             markFatalError(false);
-            return TransportStatus::kError;
+            return makeStep(TransportStatus::kError);
+        }
+    }
+
+    if (shutdownWantsRead_) {
+        const IoResult shut = tryEmitCloseNotify(wireOutput);
+        if (shut == IoResult::kError) {
+            return makeStep(TransportStatus::kError);
+        }
+        if (shutdownWantsRead_) {
+            unexpectedEof_ = true;
+            markFatalError(false);
+            return makeStep(TransportStatus::kError);
         }
     }
 
     if (peerCloseNotifyReceived_) {
-        return TransportStatus::kClosed;
+        return makeStep(TransportStatus::kClosed);
     }
 
-    const TransportStatus rd = readAppData(appInput, wireOutput, true);
-    if (rd == TransportStatus::kError) {
-        return TransportStatus::kError;
+    const IoResult rd = readAppData(appInput, wireOutput, true);
+    if (rd == IoResult::kError) {
+        return makeStep(TransportStatus::kError);
     }
-    return TransportStatus::kClosed;
+    return makeStep(TransportStatus::kClosed);
 }
 
-TransportStatus TlsTransport::discardWireInput(Buffer& wireInput) {
+TransportStep TlsTransport::discardWireInput(Buffer& wireInput) {
     if (fatalError_) {
-        return TransportStatus::kError;
+        return makeStep(TransportStatus::kError);
     }
     if (peerCloseNotifyReceived_) {
         wireInput.retrieveAll();
-        return TransportStatus::kClosed;
+        return makeStep(TransportStatus::kClosed);
     }
 
     bool madeProgress = true;
@@ -763,44 +824,44 @@ TransportStatus TlsTransport::discardWireInput(Buffer& wireInput) {
         std::size_t fedBytes = 0;
         bool hitCap = false;
         if (!feedRbio(wireInput, fedBytes, hitCap)) {
-            return TransportStatus::kError;
+            return makeStep(TransportStatus::kError);
         }
         if (fedBytes > 0) {
             madeProgress = true;
         }
 
         const std::size_t beforeInbound = pendingInboundBytes();
-        const TransportStatus rd = discardDecryptedData(false);
-        if (rd == TransportStatus::kError) {
-            return TransportStatus::kError;
+        const IoResult rd = discardDecryptedData(false);
+        if (rd == IoResult::kError) {
+            return makeStep(TransportStatus::kError);
         }
-        if (rd == TransportStatus::kClosed) {
+        if (rd == IoResult::kClosed) {
             wireInput.retrieveAll();
-            return TransportStatus::kClosed;
+            return makeStep(TransportStatus::kClosed);
         }
         if (pendingInboundBytes() < beforeInbound) {
             madeProgress = true;
         }
         if (hitCap && !madeProgress && !wireInput.empty()) {
             markFatalError(false);
-            return TransportStatus::kError;
+            return makeStep(TransportStatus::kError);
         }
         if (wireInput.empty()) {
-            return rd;
+            return makeStep(TransportStatus::kOk);
         }
     }
 
-    return fatalError_ ? TransportStatus::kError : TransportStatus::kOk;
+    return makeStep(fatalError_ ? TransportStatus::kError : TransportStatus::kOk);
 }
 
-TransportStatus TlsTransport::discardWireEof(Buffer& wireInput) {
+TransportStep TlsTransport::discardWireEof(Buffer& wireInput) {
     if (fatalError_) {
-        return TransportStatus::kError;
+        return makeStep(TransportStatus::kError);
     }
     if (peerCloseNotifyReceived_) {
         wireInput.retrieveAll();
         switchRbioToEof();
-        return TransportStatus::kClosed;
+        return makeStep(TransportStatus::kClosed);
     }
 
     // Step 1: Feed any leftover ciphertext before EOF.
@@ -808,20 +869,20 @@ TransportStatus TlsTransport::discardWireEof(Buffer& wireInput) {
         std::size_t fedBytes = 0;
         bool hitCap = false;
         if (!feedRbio(wireInput, fedBytes, hitCap)) {
-            return TransportStatus::kError;
+            return makeStep(TransportStatus::kError);
         }
         if (hitCap && fedBytes == 0) {
             markFatalError(false);
-            return TransportStatus::kError;
+            return makeStep(TransportStatus::kError);
         }
-        const TransportStatus rd = discardDecryptedData(false);
-        if (rd == TransportStatus::kError) {
-            return TransportStatus::kError;
+        const IoResult rd = discardDecryptedData(false);
+        if (rd == IoResult::kError) {
+            return makeStep(TransportStatus::kError);
         }
-        if (rd == TransportStatus::kClosed) {
+        if (rd == IoResult::kClosed) {
             wireInput.retrieveAll();
             switchRbioToEof();
-            return TransportStatus::kClosed;
+            return makeStep(TransportStatus::kClosed);
         }
     }
 
@@ -829,94 +890,104 @@ TransportStatus TlsTransport::discardWireEof(Buffer& wireInput) {
     switchRbioToEof();
 
     // Step 3: Run SSL_read_ex to distinguish clean close_notify vs UNEXPECTED_EOF.
-    return discardDecryptedData(true);
+    const IoResult rd = discardDecryptedData(true);
+    return makeStep(rd == IoResult::kError ? TransportStatus::kError : TransportStatus::kClosed);
 }
 
-TransportStatus TlsTransport::writePlaintext(std::string_view plaintext, Buffer& wireOutput) {
-    if (fatalError_) {
-        return TransportStatus::kError;
-    }
-    if (!handshakeComplete_) {
-        return TransportStatus::kError;
+TransportStep TlsTransport::writePlaintext(std::string_view plaintext, Buffer& wireOutput) {
+    if (fatalError_ || !handshakeComplete_) {
+        return makeStep(TransportStatus::kError);
     }
     if (shutdownInitiated_ || localCloseNotifyQueued_) {
-        return TransportStatus::kClosed;
+        return makeStep(TransportStatus::kClosed);
     }
-    if (peerCloseNotifyReceived_ && !allowsWriteAfterPeerClose()) {
-        return TransportStatus::kClosed;
+    if (peerCloseNotifyReceived_ && negotiatedVersion_ < TLS1_3_VERSION) {
+        return makeStep(TransportStatus::kClosed);
     }
     if (plaintext.empty()) {
-        return TransportStatus::kOk;
+        return makeStep(TransportStatus::kOk);
     }
 
     // Overflow-safe admission check against maxWriteBufferBytes.
     const std::size_t currentTotal = computeOutboundTotal(wireOutput, pendingWbioBytes());
     if (currentTotal > limits_.maxWriteBufferBytes ||
         plaintext.size() > limits_.maxWriteBufferBytes - currentTotal) {
-        return TransportStatus::kError;
+        return makeStep(TransportStatus::kError);
     }
 
     pendingPlaintext_.append(plaintext);
-    return encryptPendingPlaintext(wireOutput);
+    const IoResult enc = encryptPendingPlaintext(wireOutput);
+    return makeStep(enc == IoResult::kError ? TransportStatus::kError : TransportStatus::kOk);
 }
 
-TransportStatus TlsTransport::flushOutbound(Buffer& wireOutput) {
+TransportStep TlsTransport::flushOutbound(Buffer& wireOutput) {
     if (fatalError_) {
-        return TransportStatus::kError;
+        return makeStep(TransportStatus::kError);
     }
 
     if (!drainWbio(wireOutput)) {
-        return TransportStatus::kError;
+        return makeStep(TransportStatus::kError);
     }
 
     if (!handshakeComplete_) {
-        return TransportStatus::kOk;
+        return makeStep(TransportStatus::kOk);
     }
 
     if (inflightLen_ > 0 || !pendingPlaintext_.empty()) {
-        const TransportStatus enc = encryptPendingPlaintext(wireOutput);
-        if (enc == TransportStatus::kError) {
-            return TransportStatus::kError;
+        const IoResult enc = encryptPendingPlaintext(wireOutput);
+        if (enc == IoResult::kError) {
+            return makeStep(TransportStatus::kError);
         }
-        if (enc != TransportStatus::kOk) {
-            return enc;
+        if (enc != IoResult::kOk) {
+            return makeStep(TransportStatus::kOk);
         }
     }
 
     if (shutdownInitiated_ && !localCloseNotifyQueued_ && pendingPlaintext_.empty() &&
         inflightLen_ == 0) {
-        return tryEmitCloseNotify(wireOutput);
+        const IoResult shut = tryEmitCloseNotify(wireOutput);
+        if (shut == IoResult::kError) {
+            return makeStep(TransportStatus::kError);
+        }
+        if (shut == IoResult::kClosed) {
+            return makeStep(TransportStatus::kClosed);
+        }
+        return makeStep(TransportStatus::kOk);
     }
 
-    return TransportStatus::kOk;
+    return makeStep(TransportStatus::kOk);
 }
 
-TransportStatus TlsTransport::initiateShutdown(Buffer& wireOutput) {
+TransportStep TlsTransport::initiateShutdown(Buffer& wireOutput) {
     if (fatalError_ || !handshakeComplete_) {
         // Fatal error or incomplete handshake MUST NOT call SSL_shutdown().
-        return TransportStatus::kError;
+        return makeStep(TransportStatus::kError);
     }
 
     shutdownInitiated_ = true;
 
     if (localCloseNotifyQueued_) {
         if (!drainWbio(wireOutput)) {
-            return TransportStatus::kError;
+            return makeStep(TransportStatus::kError);
         }
-        return shutdownComplete_ ? TransportStatus::kClosed : TransportStatus::kOk;
+        return makeStep(shutdownComplete_ ? TransportStatus::kClosed : TransportStatus::kOk);
     }
 
     if (inflightLen_ > 0 || !pendingPlaintext_.empty()) {
-        const TransportStatus enc = encryptPendingPlaintext(wireOutput);
-        if (enc == TransportStatus::kError) {
-            return TransportStatus::kError;
+        const IoResult enc = encryptPendingPlaintext(wireOutput);
+        if (enc == IoResult::kError) {
+            return makeStep(TransportStatus::kError);
         }
         if (inflightLen_ > 0 || !pendingPlaintext_.empty()) {
-            return enc;
+            return makeStep(TransportStatus::kOk);
         }
     }
 
-    return tryEmitCloseNotify(wireOutput);
+    const IoResult shut = tryEmitCloseNotify(wireOutput);
+    if (shut == IoResult::kError) {
+        return makeStep(TransportStatus::kError);
+    }
+    return makeStep(shut == IoResult::kClosed ? TransportStatus::kClosed : TransportStatus::kOk);
 }
 
 } // namespace httpserver::detail

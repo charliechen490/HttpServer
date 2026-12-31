@@ -99,8 +99,8 @@ private:
     void handleRead();
     void handleClosingDiscard();
     void handleWrite();
-    TransportStatus pumpWireInput(bool& abortedOrClosed);
-    void driveOutbound(bool allowFastPath, bool waitForWireRead = false);
+    TransportStep pumpWireInput(bool& abortedOrClosed);
+    void driveOutbound(bool allowFastPath);
     std::size_t flushWireOutput(std::size_t budget);
     void processAppInput(bool peerClosed);
     bool finalizeAndSendResponse(HttpResponse& response,

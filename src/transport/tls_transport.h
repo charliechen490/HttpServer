@@ -50,27 +50,19 @@ public:
     TlsTransport(const TlsTransport&) = delete;
     TlsTransport& operator=(const TlsTransport&) = delete;
 
-    TransportStatus onWireInput(Buffer& wireInput,
-                                Buffer& appInput,
-                                Buffer& wireOutput) override;
-    TransportStatus onWireEof(Buffer& wireInput,
+    TransportStep onWireInput(Buffer& wireInput,
                               Buffer& appInput,
                               Buffer& wireOutput) override;
-    TransportStatus discardWireInput(Buffer& wireInput) override;
-    TransportStatus discardWireEof(Buffer& wireInput) override;
-    TransportStatus writePlaintext(std::string_view plaintext, Buffer& wireOutput) override;
-    TransportStatus flushOutbound(Buffer& wireOutput) override;
-    TransportStatus initiateShutdown(Buffer& wireOutput) override;
+    TransportStep onWireEof(Buffer& wireInput,
+                            Buffer& appInput,
+                            Buffer& wireOutput) override;
+    TransportStep discardWireInput(Buffer& wireInput) override;
+    TransportStep discardWireEof(Buffer& wireInput) override;
+    TransportStep writePlaintext(std::string_view plaintext, Buffer& wireOutput) override;
+    TransportStep flushOutbound(Buffer& wireOutput) override;
+    TransportStep initiateShutdown(Buffer& wireOutput) override;
 
-    bool isEncrypted() const noexcept override { return true; }
-    bool isHandshakeComplete() const noexcept override { return handshakeComplete_; }
-    bool isLocalShutdownQueued() const noexcept override { return localCloseNotifyQueued_; }
-    bool isShutdownComplete() const noexcept override { return shutdownComplete_; }
-    bool peerCloseReceived() const noexcept override { return peerCloseNotifyReceived_; }
-    bool allowsWriteAfterPeerClose() const noexcept override;
-    bool needsWireInput() const noexcept override;
-    bool needsWireInputForWrite() const noexcept override;
-    bool needsOutboundContinuation() const noexcept override;
+    TransportStep state() const noexcept override;
     std::size_t pendingInboundBytes() const noexcept override;
     std::size_t pendingOutboundBytes() const noexcept override;
 
@@ -86,22 +78,36 @@ public:
     BIO* nativeWbioForTest() noexcept { return wbio_; }
 
 private:
+    enum class IoResult : std::uint8_t {
+        kOk,
+        kWantRead,
+        kWantWrite,
+        kClosed,
+        kError,
+    };
+
     enum class PendingWriteNeed : std::uint8_t {
         kNone,
         kWantRead,
         kWantWrite,
     };
 
+    TransportPhase currentPhase() const noexcept;
+    WireReadNeed currentWireReadNeed() const noexcept;
+    bool currentNeedsClosingWireDiscard() const noexcept;
+    bool currentNeedsOutboundFlush(WireReadNeed readNeed) const noexcept;
+    TransportStep makeStep(TransportStatus status) const noexcept;
+
     bool feedRbio(Buffer& wireInput, std::size_t& fedBytes, bool& hitCap);
     bool drainWbio(Buffer& wireOutput);
-    TransportStatus advanceHandshake(Buffer& wireOutput);
-    TransportStatus submitInflightChunk(Buffer& wireOutput);
-    TransportStatus retryPendingWriteIfNeeded(Buffer& wireOutput, bool onWireRead);
-    TransportStatus encryptPendingPlaintext(Buffer& wireOutput);
-    TransportStatus readAppData(Buffer& appInput, Buffer& wireOutput, bool fromEof);
-    TransportStatus discardDecryptedData(bool fromEof);
-    TransportStatus handlePeerCloseNotify(Buffer& wireOutput);
-    TransportStatus tryEmitCloseNotify(Buffer& wireOutput);
+    IoResult advanceHandshake(Buffer& wireOutput);
+    IoResult submitInflightChunk(Buffer& wireOutput);
+    IoResult retryPendingWriteIfNeeded(Buffer& wireOutput, bool onWireRead);
+    IoResult encryptPendingPlaintext(Buffer& wireOutput);
+    IoResult readAppData(Buffer& appInput, Buffer& wireOutput, bool fromEof);
+    IoResult discardDecryptedData(bool fromEof);
+    IoResult handlePeerCloseNotify(Buffer& wireOutput);
+    IoResult tryEmitCloseNotify(Buffer& wireOutput);
     void markFatalError(bool checkUnexpectedEof) noexcept;
     void switchRbioToEof() noexcept;
 
@@ -133,6 +139,7 @@ private:
     bool lastReadWantedMoreWire_ = false;
     bool rbioEofSet_ = false;
     bool shutdownInitiated_ = false;
+    bool shutdownWantsRead_ = false;
     bool localCloseNotifyQueued_ = false;
     bool peerCloseNotifyReceived_ = false;
     bool shutdownComplete_ = false;

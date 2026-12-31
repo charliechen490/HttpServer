@@ -1,18 +1,42 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string_view>
 
 namespace httpserver {
 
 class Buffer;
 
-enum class TransportStatus {
+enum class TransportStatus : std::uint8_t {
     kOk,
-    kWantRead,
-    kWantWrite,
     kClosed,
     kError,
+};
+
+enum class TransportPhase : std::uint8_t {
+    kHandshaking,
+    kOpen,
+    kPeerClosedWritable,
+    kPeerClosedReadOnly,
+    kLocalShutdownQueued,
+};
+
+enum class WireReadNeed : std::uint8_t {
+    kNone,
+    kForProgress,
+    kForWrite,
+};
+
+// Orthogonal directive returned by every Transport step and state() snapshot.
+// Hard invariant: when wireReadNeed == WireReadNeed::kForWrite,
+// needsOutboundFlush MUST be false.
+struct TransportStep {
+    TransportStatus status = TransportStatus::kOk;
+    TransportPhase phase = TransportPhase::kOpen;
+    WireReadNeed wireReadNeed = WireReadNeed::kNone;
+    bool needsClosingWireDiscard = false;
+    bool needsOutboundFlush = false;
 };
 
 // Socket-free per-connection transport adapter exclusively owned by Connection.
@@ -22,57 +46,44 @@ class Transport {
 public:
     virtual ~Transport() = default;
 
-    virtual TransportStatus onWireInput(Buffer& wireInput,
-                                        Buffer& appInput,
-                                        Buffer& wireOutput) = 0;
-    virtual TransportStatus onWireEof(Buffer& wireInput,
+    virtual TransportStep onWireInput(Buffer& wireInput,
                                       Buffer& appInput,
                                       Buffer& wireOutput) = 0;
-    virtual TransportStatus discardWireInput(Buffer& wireInput) = 0;
-    virtual TransportStatus discardWireEof(Buffer& wireInput) = 0;
-    virtual TransportStatus writePlaintext(std::string_view plaintext, Buffer& wireOutput) = 0;
-    virtual TransportStatus flushOutbound(Buffer& wireOutput) = 0;
-    virtual TransportStatus initiateShutdown(Buffer& wireOutput) = 0;
+    virtual TransportStep onWireEof(Buffer& wireInput,
+                                    Buffer& appInput,
+                                    Buffer& wireOutput) = 0;
+    virtual TransportStep discardWireInput(Buffer& wireInput) = 0;
+    virtual TransportStep discardWireEof(Buffer& wireInput) = 0;
+    virtual TransportStep writePlaintext(std::string_view plaintext, Buffer& wireOutput) = 0;
+    virtual TransportStep flushOutbound(Buffer& wireOutput) = 0;
+    virtual TransportStep initiateShutdown(Buffer& wireOutput) = 0;
 
-    virtual bool isEncrypted() const noexcept = 0;
-    virtual bool isHandshakeComplete() const noexcept = 0;
-    virtual bool isLocalShutdownQueued() const noexcept = 0;
-    virtual bool isShutdownComplete() const noexcept = 0;
-    virtual bool peerCloseReceived() const noexcept = 0;
-    virtual bool allowsWriteAfterPeerClose() const noexcept = 0;
-    virtual bool needsWireInput() const noexcept = 0;
-    virtual bool needsWireInputForWrite() const noexcept { return false; }
-    virtual bool needsOutboundContinuation() const noexcept = 0;
+    virtual TransportStep state() const noexcept = 0;
     virtual std::size_t pendingInboundBytes() const noexcept = 0;
     virtual std::size_t pendingOutboundBytes() const noexcept = 0;
 };
 
 class PlainTransport final : public Transport {
 public:
-    TransportStatus onWireInput(Buffer& wireInput,
-                                Buffer& appInput,
-                                Buffer& wireOutput) override;
-    TransportStatus onWireEof(Buffer& wireInput,
+    TransportStep onWireInput(Buffer& wireInput,
                               Buffer& appInput,
                               Buffer& wireOutput) override;
-    TransportStatus discardWireInput(Buffer& wireInput) override;
-    TransportStatus discardWireEof(Buffer& wireInput) override;
-    TransportStatus writePlaintext(std::string_view plaintext, Buffer& wireOutput) override;
-    TransportStatus flushOutbound(Buffer& wireOutput) override;
-    TransportStatus initiateShutdown(Buffer& wireOutput) override;
+    TransportStep onWireEof(Buffer& wireInput,
+                            Buffer& appInput,
+                            Buffer& wireOutput) override;
+    TransportStep discardWireInput(Buffer& wireInput) override;
+    TransportStep discardWireEof(Buffer& wireInput) override;
+    TransportStep writePlaintext(std::string_view plaintext, Buffer& wireOutput) override;
+    TransportStep flushOutbound(Buffer& wireOutput) override;
+    TransportStep initiateShutdown(Buffer& wireOutput) override;
 
-    bool isEncrypted() const noexcept override { return false; }
-    bool isHandshakeComplete() const noexcept override { return true; }
-    bool isLocalShutdownQueued() const noexcept override { return localShutdownQueued_; }
-    bool isShutdownComplete() const noexcept override { return localShutdownQueued_; }
-    bool peerCloseReceived() const noexcept override { return peerClosed_; }
-    bool allowsWriteAfterPeerClose() const noexcept override { return !localShutdownQueued_; }
-    bool needsWireInput() const noexcept override { return false; }
-    bool needsOutboundContinuation() const noexcept override { return false; }
+    TransportStep state() const noexcept override;
     std::size_t pendingInboundBytes() const noexcept override { return 0; }
     std::size_t pendingOutboundBytes() const noexcept override { return 0; }
 
 private:
+    TransportStep makeStep(TransportStatus status) const noexcept;
+
     bool localShutdownQueued_ = false;
     bool peerClosed_ = false;
 };
