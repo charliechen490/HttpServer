@@ -68,9 +68,11 @@ public:
                                         bool* outShouldEmitCookie = nullptr,
                                         std::int64_t* outMaxAgeSeconds = nullptr);
 
-    // Safely rotates a session ID without nested locks: generates new ID and reserves
-    // quota first, locks only oldSession to snapshot data and mark destroyed, inserts
-    // new session (resets createdAt/expiresAt to now), then erases old ID.
+    // Safely rotates a session ID without nested locks: validates oldSession membership
+    // and expiration first (ABA-safe eviction if expired), reserves quota (leaving
+    // oldSession untouched when at maxSessions), locks only oldSession to snapshot data
+    // and mark destroyed, inserts new session (resetting createdAt/expiresAt to now),
+    // and erases old ID (rolling back quota and cleaning up destroyed old entry on put failure).
     std::shared_ptr<Session> regenerateId(const std::shared_ptr<Session>& oldSession,
                                           std::int64_t* outNewMaxAgeSeconds = nullptr);
 
@@ -92,6 +94,11 @@ private:
     bool tryReserveSlotCas() noexcept;
     void releaseSlot() noexcept;
     void releaseSlots(std::size_t count) noexcept;
+    bool evictIfExpired(const std::string& id,
+                        const std::shared_ptr<Session>& session,
+                        Clock::time_point currentNow,
+                        Clock::time_point expiresAt,
+                        Clock::time_point absDeadline);
     std::int64_t initialMaxAgeSeconds() const noexcept;
 
     SessionConfig config_;

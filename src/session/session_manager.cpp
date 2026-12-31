@@ -12,12 +12,6 @@ namespace {
 constexpr std::size_t kSessionIdBytes = 32;
 constexpr char kHexDigits[] = "0123456789abcdef";
 
-bool isSessionExpired(Session::Clock::time_point now,
-                      Session::Clock::time_point expiresAt,
-                      Session::Clock::time_point absDeadline) noexcept {
-    return now >= expiresAt || now >= absDeadline;
-}
-
 } // namespace
 
 bool SessionManager::validateConfig(const SessionConfig& config, std::string* errorOut) {
@@ -116,6 +110,20 @@ void SessionManager::releaseSlots(std::size_t count) noexcept {
     }
 }
 
+bool SessionManager::evictIfExpired(const std::string& id,
+                                    const std::shared_ptr<Session>& session,
+                                    Clock::time_point currentNow,
+                                    Clock::time_point expiresAt,
+                                    Clock::time_point absDeadline) {
+    if (currentNow < expiresAt && currentNow < absDeadline) {
+        return false;
+    }
+    if (storage_->removeIfSameAndExpired(id, session, currentNow, config_.maxLifetime)) {
+        releaseSlot();
+    }
+    return true;
+}
+
 std::shared_ptr<Session> SessionManager::createSession(std::int64_t* outMaxAgeSeconds) {
     std::optional<std::string> idOpt = generateSessionId();
     if (!idOpt) {
@@ -176,10 +184,7 @@ std::shared_ptr<Session> SessionManager::getSession(const std::string& id,
     const Clock::time_point expiresAt = session->expiresAt();
     const Clock::time_point absDeadline = session->createdAt() + config_.maxLifetime;
 
-    if (isSessionExpired(currentNow, expiresAt, absDeadline)) {
-        if (storage_->removeIfSameAndExpired(id, session, currentNow, config_.maxLifetime)) {
-            releaseSlot();
-        }
+    if (evictIfExpired(id, session, currentNow, expiresAt, absDeadline)) {
         return nullptr;
     }
 
@@ -221,10 +226,7 @@ std::shared_ptr<Session> SessionManager::regenerateId(const std::shared_ptr<Sess
     const Clock::time_point currentNow = now();
     const Clock::time_point expiresAt = oldSession->expiresAt();
     const Clock::time_point absDeadline = oldSession->createdAt() + config_.maxLifetime;
-    if (isSessionExpired(currentNow, expiresAt, absDeadline)) {
-        if (storage_->removeIfSameAndExpired(oldId, oldSession, currentNow, config_.maxLifetime)) {
-            releaseSlot();
-        }
+    if (evictIfExpired(oldId, oldSession, currentNow, expiresAt, absDeadline)) {
         return nullptr;
     }
 
@@ -239,24 +241,35 @@ std::shared_ptr<Session> SessionManager::regenerateId(const std::shared_ptr<Sess
         return nullptr;
     }
 
+    // RAII guard ensures the newly reserved quota slot is rolled back on any throw
+    // (including OOM while copying session data in step 2) or early return before put() succeeds.
+    struct SlotGuard {
+        SessionManager* self;
+        bool active = true;
+        void dismiss() noexcept { active = false; }
+        ~SlotGuard() {
+            if (active) {
+                self->releaseSlot();
+            }
+        }
+    } newSlotGuard{this};
+
     // 2. Lock ONLY oldSession to verify !destroyed_, snapshot data, and mark destroyed.
     auto copiedData = oldSession->snapshotDataAndMarkDestroyed();
     if (!copiedData) {
-        releaseSlot();
         return nullptr;
     }
 
     // 3. With oldSession lock released, create new Session resetting createdAt/expiresAt.
-    //    Once oldSession is marked destroyed, any failure rolls back the new slot and
-    //    erases the destroyed old entry so no zombie entry or leaked quota remains.
-    auto cleanupOnFailure = [this, &oldId]() noexcept {
-        releaseSlot();
+    //    Once oldSession is marked destroyed, any failure erases the destroyed old entry
+    //    (releasing its slot iff erased) while newSlotGuard rolls back the new slot.
+    auto eraseDestroyedOldBestEffort = [this, &oldId]() noexcept {
         try {
             if (storage_->erase(oldId)) {
                 releaseSlot();
             }
         } catch (...) {
-            // Preserve the original failure/exception; best-effort cleanup already ran.
+            // Preserve the original failure/exception; newSlotGuard still releases the new slot.
         }
     };
 
@@ -269,13 +282,14 @@ std::shared_ptr<Session> SessionManager::regenerateId(const std::shared_ptr<Sess
             std::move(*newIdOpt), currentNow, newExpiresAt, std::move(*copiedData));
         inserted = storage_->put(newSession);
     } catch (...) {
-        cleanupOnFailure();
+        eraseDestroyedOldBestEffort();
         throw;
     }
     if (!inserted) {
-        cleanupOnFailure();
+        eraseDestroyedOldBestEffort();
         return nullptr;
     }
+    newSlotGuard.dismiss();
 
     // 4. Erase old ID and release old quota iff erased.
     if (storage_->erase(oldId)) {
