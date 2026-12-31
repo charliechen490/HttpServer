@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Local pre-commit hook (enable via: git config core.hooksPath scripts/githooks).
+# Runs fast static repository guardrails before creating a commit.
+
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+exec "${REPO_ROOT}/scripts/check.sh"

@@ -31,6 +31,7 @@
 - `CMakeLists.txt` / `CMakePresets.json` / `cmake/`：C++17 构建系统、5 套 Ninja 预设（`debug`/`release`/`asan-ubsan`/`tsan`/`gcc-release`）与告警/Sanitizer 配置。
 - `docker/Dockerfile` / `scripts/dev-container.sh`：Ubuntu 24.04 开发容器（Clang/LLD、OpenSSL 3、离线 GoogleTest、`ccache`、`shellcheck`、`wrk`）。
 - `scripts/check.sh`：仓库机械护栏（只读校验、公开头卫生、核心隔离、显式 CMake 源列表、`bash -n` + `shellcheck`）。
+- `scripts/githooks/pre-commit`：本地 Git `pre-commit` 钩子（通过 `git config core.hooksPath scripts/githooks` 启用，提交前自动执行 `scripts/check.sh`）。
 - `scripts/verify-sanitizers.sh`：串行 `asan-ubsan` 与 `tsan` 门禁脚本。
 - `scripts/gen-dev-cert.sh`：本地自签 ECDSA P-256 证书生成脚本（默认输出 `.dev-certs/`）。
 - `scripts/smoke-benchmarks.sh`：压测脚本与 CLI 防呆快速冒烟验证。

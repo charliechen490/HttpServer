@@ -142,7 +142,7 @@ echo "=== [5/5] Shell script syntax & shellcheck ==="
 SHELL_SCRIPTS=()
 while IFS= read -r script_path; do
     SHELL_SCRIPTS+=("${script_path}")
-done < <(find scripts benchmarks -type f -name '*.sh' | LC_ALL=C sort)
+done < <(find scripts benchmarks -type f \( -name '*.sh' -o -path 'scripts/githooks/*' \) | LC_ALL=C sort)
 
 if [[ "${#SHELL_SCRIPTS[@]}" -eq 0 ]]; then
     fail "no shell scripts found under scripts/ or benchmarks/"

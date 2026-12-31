@@ -62,10 +62,10 @@ cmake --preset asan-ubsan
 cmake --build --preset asan-ubsan
 
 ASAN_OPTIONS="${ASAN_OPTS}" UBSAN_OPTIONS="${UBSAN_OPTS}" \
-    ctest --preset asan-ubsan --output-on-failure
+    ctest --preset asan-ubsan --progress --output-on-failure
 
 ASAN_OPTIONS="${ASAN_OPTS}" UBSAN_OPTIONS="${UBSAN_OPTS}" \
-    ctest --preset asan-ubsan -L integration --repeat until-fail:"${REPEAT}" --output-on-failure
+    ctest --preset asan-ubsan -L integration --repeat until-fail:"${REPEAT}" --progress --output-on-failure
 
 echo "=== [2/2] ThreadSanitizer (tsan) ==="
 cmake --preset tsan
@@ -81,9 +81,9 @@ else
 fi
 
 TSAN_OPTIONS="${TSAN_OPTS}" \
-    "${TSAN_RUNNER[@]}" ctest --preset tsan --output-on-failure
+    ${TSAN_RUNNER[@]+"${TSAN_RUNNER[@]}"} ctest --preset tsan --progress --output-on-failure
 
 TSAN_OPTIONS="${TSAN_OPTS}" \
-    "${TSAN_RUNNER[@]}" ctest --preset tsan -L integration --repeat until-fail:"${REPEAT}" --output-on-failure
+    ${TSAN_RUNNER[@]+"${TSAN_RUNNER[@]}"} ctest --preset tsan -L integration --repeat until-fail:"${REPEAT}" --progress --output-on-failure
 
 echo "=== Sanitizer verification PASSED (repeat=${REPEAT}) ==="

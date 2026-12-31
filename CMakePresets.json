@@ -109,35 +109,40 @@
       "name": "debug",
       "configurePreset": "debug",
       "output": {
-        "outputOnFailure": true
+        "outputOnFailure": true,
+        "shortProgress": true
       }
     },
     {
       "name": "release",
       "configurePreset": "release",
       "output": {
-        "outputOnFailure": true
+        "outputOnFailure": true,
+        "shortProgress": true
       }
     },
     {
       "name": "asan-ubsan",
       "configurePreset": "asan-ubsan",
       "output": {
-        "outputOnFailure": true
+        "outputOnFailure": true,
+        "shortProgress": true
       }
     },
     {
       "name": "tsan",
       "configurePreset": "tsan",
       "output": {
-        "outputOnFailure": true
+        "outputOnFailure": true,
+        "shortProgress": true
       }
     },
     {
       "name": "gcc-release",
       "configurePreset": "gcc-release",
       "output": {
-        "outputOnFailure": true
+        "outputOnFailure": true,
+        "shortProgress": true
       }
     }
   ]

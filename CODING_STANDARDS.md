@@ -12,6 +12,7 @@ Review-time judgement standards enforced by `/code-review`. Mechanical invariant
 ## State & Single Source of Truth
 
 - **Keep mutable counters in one authoritative place**: Avoid mirroring the same metric or size across two cooperating classes (for example, `SessionManager` and `SessionStorage`) where direct mutation of one can silently drift from the other.
+- **Re-read state snapshots after mutating side effects**: Never reuse a cached state snapshot (such as `TransportStep`) across calls that mutate transport or connection state (e.g., `driveOutbound`), and document the invalidation contract whenever a derived value is cached across a seam.
 - **Expire and validate consistently**: Every lookup, renewal, or ID regeneration path on time-bounded state (`Session`, timers, **Drain Window**) must apply the same idle and max-lifetime expiration checks.
 
 ## Numeric, Protocol & Security Hygiene
@@ -23,7 +24,7 @@ Review-time judgement standards enforced by `/code-review`. Mechanical invariant
 ## Helper Reuse & Test Discipline
 
 - **Reuse existing internal utilities**: Check shared helpers (`src/http/ascii_utils.h`, `src/http/http_types.cpp`, `tests/tls_test_helpers.h`) before introducing duplicate parsing, ASCII case-folding, or test harness code.
-- **Test through public seams**: Write unit and integration tests against public interfaces and observable behavior (`Server`, `HttpParser`, `Router`, `SessionManager`, CLI binaries), keeping integration shutdown tests deterministic without arbitrary long sleeps.
+- **Test through public seams (and sanctioned internal seams)**: Write unit and integration tests against public interfaces (`Server`, `HttpParser`, `Router`, `SessionManager`, CLI binaries) or sanctioned internal seams (`ConnectionHost` with real `PlainTransport`/`TlsTransport`—never mock `Transport`). Wrap global test hooks or OpenSSL BIO callbacks in RAII guards, acquire quota/state via real RAII leases rather than raw atomic stores, and keep integration shutdown tests deterministic without arbitrary long sleeps.
 
 ## Shell & Benchmark Scripts
 

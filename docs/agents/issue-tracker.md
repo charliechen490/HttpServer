@@ -5,10 +5,18 @@ Issues and specs for this repo live as markdown files in `.scratch/`.
 ## Conventions
 
 - One feature per directory: `.scratch/<feature-slug>/`
+- Feature directories under `.scratch/` are tracked in git as archived specs and tickets (do not `.gitignore` `.scratch/`)
 - The spec is `.scratch/<feature-slug>/spec.md`
 - Implementation issues are one file per ticket at `.scratch/<feature-slug>/issues/<NN>-<slug>.md`, numbered from `01`, never a single combined tickets file
 - Triage state is recorded as a `Status:` line near the top of each issue file (see `triage-labels.md` for the role strings)
 - Comments and conversation history append to the bottom of the file under a `## Comments` heading
+
+## Implementation ticket lifecycle
+
+Used by `/implement` when closing an implementation ticket under `.scratch/<feature-slug>/issues/<NN>-<slug>.md`:
+
+- Before committing the ticket's implementation, check off every satisfied acceptance criterion (`- [x]`), update `Status:` to `done`, and append brief verification notes under `## Comments` (or `## 收尾记录`).
+- Track the updated ticket file alongside the feature's spec so later sessions and `/code-review` can verify completion state directly from the repo.
 
 ## When a skill says "publish to the issue tracker"
 
