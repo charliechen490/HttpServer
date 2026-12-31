@@ -101,7 +101,7 @@ void Connection::handleEvent(std::uint32_t events) {
     }
 
     if ((events & kEventHup) != 0) {
-        if (host_->getSocketError() != 0 || state_ != State::kClosing) {
+        if (host_->getWireError() != 0 || state_ != State::kClosing) {
             closeNow();
             return;
         }
@@ -1047,7 +1047,7 @@ void Connection::onServerDrain(Clock::time_point drainDeadline) {
     }
 }
 
-void Connection::closeNow() {
+void Connection::closeNow() noexcept {
     if (closed_) {
         return;
     }

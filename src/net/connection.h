@@ -63,16 +63,16 @@ public:
     void handleContinuation();
     void onWorkerResult(WorkerResult&& result);
     bool send(std::string_view data);
-    void closeNow();
+    void closeNow() noexcept;
     void onTimerExpired(Clock::time_point now);
     void onServerDrain(Clock::time_point drainDeadline);
 
     // Final step of the 4-step synchronous close sequence (ADR-0001 / ADR-0003).
-    void markClosedAndCloseChannel() noexcept {
+    void markClosedAndCloseWire() noexcept {
         closed_ = true;
         cachedTimerDeadline_.reset();
         cancelAndClearInFlightWorker();
-        host_->closeChannel();
+        host_->closeWire();
     }
 
 private:

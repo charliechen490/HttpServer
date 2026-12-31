@@ -93,14 +93,14 @@ public:
         }
     }
 
-    int getSocketError() noexcept override {
+    int getWireError() noexcept override {
         if (!fd_) {
             return EBADF;
         }
         return socket_ops::getSocketError(fd_.get());
     }
 
-    void closeChannel() noexcept override {
+    void closeWire() noexcept override {
         fd_.reset();
     }
 
@@ -108,7 +108,7 @@ public:
         if (!fd_) {
             return false;
         }
-        return loop_.modifyPoller(fd_.get(), id_, events);
+        return loop_.poller_.modify(fd_.get(), id_, events);
     }
 
     void setTimer(Clock::time_point deadline) override {
@@ -120,10 +120,10 @@ public:
     }
 
     void scheduleContinuation() override {
-        loop_.scheduleContinuation(id_);
+        loop_.deferredContinuations_.push_back(id_);
     }
 
-    void requestClose() override {
+    void requestClose() noexcept override {
         loop_.closeConnection(id_);
     }
 
@@ -140,7 +140,7 @@ public:
     }
 
     bool submitWorkerTask(WorkerTask&& task) noexcept override {
-        if (loop_.workerPool_ == nullptr) {
+        if (loop_.workerPool_ == nullptr || loop_.isDraining()) {
             return false;
         }
         task.originLoop = &loop_;
@@ -339,12 +339,13 @@ void EventLoop::postIncomingConnection(PendingConnection&& pending) noexcept {
     }
 }
 
-bool EventLoop::modifyPoller(int fd, ConnId id, std::uint32_t events) noexcept {
-    return poller_.modify(fd, id, events);
-}
-
-void EventLoop::scheduleContinuation(ConnId id) {
-    deferredContinuations_.push_back(id);
+void EventLoop::eraseSlotTimer(ConnectionSlot& slot) noexcept {
+    if (slot.timerIter.has_value()) {
+        // Extract and clear slot iterator BEFORE erasing from timers_.
+        const TimerIter existing = *slot.timerIter;
+        slot.timerIter.reset();
+        timers_.erase(existing);
+    }
 }
 
 void EventLoop::updateConnectionTimer(ConnId id, Clock::time_point deadline) {
@@ -353,12 +354,7 @@ void EventLoop::updateConnectionTimer(ConnId id, Clock::time_point deadline) {
         return;
     }
     ConnectionSlot& slot = it->second;
-    if (slot.timerIter.has_value()) {
-        // Extract and clear slot iterator BEFORE erasing from timers_.
-        const TimerIter existing = *slot.timerIter;
-        slot.timerIter.reset();
-        timers_.erase(existing);
-    }
+    eraseSlotTimer(slot);
     slot.timerIter = timers_.emplace(deadline, id);
 }
 
@@ -367,16 +363,10 @@ void EventLoop::cancelConnectionTimer(ConnId id) noexcept {
     if (it == connections_.end()) {
         return;
     }
-    ConnectionSlot& slot = it->second;
-    if (slot.timerIter.has_value()) {
-        // Extract and clear slot iterator BEFORE erasing from timers_.
-        const TimerIter existing = *slot.timerIter;
-        slot.timerIter.reset();
-        timers_.erase(existing);
-    }
+    eraseSlotTimer(it->second);
 }
 
-void EventLoop::closeConnection(ConnId id) {
+void EventLoop::closeConnection(ConnId id) noexcept {
     const auto it = connections_.find(id);
     if (it == connections_.end()) {
         return;
@@ -388,11 +378,7 @@ void EventLoop::closeConnection(ConnId id) {
     connections_.erase(it);
 
     // 2. Extract and clear slot timer iterator, then remove active timer entry.
-    if (slot.timerIter.has_value()) {
-        const TimerIter existing = *slot.timerIter;
-        slot.timerIter.reset();
-        timers_.erase(existing);
-    }
+    eraseSlotTimer(slot);
 
     // 3. EPOLL_CTL_DEL(nullptr) while the socket fd is still open.
     if (slot.fd >= 0) {
@@ -402,7 +388,7 @@ void EventLoop::closeConnection(ConnId id) {
     // 4. Mark connection closed, cancel in-flight worker, and close fd via ConnectionHost,
     // then release the connection quota slot so Main Loop never observes a freed slot
     // while the old fd is still open.
-    slot.connection->markClosedAndCloseChannel();
+    slot.connection->markClosedAndCloseWire();
     sharedState_->activeConnections.value.fetch_sub(1, std::memory_order_acq_rel);
 }
 
@@ -661,6 +647,7 @@ void EventLoop::processExpiredTimers(Clock::time_point now) {
             timers_.erase(expired);
         } else {
             timers_.erase(it);
+            continue;
         }
         conn->onTimerExpired(now);
     }

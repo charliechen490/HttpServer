@@ -56,7 +56,7 @@ public:
             middleware,
             metrics);
         host->bindCloseHandler([c = conn.get()]() noexcept {
-            c->markClosedAndCloseChannel();
+            c->markClosedAndCloseWire();
         });
     }
 
@@ -99,7 +99,7 @@ TEST(ConnectionUnitTest, PlainKeepAliveRoundTripAndGracefulClose) {
     EXPECT_NE(resp1.find("\r\n\r\npong"), std::string::npos);
     EXPECT_FALSE(h.conn->isClosed());
     EXPECT_FALSE(h.host->writeShutdown());
-    EXPECT_FALSE(h.host->channelClosed());
+    EXPECT_FALSE(h.host->wireClosed());
     ASSERT_TRUE(h.host->activeTimer().has_value());
     EXPECT_EQ(*h.host->activeTimer(), h.host->now() + h.config.idleTimeout);
 
@@ -131,7 +131,7 @@ TEST(ConnectionUnitTest, PlainKeepAliveRoundTripAndGracefulClose) {
     h.conn->handleEvent(kEventRead | kEventRdHup);
     EXPECT_TRUE(h.conn->isClosed());
     EXPECT_TRUE(h.host->closeRequested());
-    EXPECT_TRUE(h.host->channelClosed());
+    EXPECT_TRUE(h.host->wireClosed());
     EXPECT_FALSE(h.host->activeTimer().has_value());
     EXPECT_EQ(h.metrics.status2xx.load(), 2U);
 }
@@ -145,7 +145,7 @@ TEST(ConnectionUnitTest, ClosePathsReleaseChannelAndAreIdempotent) {
     h.conn->handleEvent(kEventErr);
     EXPECT_TRUE(h.conn->isClosed());
     EXPECT_EQ(h.host->closeRequestCalls(), 1U);
-    EXPECT_EQ(h.host->closeChannelCalls(), 1U);
+    EXPECT_EQ(h.host->closeWireCalls(), 1U);
     EXPECT_FALSE(h.host->activeTimer().has_value());
 
     const std::size_t setCallsAfterClose = h.host->setTimerCalls();
@@ -156,7 +156,7 @@ TEST(ConnectionUnitTest, ClosePathsReleaseChannelAndAreIdempotent) {
     h.conn->handleEvent(kEventRead | kEventWrite);
     h.conn->onTimerExpired(h.host->now());
     EXPECT_EQ(h.host->closeRequestCalls(), 1U);
-    EXPECT_EQ(h.host->closeChannelCalls(), 1U);
+    EXPECT_EQ(h.host->closeWireCalls(), 1U);
     EXPECT_EQ(h.host->setTimerCalls(), setCallsAfterClose);
     EXPECT_EQ(h.host->cancelTimerCalls(), cancelCallsAfterClose);
 }
@@ -192,7 +192,7 @@ TEST(ConnectionUnitTest, WriteBackpressureResumeAndWriteErrorClose) {
     h.host->pushInbound("GET /data HTTP/1.1\r\nHost: localhost\r\n\r\n");
     h.conn->handleEvent(kEventRead);
     EXPECT_TRUE(h.conn->isClosed());
-    EXPECT_TRUE(h.host->channelClosed());
+    EXPECT_TRUE(h.host->wireClosed());
 }
 
 TEST(ConnectionUnitTest, InterestUpdateFailureClosesSynchronously) {
@@ -211,7 +211,7 @@ TEST(ConnectionUnitTest, InterestUpdateFailureClosesSynchronously) {
 
     EXPECT_TRUE(h.conn->isClosed());
     EXPECT_TRUE(h.host->closeRequested());
-    EXPECT_TRUE(h.host->channelClosed());
+    EXPECT_TRUE(h.host->wireClosed());
 }
 
 TEST(ConnectionUnitTest, WorkerSubmissionSeamAndCloseCancelsInFlightTask) {
@@ -264,7 +264,7 @@ TEST(ConnectionUnitTest, WorkerSubmissionSeamAndCloseCancelsInFlightTask) {
 
     h2.conn->closeNow();
     EXPECT_TRUE(h2.conn->isClosed());
-    EXPECT_TRUE(h2.host->channelClosed());
+    EXPECT_TRUE(h2.host->wireClosed());
     EXPECT_TRUE(task.cancelToken->load());
 }
 

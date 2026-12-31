@@ -39,20 +39,20 @@ public:
 
     virtual ~ConnectionHost() = default;
 
-    // Byte channel operations.
+    // Wire byte-stream operations.
     virtual WireReadResult readWire(Buffer& dst, std::size_t maxBytes) = 0;
     virtual WireWriteResult writeWire(std::string_view data) = 0;
     virtual WireDiscardResult discardWire(std::size_t maxBytes) noexcept = 0;
     virtual void shutdownWrite() noexcept = 0;
-    virtual int getSocketError() noexcept = 0;
-    virtual void closeChannel() noexcept = 0;
+    virtual int getWireError() noexcept = 0;
+    virtual void closeWire() noexcept = 0;
 
     // EventLoop control plane.
     virtual bool updateInterest(std::uint32_t events) noexcept = 0;
     virtual void setTimer(Clock::time_point deadline) = 0;
     virtual void cancelTimer() noexcept = 0;
     virtual void scheduleContinuation() = 0;
-    virtual void requestClose() = 0;
+    virtual void requestClose() noexcept = 0;
 
     // Runtime drain state and monotonic clock.
     virtual bool isDraining() const noexcept = 0;

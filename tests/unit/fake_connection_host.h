@@ -159,8 +159,8 @@ public:
     std::size_t shutdownWriteCalls() const noexcept { return shutdownWriteCalls_; }
     bool closeRequested() const noexcept { return closeRequested_; }
     std::size_t closeRequestCalls() const noexcept { return closeRequestCalls_; }
-    bool channelClosed() const noexcept { return channelClosed_; }
-    std::size_t closeChannelCalls() const noexcept { return closeChannelCalls_; }
+    bool wireClosed() const noexcept { return wireClosed_; }
+    std::size_t closeWireCalls() const noexcept { return closeWireCalls_; }
     std::size_t discardWireCalls() const noexcept { return discardWireCalls_; }
     std::size_t totalDiscardedBytes() const noexcept { return totalDiscardedBytes_; }
 
@@ -172,7 +172,7 @@ public:
             out.budgetZero = true;
             return out;
         }
-        if (channelClosed_) {
+        if (wireClosed_) {
             out.err = EBADF;
             return out;
         }
@@ -201,15 +201,19 @@ public:
         if (data.empty()) {
             return out;
         }
-        if (channelClosed_) {
+        if (wireClosed_) {
             out.err = EBADF;
+            return out;
+        }
+        if (writeShutdown_) {
+            out.err = EPIPE;
             return out;
         }
         if (nextWriteError_ != 0) {
             out.err = std::exchange(nextWriteError_, 0);
             return out;
         }
-        if (blockWrites_) {
+        if (blockWrites_ || maxBytesPerWriteCall_ == 0) {
             out.wouldBlock = true;
             return out;
         }
@@ -225,7 +229,7 @@ public:
         if (maxBytes == 0) {
             return out;
         }
-        if (channelClosed_) {
+        if (wireClosed_) {
             out.err = EBADF;
             return out;
         }
@@ -254,17 +258,23 @@ public:
         ++shutdownWriteCalls_;
     }
 
-    int getSocketError() noexcept override {
+    int getWireError() noexcept override {
+        if (wireClosed_) {
+            return EBADF;
+        }
         return socketError_;
     }
 
-    void closeChannel() noexcept override {
-        channelClosed_ = true;
-        ++closeChannelCalls_;
+    void closeWire() noexcept override {
+        wireClosed_ = true;
+        ++closeWireCalls_;
     }
 
     bool updateInterest(std::uint32_t events) noexcept override {
         ++interestUpdateCalls_;
+        if (wireClosed_) {
+            return false;
+        }
         if (failNextInterestUpdate_) {
             failNextInterestUpdate_ = false;
             return false;
@@ -274,11 +284,17 @@ public:
     }
 
     void setTimer(Clock::time_point deadline) override {
+        if (closeRequested_) {
+            return;
+        }
         activeTimer_ = deadline;
         ++setTimerCalls_;
     }
 
     void cancelTimer() noexcept override {
+        if (closeRequested_) {
+            return;
+        }
         activeTimer_.reset();
         ++cancelTimerCalls_;
     }
@@ -288,7 +304,7 @@ public:
         ++scheduleContinuationCalls_;
     }
 
-    void requestClose() override {
+    void requestClose() noexcept override {
         if (closeRequested_) {
             return;
         }
@@ -296,7 +312,11 @@ public:
         ++closeRequestCalls_;
         activeTimer_.reset();
         if (closeHandler_) {
-            closeHandler_();
+            try {
+                closeHandler_();
+            } catch (...) {
+                // Keep test close barrier noexcept.
+            }
         }
     }
 
@@ -314,7 +334,7 @@ public:
 
     bool submitWorkerTask(detail::WorkerTask&& task) noexcept override {
         ++workerSubmitAttempts_;
-        if (!workerSubmissionEnabled_) {
+        if (!workerSubmissionEnabled_ || draining_) {
             return false;
         }
         try {
@@ -352,8 +372,8 @@ private:
     std::size_t shutdownWriteCalls_ = 0;
     bool closeRequested_ = false;
     std::size_t closeRequestCalls_ = 0;
-    bool channelClosed_ = false;
-    std::size_t closeChannelCalls_ = 0;
+    bool wireClosed_ = false;
+    std::size_t closeWireCalls_ = 0;
     std::size_t discardWireCalls_ = 0;
     std::size_t totalDiscardedBytes_ = 0;
 

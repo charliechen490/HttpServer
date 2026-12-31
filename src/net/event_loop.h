@@ -87,11 +87,10 @@ private:
     class EventLoopConnectionHost;
 
     // Loop-thread-only helpers invoked exclusively via EventLoopConnectionHost.
-    bool modifyPoller(int fd, ConnId id, std::uint32_t events) noexcept;
-    void scheduleContinuation(ConnId id);
+    void eraseSlotTimer(ConnectionSlot& slot) noexcept;
     void updateConnectionTimer(ConnId id, Clock::time_point deadline);
     void cancelConnectionTimer(ConnId id) noexcept;
-    void closeConnection(ConnId id);
+    void closeConnection(ConnId id) noexcept;
 
     void handleAccept();
     void handleWakeup();
