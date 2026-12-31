@@ -84,9 +84,8 @@ public:
 class TlsConnectionHarness {
 public:
     explicit TlsConnectionHarness(ServerConfig cfg = ServerConfig{},
-                                  std::optional<TlsVersion> maxVersion = std::nullopt,
-                                  TlsTransportLimits limits = TlsTransportLimits{})
-        : config(std::move(cfg)), maxProtocolVersion(maxVersion), tlsLimits(limits) {}
+                                  std::optional<TlsVersion> maxVersion = std::nullopt)
+        : config(std::move(cfg)), maxProtocolVersion(maxVersion) {}
 
     void init(const TempTlsCertFiles& certs, ConnId id = kFirstConnId) {
         ASSERT_TRUE(certs.valid());
@@ -105,7 +104,7 @@ public:
         conn = std::make_unique<Connection>(
             id,
             std::move(hostPtr),
-            tlsCtx->createTransport(tlsLimits),
+            tlsCtx->createTransport(),
             kInitialEvents,
             config,
             router,
@@ -180,7 +179,6 @@ public:
 
     ServerConfig config;
     std::optional<TlsVersion> maxProtocolVersion;
-    TlsTransportLimits tlsLimits;
     std::shared_ptr<const TlsContext> tlsCtx;
     Router router;
     MiddlewareChain middleware;
@@ -843,6 +841,105 @@ TEST(ConnectionUnitTest, InboundHighLowWaterMarkHysteresisAndSoftHighWaterNoDead
         EXPECT_GT(h.conn->totalInboundPending(), h.config.readHighWaterMark);
         EXPECT_NE(h.host->interestEvents() & kEventRead, 0U);
     }
+
+    // 3. Soft high water mark MUST NOT pause read during an incomplete TLS handshake.
+    {
+        TlsConnectionHarness h;
+        h.config.readHighWaterMark = 32;
+        h.config.readLowWaterMark = 16;
+        h.init(sharedTestCerts());
+        h.conn->start();
+
+        MemoryBioTlsClient client;
+        ASSERT_TRUE(client.valid());
+        (void)client.stepHandshake();
+        const std::string clientHello = client.drainWire();
+        ASSERT_GT(clientHello.size(), 64U);
+
+        // Feed only half of ClientHello so TLS handshake stays incomplete with
+        // readHighWaterMark very low; Connection MUST keep kEventRead enabled
+        // and complete the handshake without deadlocking.
+        h.host->pushInbound(clientHello.substr(0, 64));
+        h.conn->handleEvent(kEventRead);
+        EXPECT_FALSE(h.conn->isClosed());
+        EXPECT_NE(h.host->interestEvents() & kEventRead, 0U);
+
+        h.host->pushInbound(clientHello.substr(64));
+        h.conn->handleEvent(kEventRead);
+        h.completeHandshake(client);
+        EXPECT_FALSE(h.conn->isClosed());
+        EXPECT_NE(h.host->interestEvents() & kEventRead, 0U);
+    }
+
+    // 4. Multiple sequential pipelined worker requests stay paused above high water
+    // and resume cleanly once buffered bytes drain below low water.
+    {
+        PlainConnectionHarness h;
+        h.config.readHighWaterMark = 100;
+        h.config.readLowWaterMark = 50;
+        h.config.perRoundReadBudget = 4096;
+        ASSERT_TRUE(h.router.addRoute(
+            HttpMethod::kGet,
+            "/w",
+            [](RequestContext& ctx) {
+                ctx.response.setStatus(HttpStatus::kOk);
+                ctx.response.setBody("w");
+            },
+            ExecMode::kWorkerPool));
+        h.init();
+        h.conn->start();
+        h.host->setWorkerSubmissionEnabled(true);
+
+        const std::string req = "GET /w HTTP/1.1\r\nHost: localhost\r\n\r\n"; // 36 B
+        // After req1 is admitted to worker, 3*36 = 108 B remain (> high=100) -> paused.
+        h.host->pushInbound(req + req + req + req);
+        h.conn->handleEvent(kEventRead);
+        ASSERT_EQ(h.host->submittedTasks().size(), 1U);
+        EXPECT_GT(h.conn->totalInboundPending(), h.config.readHighWaterMark);
+        EXPECT_EQ(h.host->interestEvents() & (kEventRead | kEventRdHup), 0U);
+
+        // Drain all 4 pipelined worker requests in order -> read interest resumes.
+        for (std::size_t i = 0; i < 4; ++i) {
+            ASSERT_EQ(h.host->submittedTasks().size(), i + 1);
+            WorkerResult res;
+            res.connId = h.conn->id();
+            res.requestSeq = h.host->submittedTasks().back().requestSeq;
+            res.response.setStatus(HttpStatus::kOk);
+            res.response.setBody("w-ok");
+            h.conn->onWorkerResult(std::move(res));
+            while (h.host->consumeContinuation()) {
+                h.conn->handleContinuation();
+            }
+        }
+        EXPECT_EQ(h.conn->totalInboundPending(), 0U);
+        EXPECT_NE(h.host->interestEvents() & (kEventRead | kEventRdHup), 0U);
+    }
+}
+
+TEST(ConnectionUnitTest, ProcessAppInputSchedulesContinuationOnWriteBudgetExhaustion) {
+    // roundWriteBudgetRemaining_ == 0 triggers continuation with remaining pipelined request.
+    PlainConnectionHarness h;
+    h.config.perRoundWriteBudget = 32;
+    std::size_t handled = 0;
+    ASSERT_TRUE(h.router.addRoute(HttpMethod::kGet, "/s", [&](RequestContext& ctx) {
+        ++handled;
+        ctx.response.setStatus(HttpStatus::kOk);
+        ctx.response.setBody("payload");
+    }));
+    h.init();
+    h.conn->start();
+
+    const std::string req = "GET /s HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    h.host->pushInbound(req + req);
+    h.conn->handleEvent(kEventRead);
+
+    EXPECT_EQ(handled, 1U);
+    EXPECT_TRUE(h.host->continuationPending());
+    EXPECT_GE(h.host->scheduleContinuationCalls(), 1U);
+
+    ASSERT_TRUE(h.host->consumeContinuation());
+    h.conn->handleContinuation();
+    EXPECT_EQ(handled, 2U);
 }
 
 TEST(ConnectionUnitTest, PerRoundReadAndWriteBudgetsAndWriteHardCap) {
