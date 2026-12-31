@@ -280,7 +280,7 @@ struct SessionConfig {
 };
 ```
 
-`SessionManager` 的配置结构，包含空闲超时 `ttl`、绝对最长寿命 `maxLifetime`、全局 Session 上限 `maxSessions`、Main Loop 每秒清理分片数与单分片淘汰上限、Cookie 属性以及可选单测虚拟时钟 `clock`。
+`SessionManager` 的配置结构，包含空闲超时 `ttl`、绝对最长寿命 `maxLifetime`、全局 Session 上限 `maxSessions`、Main Loop 每秒清理分片数与单分片淘汰上限、Cookie 属性以及用于判断会话过期的可选时钟 `clock`，默认使用 `steady_clock::now`。启用后台清扫时，Main Loop 也会调用该时钟。自定义时钟必须支持并发调用且不得抛出异常。
 
 相关概念：[64 分片线程安全 Session 与严格 Cookie](../learn/05-session-and-observability.md#sharded-session-and-cookie)。
 

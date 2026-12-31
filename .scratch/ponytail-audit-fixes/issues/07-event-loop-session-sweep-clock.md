@@ -19,5 +19,5 @@
 
 ## Comments
 
-- 新增回归测试在修复前复现提前回收。修复后，假时钟冻结期间 `activeSessions` 保持为 `1`，推进超过 `ttl` 后由 Main Loop 清扫降为 `0`。
+- 新增回归测试在修复前复现提前回收。修复后，测试通过时钟调用确认 Main Loop 已完成至少两轮清扫，冻结期间 `activeSessions` 保持为 `1`，推进超过 `ttl` 后由 Main Loop 清扫降为 `0`。
 - Ubuntu 24.04 容器内，`debug`、`asan-ubsan` 和 `tsan` 各通过 193 项全量测试，其中包括 5 项会话集成测试。`./scripts/check.sh --require-shellcheck` 通过。

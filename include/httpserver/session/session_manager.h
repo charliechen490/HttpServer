@@ -25,7 +25,8 @@ struct SessionConfig {
     std::size_t sweepShardsPerSecond = 4;
     std::size_t maxEvictPerShard = 256;
     CookieConfig cookie{};
-    // Optional deterministic clock injectable for unit tests; defaults to steady_clock::now.
+    // Optional time source for session expiry, defaulting to steady_clock::now.
+    // Must be thread-safe and non-throwing, including when called by the Main Loop sweeper.
     ClockFn clock;
 };
 
