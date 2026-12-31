@@ -12,6 +12,12 @@ namespace {
 constexpr std::size_t kSessionIdBytes = 32;
 constexpr char kHexDigits[] = "0123456789abcdef";
 
+bool isSessionExpired(Session::Clock::time_point now,
+                      Session::Clock::time_point expiresAt,
+                      Session::Clock::time_point absDeadline) noexcept {
+    return now >= expiresAt || now >= absDeadline;
+}
+
 } // namespace
 
 bool SessionManager::validateConfig(const SessionConfig& config, std::string* errorOut) {
@@ -170,7 +176,7 @@ std::shared_ptr<Session> SessionManager::getSession(const std::string& id,
     const Clock::time_point expiresAt = session->expiresAt();
     const Clock::time_point absDeadline = session->createdAt() + config_.maxLifetime;
 
-    if (currentNow >= expiresAt || currentNow >= absDeadline) {
+    if (isSessionExpired(currentNow, expiresAt, absDeadline)) {
         if (storage_->removeIfSameAndExpired(id, session, currentNow, config_.maxLifetime)) {
             releaseSlot();
         }
@@ -202,16 +208,32 @@ std::shared_ptr<Session> SessionManager::getSession(const std::string& id,
 
 std::shared_ptr<Session> SessionManager::regenerateId(const std::shared_ptr<Session>& oldSession,
                                                       std::int64_t* outNewMaxAgeSeconds) {
-    if (!oldSession) {
+    if (!oldSession || oldSession->isDestroyed()) {
+        return nullptr;
+    }
+
+    // 0. Validate storage membership and expiration before reserving quota (no nested locks).
+    const std::string& oldId = oldSession->id();
+    if (storage_->get(oldId) != oldSession) {
+        return nullptr;
+    }
+
+    const Clock::time_point currentNow = now();
+    const Clock::time_point expiresAt = oldSession->expiresAt();
+    const Clock::time_point absDeadline = oldSession->createdAt() + config_.maxLifetime;
+    if (isSessionExpired(currentNow, expiresAt, absDeadline)) {
+        if (storage_->removeIfSameAndExpired(oldId, oldSession, currentNow, config_.maxLifetime)) {
+            releaseSlot();
+        }
         return nullptr;
     }
 
     // 1. Generate new ID and reserve quota FIRST (without locking oldSession).
+    //    If capacity is full, return nullptr leaving oldSession untouched.
     std::optional<std::string> newIdOpt = generateSessionId();
     if (!newIdOpt) {
         return nullptr;
     }
-    const Clock::time_point currentNow = now();
     const std::size_t targetShard = storage_->shardIndexFor(*newIdOpt);
     if (!tryReserveSlot(targetShard, currentNow)) {
         return nullptr;
@@ -225,25 +247,38 @@ std::shared_ptr<Session> SessionManager::regenerateId(const std::shared_ptr<Sess
     }
 
     // 3. With oldSession lock released, create new Session resetting createdAt/expiresAt.
-    const Clock::time_point newExpiresAt =
-        currentNow + std::min(config_.ttl, config_.maxLifetime);
-    auto newSession = std::make_shared<Session>(
-        std::move(*newIdOpt), currentNow, newExpiresAt, std::move(*copiedData));
+    //    Once oldSession is marked destroyed, any failure rolls back the new slot and
+    //    erases the destroyed old entry so no zombie entry or leaked quota remains.
+    auto cleanupOnFailure = [this, &oldId]() noexcept {
+        releaseSlot();
+        try {
+            if (storage_->erase(oldId)) {
+                releaseSlot();
+            }
+        } catch (...) {
+            // Preserve the original failure/exception; best-effort cleanup already ran.
+        }
+    };
 
     bool inserted = false;
+    std::shared_ptr<Session> newSession;
     try {
+        const Clock::time_point newExpiresAt =
+            currentNow + std::min(config_.ttl, config_.maxLifetime);
+        newSession = std::make_shared<Session>(
+            std::move(*newIdOpt), currentNow, newExpiresAt, std::move(*copiedData));
         inserted = storage_->put(newSession);
     } catch (...) {
-        releaseSlot();
+        cleanupOnFailure();
         throw;
     }
     if (!inserted) {
-        releaseSlot();
+        cleanupOnFailure();
         return nullptr;
     }
 
     // 4. Erase old ID and release old quota iff erased.
-    if (storage_->erase(oldSession->id())) {
+    if (storage_->erase(oldId)) {
         releaseSlot();
     }
 

@@ -326,7 +326,7 @@ public:
 - **`generateSessionId()`**：使用 OpenSSL 3 `RAND_priv_bytes(32)` 生成 64 字符小写十六进制 ID，熵源失败返回 `std::nullopt`。
 - **`createSession()`**：原子 CAS 预占 `maxSessions` 槽位（满时对目标分片执行一次清理重试）；失败时自动回滚预占并返回空指针。
 - **`getSession()`**：校验格式、ABA 安全惰性淘汰过期项，并在剩余寿命不足 `ttl / 2` 且有效剩余 `>= 1s` 时经 CAS 滑动续期。
-- **`regenerateId()`**：无嵌套锁轮换 Session ID（重置 `createdAt` 与 `expiresAt`），仅在新 ID 预占并写入后淘汰旧 ID。
+- **`regenerateId()`**：无嵌套锁轮换 Session ID（重置 `createdAt` 与 `expiresAt`）：先校验旧会话仍在存储中、未销毁且未达空闲/绝对过期上限（过期则 ABA 安全淘汰并归还配额），满额时保留旧会话并直接返回空指针；标毁旧会话后若写入新会话失败，同步清理已标毁旧条目并回滚配额。
 - **`sweepNextShards()`**：按轮询游标增量清理指定数量的分片，由 Main Loop 定时驱动。
 
 相关概念：[64 分片线程安全 Session 与严格 Cookie](../learn/05-session-and-observability.md#sharded-session-and-cookie)。
