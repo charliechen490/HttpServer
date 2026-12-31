@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <stdexcept>
 #include <string>
 #include <sys/socket.h>
 
@@ -122,6 +123,56 @@ TEST(SingleLoopHttpTest, ServesPipelinedGetHeadAndLargeResponseOnOneConnection) 
 
     server.stop();
     server.stop(); // idempotent double stop
+    server.wait();
+    EXPECT_EQ(server.activeConnections(), 0U);
+}
+
+TEST(SingleLoopHttpTest, IoLoopHandlerExceptionYieldsClean500AndKeepsLoopAlive) {
+    httpserver::Server server(makeTestConfig());
+    registerPingRoutes(server);
+    ASSERT_TRUE(server.Get(
+        "/boom",
+        [](httpserver::RequestContext& ctx) {
+            ctx.response.setStatus(httpserver::HttpStatus::kOk);
+            (void)ctx.response.setHeader("X-Leaked", "secret");
+            ctx.response.setBody("partial-body");
+            throw std::runtime_error("handler failure");
+        },
+        httpserver::ExecMode::kIoLoop));
+    ASSERT_TRUE(server.start());
+
+    // Keep-alive bystander connection on the same (single) event loop.
+    ScopedFd bystander(connectLoopback(server.boundPort()));
+    ASSERT_GE(bystander.fd, 0);
+    std::string bystanderCarry;
+    ASSERT_TRUE(sendAll(bystander.fd, "GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+    RawHttpResponse before;
+    ASSERT_TRUE(readHttpResponse(bystander.fd, bystanderCarry, true, before));
+    EXPECT_EQ(before.body, "pong");
+
+    {
+        ScopedFd client(connectLoopback(server.boundPort()));
+        ASSERT_GE(client.fd, 0);
+        std::string carry;
+        ASSERT_TRUE(sendAll(client.fd, "GET /boom HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+        RawHttpResponse resp;
+        ASSERT_TRUE(readHttpResponse(client.fd, carry, true, resp));
+        EXPECT_NE(resp.headerBlock.find("HTTP/1.1 500 Internal Server Error\r\n"),
+                  std::string::npos);
+        EXPECT_NE(resp.headerBlock.find("connection: close\r\n"), std::string::npos);
+        EXPECT_EQ(resp.headerBlock.find("x-leaked"), std::string::npos);
+        EXPECT_EQ(resp.headerBlock.find("X-Leaked"), std::string::npos);
+        EXPECT_EQ(resp.body, "Internal Server Error");
+        EXPECT_TRUE(waitForEof(client.fd));
+    }
+
+    ASSERT_TRUE(sendAll(bystander.fd, "GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+    RawHttpResponse after;
+    ASSERT_TRUE(readHttpResponse(bystander.fd, bystanderCarry, true, after));
+    EXPECT_NE(after.headerBlock.find("HTTP/1.1 200 OK\r\n"), std::string::npos);
+    EXPECT_EQ(after.body, "pong");
+
+    server.stop();
     server.wait();
     EXPECT_EQ(server.activeConnections(), 0U);
 }

@@ -325,6 +325,56 @@ bool parseCli(int argc, char* argv[], CliOptions& opts, std::string& errorOut) {
     return true;
 }
 
+// Strict UTF-8 validation (rejects overlongs, surrogates and code points > U+10FFFF) so
+// json::dump() never throws on decoded request input.
+bool isValidUtf8(std::string_view s) noexcept {
+    std::size_t i = 0;
+    while (i < s.size()) {
+        const auto c = static_cast<unsigned char>(s[i]);
+        if (c < 0x80) {
+            ++i;
+            continue;
+        }
+        std::size_t len = 0;
+        unsigned char lo = 0x80;
+        unsigned char hi = 0xBF;
+        if (c >= 0xC2 && c <= 0xDF) {
+            len = 2;
+        } else if (c >= 0xE0 && c <= 0xEF) {
+            len = 3;
+            if (c == 0xE0) {
+                lo = 0xA0;
+            } else if (c == 0xED) {
+                hi = 0x9F;
+            }
+        } else if (c >= 0xF0 && c <= 0xF4) {
+            len = 4;
+            if (c == 0xF0) {
+                lo = 0x90;
+            } else if (c == 0xF4) {
+                hi = 0x8F;
+            }
+        } else {
+            return false;
+        }
+        if (s.size() - i < len) {
+            return false;
+        }
+        const auto c1 = static_cast<unsigned char>(s[i + 1]);
+        if (c1 < lo || c1 > hi) {
+            return false;
+        }
+        for (std::size_t k = 2; k < len; ++k) {
+            const auto ck = static_cast<unsigned char>(s[i + k]);
+            if (ck < 0x80 || ck > 0xBF) {
+                return false;
+            }
+        }
+        i += len;
+    }
+    return true;
+}
+
 void writeJson(httpserver::HttpResponse& resp, httpserver::HttpStatus status, const json& body) {
     resp.setStatus(status);
     (void)resp.setHeader("Content-Type", kJsonContentType);
@@ -425,8 +475,19 @@ bool registerRoutes(httpserver::Server& server,
                               json{{"error", "missing id"}});
                     return;
                 }
+                const auto& queryParams = ctx.request.queryParams();
+                bool utf8Ok = isValidUtf8(*id);
+                for (const auto& [k, v] : queryParams) {
+                    utf8Ok = utf8Ok && isValidUtf8(k) && isValidUtf8(v);
+                }
+                if (!utf8Ok) {
+                    writeJson(ctx.response,
+                              httpserver::HttpStatus::kBadRequest,
+                              json{{"error", "invalid utf-8"}});
+                    return;
+                }
                 json queryObj = json::object();
-                for (const auto& [k, v] : ctx.request.queryParams()) {
+                for (const auto& [k, v] : queryParams) {
                     auto it = queryObj.find(k);
                     if (it == queryObj.end()) {
                         queryObj[k] = v;

@@ -512,7 +512,17 @@ void Connection::processAppInput(bool peerClosed) {
                 break;
         }
 
-        middlewareChain_.execute(ctx, *terminalHandler);
+        try {
+            middlewareChain_.execute(ctx, *terminalHandler);
+        } catch (...) {
+            // Isolate handler/middleware exceptions from the EventLoop thread (mirrors the
+            // WorkerPool fallback): discard partial response state and close the connection.
+            ctx.response = HttpResponse{};
+            ctx.response.setStatus(HttpStatus::kInternalServerError);
+            ctx.response.setCloseConnection(true);
+            ctx.response.setBody(
+                std::string(defaultReasonPhrase(HttpStatus::kInternalServerError)));
+        }
         if (finalizeAndSendResponse(ctx.response, reqMethod, reqKeepAlive, peerClosed)) {
             return;
         }

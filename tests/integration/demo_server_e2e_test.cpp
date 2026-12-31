@@ -526,6 +526,24 @@ TEST(DemoServerE2ETest, HttpAllSixEndpointGroupsAndGracefulSigterm) {
         EXPECT_NE(resp.body.find("\"b\":\"two words\""), std::string::npos);
         EXPECT_NE(resp.body.find("\"a\":[\"1\",\"3\"]"), std::string::npos);
 
+        // Invalid UTF-8 in :id or query keys/values => 400, process stays alive.
+        for (const char* target : {"/api/items/%ff", "/api/items/1?%ff=1&q=%80"}) {
+            ASSERT_TRUE(sendPlainRequest(port,
+                                         std::string("GET ") + target +
+                                             " HTTP/1.1\r\nHost: localhost\r\n"
+                                             "Connection: close\r\n\r\n",
+                                         true,
+                                         resp))
+                << target;
+            EXPECT_NE(resp.headerBlock.find("HTTP/1.1 400 Bad Request\r\n"), std::string::npos)
+                << target;
+            EXPECT_NE(resp.body.find("invalid utf-8"), std::string::npos) << target;
+        }
+        ASSERT_TRUE(sendPlainRequest(
+            port, "GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", true, resp));
+        EXPECT_NE(resp.headerBlock.find("HTTP/1.1 200 OK\r\n"), std::string::npos);
+        EXPECT_EQ(resp.body, "pong");
+
         const std::string body = R"({"msg":"hi","n":42})";
         ASSERT_TRUE(sendPlainRequest(
             port,
