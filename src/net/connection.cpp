@@ -93,7 +93,7 @@ void Connection::handleEvent(std::uint32_t events) {
     const bool canRead =
         (state_ == State::kOpen && !peerHalfClosed_ && !readPaused_) ||
         (state_ == State::kDrainingOutput && !peerHalfClosed_ &&
-         transport_->state().wireReadNeed != WireReadNeed::kNone);
+         transport_->state().wireReadNeed == WireReadNeed::kForWrite);
     if (canRead && (events & (kEventRead | kEventRdHup)) != 0) {
         handleRead();
         if (closed_) {
@@ -137,7 +137,7 @@ TransportStep Connection::pumpWireInput(bool& abortedOrClosed) {
     const bool wasHandshaking =
         (transport_->state().phase == TransportPhase::kHandshaking);
     const bool wasOutboundEmpty = (totalOutboundPending() == 0);
-    const TransportStep step =
+    TransportStep step =
         transport_->onWireInput(wireInputBuffer_, appInputBuffer_, wireOutputBuffer_);
     if (wasHandshaking && step.phase != TransportPhase::kHandshaking) {
         handshakeDeadline_.reset();
@@ -153,6 +153,11 @@ TransportStep Connection::pumpWireInput(bool& abortedOrClosed) {
         if (closed_) {
             abortedOrClosed = true;
             return step;
+        }
+        const TransportStatus ioStatus = step.status;
+        step = transport_->state();
+        if (ioStatus == TransportStatus::kClosed && step.status != TransportStatus::kError) {
+            step.status = TransportStatus::kClosed;
         }
     }
 
@@ -252,7 +257,7 @@ void Connection::handleRead() {
                 onPeerClose(false);
                 return;
             }
-            if (step.wireReadNeed == WireReadNeed::kNone) {
+            if (step.wireReadNeed != WireReadNeed::kForWrite) {
                 updateEpollEvents(epollEvents_ & ~(kEventRead | kEventRdHup));
                 break;
             }
@@ -553,7 +558,7 @@ void Connection::onWorkerResult(WorkerResult&& result) {
     }
 
     // Single-flight released: resume backpressure evaluation and proactively
-    // schedule bounded local progression for buffered plaintext / TLS data.
+    // schedule bounded local progression for buffered inbound data.
     updateReadBackpressure();
     if (!closed_ && hasLocalInboundToAdvance()) {
         scheduleInboundContinuation();
@@ -658,6 +663,10 @@ bool Connection::send(std::string_view data) {
         } else if (step.needsOutboundFlush) {
             scheduleContinuation();
         }
+        if (!closed_ && step.wireReadNeed == WireReadNeed::kForWrite && !peerHalfClosed_ &&
+            state_ == State::kOpen) {
+            updateReadBackpressure();
+        }
         if (!closed_) {
             syncTimer();
         }
@@ -719,7 +728,12 @@ void Connection::driveOutbound(bool allowFastPath) {
                 enterClosingAfterOutputDrained();
             } else if (step.needsOutboundFlush) {
                 scheduleContinuation();
-            } else if (step.wireReadNeed == WireReadNeed::kNone) {
+            } else if (step.wireReadNeed == WireReadNeed::kForWrite && !peerHalfClosed_) {
+                updateEpollEvents(epollEvents_ | kEventRead | kEventRdHup);
+                if (!closed_) {
+                    syncTimer();
+                }
+            } else {
                 closeNow();
             }
             return;
@@ -741,6 +755,14 @@ void Connection::driveOutbound(bool allowFastPath) {
             // Budget exhausted with wireOutput empty and plaintext still pending:
             // proactively schedule next-round continuation on the owning EventLoop.
             scheduleContinuation();
+        }
+    }
+
+    if (!closed_ && step.wireReadNeed == WireReadNeed::kForWrite && !peerHalfClosed_) {
+        if (state_ == State::kDrainingOutput) {
+            updateEpollEvents(epollEvents_ | kEventRead | kEventRdHup);
+        } else if (state_ == State::kOpen) {
+            updateReadBackpressure();
         }
     }
 
@@ -886,10 +908,10 @@ void Connection::beginGracefulClose() {
     }
 
     std::uint32_t nextEvents = epollEvents_;
-    if (shutStep.wireReadNeed == WireReadNeed::kNone || peerHalfClosed_) {
-        nextEvents &= ~(kEventRead | kEventRdHup);
-    } else {
+    if (shutStep.wireReadNeed == WireReadNeed::kForWrite && !peerHalfClosed_) {
         nextEvents |= (kEventRead | kEventRdHup);
+    } else {
+        nextEvents &= ~(kEventRead | kEventRdHup);
     }
     updateEpollEvents(nextEvents);
     if (closed_) {

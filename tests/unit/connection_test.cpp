@@ -1451,4 +1451,47 @@ TEST(ConnectionUnitTest, TlsActiveCloseDiscardsViaWireInputUntilCloseNotifyThenZ
     EXPECT_TRUE(h.host->wireClosed());
 }
 
+TEST(ConnectionUnitTest, Tls12DrainingOutputDisablesReadInterestOnNormalProgressAndCompletesDrain) {
+    ServerConfig cfg;
+    cfg.perRoundWriteBudget = 64 * 1024;
+    TlsConnectionHarness h(cfg, TlsVersion::kTls1_2);
+    ASSERT_TRUE(h.router.addRoute(HttpMethod::kGet, "/bye", [](RequestContext& ctx) {
+        ctx.response.setStatus(HttpStatus::kOk);
+        ctx.response.setBody(std::string(4096, 'Z'));
+    }));
+    h.init(sharedTestCerts());
+    h.conn->start();
+
+    MemoryBioTlsClient client(TLS1_2_VERSION, TLS1_2_VERSION);
+    ASSERT_TRUE(client.valid());
+    h.completeHandshake(client);
+    ASSERT_EQ(client.version(), TLS1_2_VERSION);
+
+    // Block outbound socket writes so Connection stays in State::kDrainingOutput after
+    // queuing the TLS 1.2 response + close_notify (while lastReadWantedMoreWire_ == true).
+    h.host->setBlockWrites(true);
+    ASSERT_TRUE(client.writePlaintext(
+        "GET /bye HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+    h.host->pushInbound(client.drainWire());
+    h.conn->handleEvent(kEventRead);
+
+    // In kDrainingOutput without WireReadNeed::kForWrite, kEventRead MUST be disabled and
+    // kEventWrite enabled so kForProgress does not keep reading while draining output.
+    EXPECT_FALSE(h.conn->isClosed());
+    EXPECT_EQ(h.conn->epollEvents() & (kEventRead | kEventRdHup), 0U);
+    EXPECT_NE(h.conn->epollEvents() & kEventWrite, 0U);
+    EXPECT_FALSE(h.host->writeShutdown());
+
+    // Unblock writes and complete drain; client receives the full body + close_notify.
+    h.host->setBlockWrites(false);
+    h.conn->handleEvent(kEventWrite);
+    EXPECT_TRUE(h.host->writeShutdown());
+
+    client.feedWire(h.host->takeOutbound());
+    const std::string reply = client.readPlaintext();
+    EXPECT_NE(reply.find("HTTP/1.1 200 OK\r\n"), std::string::npos);
+    EXPECT_NE(reply.find(std::string(4096, 'Z')), std::string::npos);
+    EXPECT_TRUE(client.receivedCloseNotify());
+}
+
 } // namespace

@@ -80,10 +80,15 @@ public:
 private:
     enum class IoResult : std::uint8_t {
         kOk,
-        kWantRead,
-        kWantWrite,
+        kBlocked,
         kClosed,
         kError,
+    };
+
+    enum class BlockedInputAction : std::uint8_t {
+        kContinue,
+        kReturnOk,
+        kReturnError,
     };
 
     enum class PendingWriteNeed : std::uint8_t {
@@ -92,6 +97,12 @@ private:
         kWantWrite,
     };
 
+    bool isBidirectionalShutdownComplete() const noexcept {
+        return localCloseNotifyQueued_ && peerCloseNotifyReceived_;
+    }
+    BlockedInputAction resolveBlockedWireInput(const Buffer& wireInput,
+                                               bool hitCap,
+                                               bool madeProgress) noexcept;
     TransportPhase currentPhase() const noexcept;
     WireReadNeed currentWireReadNeed() const noexcept;
     bool currentNeedsClosingWireDiscard() const noexcept;
@@ -142,7 +153,6 @@ private:
     bool shutdownWantsRead_ = false;
     bool localCloseNotifyQueued_ = false;
     bool peerCloseNotifyReceived_ = false;
-    bool shutdownComplete_ = false;
     bool unexpectedEof_ = false;
     bool fatalError_ = false;
 };
