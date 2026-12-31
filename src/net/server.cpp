@@ -322,6 +322,11 @@ void Server::stop() noexcept {
 }
 
 void Server::wait() {
+    // Hold waitMutex_ across the entire reclamation sequence so concurrent wait() callers
+    // never return early while another caller is still joining WorkerPool or EventLoops.
+    // stop() never acquires waitMutex_, so shutdown can still be triggered while wait() blocks.
+    std::lock_guard<std::mutex> waitLock(waitMutex_);
+
     std::thread mainToJoin;
     std::vector<std::thread> subsToJoin;
     detail::WorkerPool* poolToJoin = nullptr;

@@ -602,4 +602,73 @@ TEST(GracefulShutdownTest, WaitCalledBeforeStopWorksWithWorkers) {
     runWaitBeforeStopTest(1, 2);
 }
 
+TEST(GracefulShutdownTest, ConcurrentWaitCallsAllBlockUntilFullReclamation) {
+    std::promise<void> startedPromise;
+    auto startedFuture = startedPromise.get_future();
+    std::promise<void> releasePromise;
+    auto releaseFuture = releasePromise.get_future().share();
+
+    ServerConfig cfg;
+    cfg.ioThreads = 2;
+    cfg.workerThreads = 1;
+    cfg.drainTimeout = std::chrono::milliseconds(200);
+    cfg.workerTimeout = std::chrono::milliseconds(0);
+
+    Server server(cfg);
+    ASSERT_TRUE(server.Get(
+        "/slow",
+        [&](RequestContext& ctx) {
+            startedPromise.set_value();
+            releaseFuture.wait();
+            ctx.response.setStatus(HttpStatus::kOk);
+        },
+        ExecMode::kWorkerPool));
+    ASSERT_TRUE(server.start());
+
+    ScopedFd client(connectLoopback(server.boundPort(), 0, 5));
+    ASSERT_GE(client.fd, 0);
+    ASSERT_TRUE(sendAll(client.fd, "GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+    ASSERT_EQ(startedFuture.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+
+    std::promise<void> waiter1Started;
+    std::promise<void> waiter2Started;
+    auto waiter1StartedFuture = waiter1Started.get_future();
+    auto waiter2StartedFuture = waiter2Started.get_future();
+    std::promise<void> waitDone1;
+    std::promise<void> waitDone2;
+    auto waitFuture1 = waitDone1.get_future();
+    auto waitFuture2 = waitDone2.get_future();
+    std::thread waiter1([&]() {
+        waiter1Started.set_value();
+        server.wait();
+        waitDone1.set_value();
+    });
+    std::thread waiter2([&]() {
+        waiter2Started.set_value();
+        server.wait();
+        waitDone2.set_value();
+    });
+
+    EXPECT_EQ(waiter1StartedFuture.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    EXPECT_EQ(waiter2StartedFuture.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+
+    std::thread stopper([&]() { server.stop(); });
+    stopper.join();
+
+    // Drain window (200ms) elapses while the Worker is still blocked: neither wait() may
+    // return before every background thread (Worker included) is reclaimed.
+    EXPECT_TRUE(waitForEof(client.fd));
+    EXPECT_EQ(waitFuture1.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+    EXPECT_EQ(waitFuture2.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+
+    releasePromise.set_value();
+    EXPECT_EQ(waitFuture1.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    EXPECT_EQ(waitFuture2.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    waiter1.join();
+    waiter2.join();
+
+    EXPECT_EQ(server.activeConnections(), 0U);
+    EXPECT_EQ(server.metricsSnapshot().outstandingWorkerTasks, 0U);
+}
+
 } // namespace

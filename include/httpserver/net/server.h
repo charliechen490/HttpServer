@@ -79,7 +79,8 @@ public:
     // Thread-safe, idempotent, asynchronous graceful stop.
     void stop() noexcept;
 
-    // Joins Main Loop and Sub Loop threads. Must be called from an external lifecycle thread.
+    // Joins Worker Pool, Sub Loop, and Main Loop threads. Must be called from an external
+    // lifecycle thread; concurrent calls serialize so every caller observes full reclamation.
     void wait();
 
     std::uint16_t boundPort() const noexcept { return boundPort_.load(std::memory_order_acquire); }
@@ -99,6 +100,8 @@ private:
     // while loops remain alive (in addition to explicit ordering in wait()).
     std::unique_ptr<detail::WorkerPool> workerPool_;
     mutable std::mutex lifecycleMutex_;
+    // Serializes concurrent wait() callers across full thread reclamation without blocking stop().
+    std::mutex waitMutex_;
     std::thread mainThread_;
     std::vector<std::thread> subThreads_;
     std::atomic<bool> started_{false};

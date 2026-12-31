@@ -51,7 +51,7 @@ HTTP/HTTPS 服务顶层宿主，不可拷贝、不可移动。
 
 - **配置期方法**：`addRoute()`、`Get()`、`Head()`、`Post()`、`Put()`、`Delete()`、`Options()`、`Patch()` 与 `use()` 必须在 `start()` 之前调用；服务冻结或参数非法时返回 `false`，可选通过 `errorOut` 输出原因。
 - **`start()`**：先校验 `ServerConfig` 跨层不变量、进程 `RLIMIT_NOFILE`、路由与中间件配置，随后初始化可选 `TlsContext` 与各事件循环并同步绑定监听套接字，确认就绪后在拉起线程前冻结路由树与中间件链，最后启动可选 Worker Pool、Sub Loop 与 Main Loop。失败时返回 `false` 并可通过可选 `errorOut` 输出具体原因；成功返回 `true` 后 `boundPort()` 立即返回实际监听端口。
-- **`stop()` / `wait()`**：`stop()` 线程安全、幂等且异步，立即触发 Drain Window；`wait()` 必须由外部生命周期线程调用，依次等待 Worker Pool、Sub Loop 与 Main Loop 全部 `join()`。
+- **`stop()` / `wait()`**：`stop()` 线程安全、幂等且异步，立即触发 Drain Window；`wait()` 必须由外部生命周期线程调用，依次等待 Worker Pool、Sub Loop 与 Main Loop 全部 `join()`，并发调用均会阻塞直至所有后台线程完全回收。
 - **`activeConnections()` / `metricsSnapshot()`**：线程安全读取当前活跃 Connection 数与完整运行期指标快照。
 
 相关概念：[Server 生命周期与启动前冻结](../learn/01-overview-and-reactor.md#server-lifecycle-and-freeze)、[Drain Window 与三阶段非阻塞优雅停机](../learn/04-concurrency-and-shutdown.md#drain-window-and-graceful-shutdown)。
