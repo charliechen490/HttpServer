@@ -527,7 +527,10 @@ TEST(DemoServerE2ETest, HttpAllSixEndpointGroupsAndGracefulSigterm) {
         EXPECT_NE(resp.body.find("\"a\":[\"1\",\"3\"]"), std::string::npos);
 
         // Invalid UTF-8 in :id or query keys/values => 400, process stays alive.
-        for (const char* target : {"/api/items/%ff", "/api/items/1?%ff=1&q=%80"}) {
+        for (const char* target : {"/api/items/%ff",
+                                   "/api/items/1?%ff=1&q=%80",
+                                   "/api/items/1?%ff=1",
+                                   "/api/items/1?q=%ff"}) {
             ASSERT_TRUE(sendPlainRequest(port,
                                          std::string("GET ") + target +
                                              " HTTP/1.1\r\nHost: localhost\r\n"

@@ -133,15 +133,7 @@ void WorkerPool::workerMain() {
         }
 
         if (task.middlewareChain != nullptr && task.handler != nullptr) {
-            try {
-                task.middlewareChain->execute(task.ctx, *task.handler);
-            } catch (...) {
-                task.ctx.response = HttpResponse{};
-                task.ctx.response.setStatus(HttpStatus::kInternalServerError);
-                task.ctx.response.setCloseConnection(true);
-                task.ctx.response.setBody(
-                    std::string(defaultReasonPhrase(HttpStatus::kInternalServerError)));
-            }
+            executeChainIsolated(*task.middlewareChain, task.ctx, *task.handler);
         }
 
         if (task.originLoop != nullptr) {
@@ -153,6 +145,19 @@ void WorkerPool::workerMain() {
             task.originLoop->postWorkerResult(std::move(result));
         }
         // If originLoop is null (unit tests), task.quotaLease releases quota here.
+    }
+}
+
+void executeChainIsolated(const MiddlewareChain& chain,
+                          RequestContext& ctx,
+                          const Handler& handler) {
+    try {
+        chain.execute(ctx, handler);
+    } catch (...) {
+        ctx.response = HttpResponse{};
+        ctx.response.setStatus(HttpStatus::kInternalServerError);
+        ctx.response.setCloseConnection(true);
+        ctx.response.setBody(std::string(defaultReasonPhrase(HttpStatus::kInternalServerError)));
     }
 }
 

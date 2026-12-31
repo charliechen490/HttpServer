@@ -128,4 +128,11 @@ private:
     std::vector<std::thread> workers_;
 };
 
+// Runs the onion chain + terminal handler; any escaping exception is isolated by
+// replacing ctx.response with a clean generic 500 that closes the connection.
+// Shared by the IoLoop (Connection) and WorkerPool execution paths.
+void executeChainIsolated(const MiddlewareChain& chain,
+                          RequestContext& ctx,
+                          const Handler& handler);
+
 } // namespace httpserver::detail

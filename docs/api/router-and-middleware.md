@@ -15,7 +15,7 @@ enum class ExecMode : std::uint8_t {
 };
 ```
 
-路由执行模式枚举：`kIoLoop` 在归属 Sub Loop 同步执行（默认）；`kWorkerPool` 将整条洋葱中间件链与目标处理器一并卸载至有界 Worker Pool 执行。
+路由执行模式枚举：`kIoLoop` 在归属 Sub Loop 同步执行（默认）；`kWorkerPool` 将整条洋葱中间件链与目标处理器一并卸载至有界 Worker Pool 执行。两种模式下，中间件或处理器抛出的异常都会被框架隔离：已写入的响应内容被丢弃，客户端收到通用 `500 Internal Server Error` 并关闭当前连接，事件循环与其他连接不受影响。
 
 相关概念：[RequestContext 与 Segment Trie 路由](../learn/02-http-and-routing.md#request-context-and-router)、[Worker Pool、Offload Quota 与协作式取消](../learn/04-concurrency-and-shutdown.md#worker-pool-and-offload-quota)。
 
