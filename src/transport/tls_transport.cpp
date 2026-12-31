@@ -604,6 +604,19 @@ TransportStep TlsTransport::onWireInput(Buffer& wireInput,
             madeProgress = true;
         }
 
+        auto handleBlockedInput = [&](TransportStep& outStep) -> bool {
+            const BlockedInputAction action =
+                resolveBlockedWireInput(wireInput, hitCap, madeProgress);
+            if (action == BlockedInputAction::kContinue) {
+                madeProgress = true;
+                return true;
+            }
+            outStep = makeStep(action == BlockedInputAction::kReturnError
+                                   ? TransportStatus::kError
+                                   : TransportStatus::kOk);
+            return false;
+        };
+
         if (!handshakeComplete_) {
             const IoResult hs = advanceHandshake(wireOutput);
             if (hs == IoResult::kError) {
@@ -613,15 +626,11 @@ TransportStep TlsTransport::onWireInput(Buffer& wireInput,
                 madeProgress = true;
                 // Continue loop to process any application data bundled after Finished.
             } else {
-                const BlockedInputAction action =
-                    resolveBlockedWireInput(wireInput, hitCap, madeProgress);
-                if (action == BlockedInputAction::kContinue) {
-                    madeProgress = true;
+                TransportStep blockedStep{};
+                if (handleBlockedInput(blockedStep)) {
                     continue;
                 }
-                return makeStep(action == BlockedInputAction::kReturnError
-                                    ? TransportStatus::kError
-                                    : TransportStatus::kOk);
+                return blockedStep;
             }
         }
 
@@ -643,27 +652,19 @@ TransportStep TlsTransport::onWireInput(Buffer& wireInput,
                         return makeStep(TransportStatus::kError);
                     }
                     if (shutdownWantsRead_) {
-                        const BlockedInputAction action =
-                            resolveBlockedWireInput(wireInput, hitCap, madeProgress);
-                        if (action == BlockedInputAction::kContinue) {
-                            madeProgress = true;
+                        TransportStep blockedStep{};
+                        if (handleBlockedInput(blockedStep)) {
                             continue;
                         }
-                        return makeStep(action == BlockedInputAction::kReturnError
-                                            ? TransportStatus::kError
-                                            : TransportStatus::kOk);
+                        return blockedStep;
                     }
                 }
             } else {
-                const BlockedInputAction action =
-                    resolveBlockedWireInput(wireInput, hitCap, madeProgress);
-                if (action == BlockedInputAction::kContinue) {
-                    madeProgress = true;
+                TransportStep blockedStep{};
+                if (handleBlockedInput(blockedStep)) {
                     continue;
                 }
-                return makeStep(action == BlockedInputAction::kReturnError
-                                    ? TransportStatus::kError
-                                    : TransportStatus::kOk);
+                return blockedStep;
             }
         } else if (shutdownWantsRead_) {
             const IoResult shut = tryEmitCloseNotify(wireOutput);
@@ -673,15 +674,11 @@ TransportStep TlsTransport::onWireInput(Buffer& wireInput,
             if (shut == IoResult::kOk || shut == IoResult::kClosed) {
                 madeProgress = true;
             } else {
-                const BlockedInputAction action =
-                    resolveBlockedWireInput(wireInput, hitCap, madeProgress);
-                if (action == BlockedInputAction::kContinue) {
-                    madeProgress = true;
+                TransportStep blockedStep{};
+                if (handleBlockedInput(blockedStep)) {
                     continue;
                 }
-                return makeStep(action == BlockedInputAction::kReturnError
-                                    ? TransportStatus::kError
-                                    : TransportStatus::kOk);
+                return blockedStep;
             }
         }
 

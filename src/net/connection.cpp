@@ -206,7 +206,7 @@ void Connection::handleRead() {
     while (!closed_ && (state_ == State::kOpen || state_ == State::kDrainingOutput) &&
            remainingBudget > 0) {
         const WireReadResult res = host_->readWire(wireInputBuffer_, remainingBudget);
-        if (res.budgetZero || res.wouldBlock) {
+        if (res.wouldBlock) {
             break;
         }
         if (res.err != 0) {
@@ -402,7 +402,6 @@ void Connection::processAppInput(bool peerClosed) {
         const HttpVersion reqVersion = req.version();
         const bool reqKeepAlive = req.keepAlive();
         parser_.reset();
-        lastParseStatus_ = ParseStatus::kNeedMoreData;
 
         // Re-check shared draining state before dispatching any newly parsed request.
         if (host_->isDraining()) {
@@ -577,7 +576,7 @@ void Connection::handleClosingDiscard() {
     while (!closed_ && remaining > 0) {
         if (needsWireDiscard) {
             const WireReadResult res = host_->readWire(wireInputBuffer_, remaining);
-            if (res.budgetZero || res.wouldBlock) {
+            if (res.wouldBlock) {
                 break;
             }
             if (res.err != 0) {

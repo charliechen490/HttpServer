@@ -22,7 +22,7 @@ public:
     WireReadResult readWire(Buffer& dst, std::size_t maxBytes) override {
         WireReadResult out;
         if (maxBytes == 0) {
-            out.budgetZero = true;
+            out.wouldBlock = true;
             return out;
         }
         if (!fd_) {
@@ -32,8 +32,7 @@ public:
         const ReadFdResult res = dst.readFd(fd_.get(), maxBytes);
         out.bytesRead = res.bytesRead;
         out.eof = res.eof;
-        out.budgetZero = res.budgetZero;
-        if (res.err == EAGAIN || res.err == EWOULDBLOCK) {
+        if (res.budgetZero || res.err == EAGAIN || res.err == EWOULDBLOCK) {
             out.wouldBlock = true;
         } else {
             out.err = res.err;

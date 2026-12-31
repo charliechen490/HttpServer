@@ -144,6 +144,30 @@ long failWriteBioCallback(BIO* bio,
     return ret;
 }
 
+class ScopedWriteRetryInjector {
+public:
+    ScopedWriteRetryInjector(BIO* bio, WriteRetryInjectorState& state) noexcept : bio_(bio) {
+        gRetryState = &state;
+        BIO_set_callback_ex(bio_, failWriteBioCallback);
+    }
+
+    ~ScopedWriteRetryInjector() { reset(); }
+
+    ScopedWriteRetryInjector(const ScopedWriteRetryInjector&) = delete;
+    ScopedWriteRetryInjector& operator=(const ScopedWriteRetryInjector&) = delete;
+
+    void reset() noexcept {
+        if (bio_ != nullptr) {
+            BIO_set_callback_ex(bio_, nullptr);
+            bio_ = nullptr;
+            gRetryState = nullptr;
+        }
+    }
+
+private:
+    BIO* bio_ = nullptr;
+};
+
 long failReadBioCallback(BIO* bio,
                          int oper,
                          const char* /*argp*/,
@@ -158,6 +182,28 @@ long failReadBioCallback(BIO* bio,
     }
     return ret;
 }
+
+class ScopedReadRetryInjector {
+public:
+    explicit ScopedReadRetryInjector(BIO* bio) noexcept : bio_(bio) {
+        BIO_set_callback_ex(bio_, failReadBioCallback);
+    }
+
+    ~ScopedReadRetryInjector() { reset(); }
+
+    ScopedReadRetryInjector(const ScopedReadRetryInjector&) = delete;
+    ScopedReadRetryInjector& operator=(const ScopedReadRetryInjector&) = delete;
+
+    void reset() noexcept {
+        if (bio_ != nullptr) {
+            BIO_set_callback_ex(bio_, nullptr);
+            bio_ = nullptr;
+        }
+    }
+
+private:
+    BIO* bio_ = nullptr;
+};
 
 TEST(TlsTransportTest, ValidatesTlsContextConfigurationAndOptions) {
     TempTlsCertFiles certs;
@@ -278,8 +324,7 @@ TEST(TlsTransportTest, EnforcesFixedInflightChunkAddressAndRetryInvariantOnWantW
 
     WriteRetryInjectorState state;
     state.failRemaining = 2;
-    gRetryState = &state;
-    BIO_set_callback_ex(pair.server->nativeWbioForTest(), failWriteBioCallback);
+    ScopedWriteRetryInjector injector(pair.server->nativeWbioForTest(), state);
 
     // First write allocates the 16 KiB inflight chunk and triggers WANT_WRITE retry.
     const std::string firstPayload(20 * 1024, 'A');
@@ -313,8 +358,7 @@ TEST(TlsTransportTest, EnforcesFixedInflightChunkAddressAndRetryInvariantOnWantW
         }
     }
 
-    BIO_set_callback_ex(pair.server->nativeWbioForTest(), nullptr);
-    gRetryState = nullptr;
+    injector.reset();
 
     EXPECT_EQ(pair.server->inflightChunkDataForTest(), firstAddr);
     EXPECT_EQ(pair.clientAppIn, firstPayload + secondPayload);
@@ -390,7 +434,7 @@ TEST(TlsTransportTest, EnforcesHeadroomOverflowProtectionInboundCapAndRefusesShu
         TlsTestPair pair;
         ASSERT_TRUE(
             createPair(certs, TlsVersion::kTls1_3, TLS1_3_VERSION, TLS1_3_VERSION, limits, pair));
-        BIO_set_callback_ex(pair.server->nativeRbioForTest(), failReadBioCallback);
+        ScopedReadRetryInjector readInjector(pair.server->nativeRbioForTest());
         std::string partialHello("\x16\x03\x01\x01\xf4", 5);
         partialHello.append(60, 'H'); // 65 total bytes (> 64 cap)
         pair.serverWireIn.append(partialHello);
@@ -398,7 +442,7 @@ TEST(TlsTransportTest, EnforcesHeadroomOverflowProtectionInboundCapAndRefusesShu
                       ->onWireInput(pair.serverWireIn, pair.serverAppIn, pair.serverWireOut)
                       .status,
                   TransportStatus::kError);
-        BIO_set_callback_ex(pair.server->nativeRbioForTest(), nullptr);
+        readInjector.reset();
         EXPECT_TRUE(pair.server->hasFatalError());
         EXPECT_EQ(pair.server->initiateShutdown(pair.serverWireOut).status,
                   TransportStatus::kError);
@@ -624,8 +668,7 @@ TEST(TlsTransportTest, EnforcesWriteWantReadInvariantAndClosingWireDiscardToggle
         WriteRetryInjectorState state;
         state.failRemaining = 1;
         state.retryRead = true;
-        gRetryState = &state;
-        BIO_set_callback_ex(pair.server->nativeWbioForTest(), failWriteBioCallback);
+        ScopedWriteRetryInjector injector(pair.server->nativeWbioForTest(), state);
 
         const TransportStep wr = pair.server->writePlaintext("blocked-write", pair.serverWireOut);
         EXPECT_EQ(state.triggeredCount, 1);
@@ -642,8 +685,7 @@ TEST(TlsTransportTest, EnforcesWriteWantReadInvariantAndClosingWireDiscardToggle
         EXPECT_FALSE(snap.needsOutboundFlush);
 
         // Delivering the remainder of the wire record unblocks the pending write on wire input.
-        BIO_set_callback_ex(pair.server->nativeWbioForTest(), nullptr);
-        gRetryState = nullptr;
+        injector.reset();
         pair.serverWireIn.append(record.data() + 3, record.size() - 3);
         const TransportStep resumed =
             pair.server->onWireInput(pair.serverWireIn, pair.serverAppIn, pair.serverWireOut);
@@ -668,8 +710,7 @@ TEST(TlsTransportTest, EnforcesWriteWantReadInvariantAndClosingWireDiscardToggle
         WriteRetryInjectorState state;
         state.failRemaining = 1;
         state.retryRead = true;
-        gRetryState = &state;
-        BIO_set_callback_ex(pair.server->nativeWbioForTest(), failWriteBioCallback);
+        ScopedWriteRetryInjector injector(pair.server->nativeWbioForTest(), state);
 
         const TransportStep shutBlocked = pair.server->initiateShutdown(pair.serverWireOut);
         EXPECT_EQ(state.triggeredCount, 1);
@@ -679,8 +720,7 @@ TEST(TlsTransportTest, EnforcesWriteWantReadInvariantAndClosingWireDiscardToggle
         EXPECT_FALSE(shutBlocked.needsOutboundFlush);
         EXPECT_TRUE(shutBlocked.needsClosingWireDiscard);
 
-        BIO_set_callback_ex(pair.server->nativeWbioForTest(), nullptr);
-        gRetryState = nullptr;
+        injector.reset();
 
         // Wire input retries SSL_shutdown(), emitting local close_notify -> kLocalShutdownQueued.
         ASSERT_TRUE(pair.client->writePlaintext("trailing-app"));
@@ -727,8 +767,7 @@ TEST(TlsTransportTest, EnforcesWriteWantReadInvariantAndClosingWireDiscardToggle
         WriteRetryInjectorState state;
         state.failRemaining = 1;
         state.retryRead = true;
-        gRetryState = &state;
-        BIO_set_callback_ex(pair.server->nativeWbioForTest(), failWriteBioCallback);
+        ScopedWriteRetryInjector injector(pair.server->nativeWbioForTest(), state);
 
         const TransportStep shutBlocked = pair.server->initiateShutdown(pair.serverWireOut);
         EXPECT_EQ(state.triggeredCount, 1);
@@ -736,8 +775,7 @@ TEST(TlsTransportTest, EnforcesWriteWantReadInvariantAndClosingWireDiscardToggle
         EXPECT_EQ(shutBlocked.wireReadNeed, WireReadNeed::kForWrite);
         EXPECT_FALSE(shutBlocked.needsOutboundFlush);
 
-        BIO_set_callback_ex(pair.server->nativeWbioForTest(), nullptr);
-        gRetryState = nullptr;
+        injector.reset();
 
         // Peer sends TLS 1.2 close_notify; onWireInput emits local close_notify into
         // serverWireOut and then reads peer close_notify in the same step.

@@ -13,7 +13,6 @@ namespace httpserver::detail {
 struct WireReadResult {
     std::size_t bytesRead = 0;
     bool eof = false;
-    bool budgetZero = false;
     bool wouldBlock = false;
     int err = 0;
 };
@@ -48,6 +47,9 @@ public:
     virtual void closeWire() noexcept = 0;
 
     // EventLoop control plane.
+    // Timer cache contract: Connection caches the active deadline to skip redundant
+    // setTimer/cancelTimer calls. The host MUST pop the active timer entry before
+    // dispatching Connection::onTimerExpired() and cancel it on requestClose().
     virtual bool updateInterest(std::uint32_t events) noexcept = 0;
     virtual void setTimer(Clock::time_point deadline) = 0;
     virtual void cancelTimer() noexcept = 0;

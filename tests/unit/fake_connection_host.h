@@ -44,14 +44,6 @@ public:
         peerEof_ = true;
     }
 
-    void setMaxBytesPerReadCall(std::size_t limit) noexcept {
-        maxBytesPerReadCall_ = limit;
-    }
-
-    void setNextReadError(int err) noexcept {
-        nextReadError_ = err;
-    }
-
     void setMaxBytesPerWriteCall(std::size_t limit) noexcept {
         maxBytesPerWriteCall_ = limit;
     }
@@ -62,10 +54,6 @@ public:
 
     void setNextWriteError(int err) noexcept {
         nextWriteError_ = err;
-    }
-
-    void setSocketError(int err) noexcept {
-        socketError_ = err;
     }
 
     void setFailNextInterestUpdate(bool fail) noexcept {
@@ -122,7 +110,6 @@ public:
     // --- Observability ---
 
     std::uint32_t interestEvents() const noexcept { return interestEvents_; }
-    std::size_t interestUpdateCalls() const noexcept { return interestUpdateCalls_; }
 
     const std::optional<Clock::time_point>& activeTimer() const noexcept {
         return activeTimer_;
@@ -156,7 +143,6 @@ public:
     }
 
     bool writeShutdown() const noexcept { return writeShutdown_; }
-    std::size_t shutdownWriteCalls() const noexcept { return shutdownWriteCalls_; }
     bool closeRequested() const noexcept { return closeRequested_; }
     std::size_t closeRequestCalls() const noexcept { return closeRequestCalls_; }
     bool wireClosed() const noexcept { return wireClosed_; }
@@ -169,20 +155,15 @@ public:
     detail::WireReadResult readWire(Buffer& dst, std::size_t maxBytes) override {
         detail::WireReadResult out;
         if (maxBytes == 0) {
-            out.budgetZero = true;
+            out.wouldBlock = true;
             return out;
         }
         if (wireClosed_) {
             out.err = EBADF;
             return out;
         }
-        if (nextReadError_ != 0) {
-            out.err = std::exchange(nextReadError_, 0);
-            return out;
-        }
         if (!inboundWire_.empty()) {
-            const std::size_t n =
-                std::min({maxBytes, inboundWire_.size(), maxBytesPerReadCall_});
+            const std::size_t n = std::min(maxBytes, inboundWire_.size());
             dst.append(inboundWire_.data(), n);
             inboundWire_.erase(0, n);
             out.bytesRead = n;
@@ -233,13 +214,8 @@ public:
             out.err = EBADF;
             return out;
         }
-        if (nextReadError_ != 0) {
-            out.err = std::exchange(nextReadError_, 0);
-            return out;
-        }
         if (!inboundWire_.empty()) {
-            const std::size_t n =
-                std::min({maxBytes, inboundWire_.size(), maxBytesPerReadCall_});
+            const std::size_t n = std::min(maxBytes, inboundWire_.size());
             inboundWire_.erase(0, n);
             totalDiscardedBytes_ += n;
             out.bytesDiscarded = n;
@@ -255,14 +231,10 @@ public:
 
     void shutdownWrite() noexcept override {
         writeShutdown_ = true;
-        ++shutdownWriteCalls_;
     }
 
     int getWireError() noexcept override {
-        if (wireClosed_) {
-            return EBADF;
-        }
-        return socketError_;
+        return wireClosed_ ? EBADF : 0;
     }
 
     void closeWire() noexcept override {
@@ -271,7 +243,6 @@ public:
     }
 
     bool updateInterest(std::uint32_t events) noexcept override {
-        ++interestUpdateCalls_;
         if (wireClosed_) {
             return false;
         }
@@ -349,16 +320,12 @@ private:
     std::string inboundWire_;
     std::string outboundWire_;
     bool peerEof_ = false;
-    std::size_t maxBytesPerReadCall_ = std::numeric_limits<std::size_t>::max();
     std::size_t maxBytesPerWriteCall_ = std::numeric_limits<std::size_t>::max();
     bool blockWrites_ = false;
-    int nextReadError_ = 0;
     int nextWriteError_ = 0;
-    int socketError_ = 0;
     bool failNextInterestUpdate_ = false;
 
     std::uint32_t interestEvents_ = 0;
-    std::size_t interestUpdateCalls_ = 0;
 
     Clock::time_point now_{};
     std::optional<Clock::time_point> activeTimer_;
@@ -369,7 +336,6 @@ private:
     std::size_t scheduleContinuationCalls_ = 0;
 
     bool writeShutdown_ = false;
-    std::size_t shutdownWriteCalls_ = 0;
     bool closeRequested_ = false;
     std::size_t closeRequestCalls_ = 0;
     bool wireClosed_ = false;

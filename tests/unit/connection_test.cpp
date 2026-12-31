@@ -49,12 +49,20 @@ using httpserver::test_util::TempTlsCertFiles;
 
 constexpr std::uint32_t kInitialEvents = kEventRead | kEventRdHup;
 
-class PlainConnectionHarness {
+class ConnectionHarnessBase {
 public:
-    explicit PlainConnectionHarness(ServerConfig cfg = ServerConfig{})
+    explicit ConnectionHarnessBase(ServerConfig cfg = ServerConfig{})
         : config(std::move(cfg)) {}
 
-    void init(ConnId id = kFirstConnId) {
+    ServerConfig config;
+    Router router;
+    MiddlewareChain middleware;
+    LoopMetrics metrics;
+    FakeConnectionHost* host = nullptr;
+    std::unique_ptr<Connection> conn;
+
+protected:
+    void initWithTransport(std::unique_ptr<httpserver::Transport> transport, ConnId id) {
         router.freeze();
         ASSERT_TRUE(middleware.freeze());
         auto hostPtr = std::make_unique<FakeConnectionHost>(kInitialEvents);
@@ -62,7 +70,7 @@ public:
         conn = std::make_unique<Connection>(
             id,
             std::move(hostPtr),
-            std::make_unique<PlainTransport>(),
+            std::move(transport),
             kInitialEvents,
             config,
             router,
@@ -72,22 +80,26 @@ public:
             c->markClosedAndCloseWire();
         });
     }
-
-    ServerConfig config;
-    Router router;
-    MiddlewareChain middleware;
-    LoopMetrics metrics;
-    FakeConnectionHost* host = nullptr;
-    std::unique_ptr<Connection> conn;
 };
 
-class TlsConnectionHarness {
+class PlainConnectionHarness : public ConnectionHarnessBase {
+public:
+    using ConnectionHarnessBase::ConnectionHarnessBase;
+
+    void init(ConnId id = kFirstConnId) {
+        initWithTransport(std::make_unique<PlainTransport>(), id);
+    }
+};
+
+class TlsConnectionHarness : public ConnectionHarnessBase {
 public:
     explicit TlsConnectionHarness(ServerConfig cfg = ServerConfig{},
                                   std::optional<TlsVersion> maxVersion = std::nullopt)
-        : config(std::move(cfg)), maxProtocolVersion(maxVersion) {}
+        : ConnectionHarnessBase(std::move(cfg)), maxProtocolVersion(maxVersion) {}
 
-    void init(const TempTlsCertFiles& certs, ConnId id = kFirstConnId) {
+    void init(const TempTlsCertFiles& certs,
+              ConnId id = kFirstConnId,
+              const TlsTransportLimits& limits = {}) {
         ASSERT_TRUE(certs.valid());
         TlsConfig tlsCfg;
         tlsCfg.certChainFile = certs.certPath();
@@ -97,22 +109,7 @@ public:
         tlsCtx = TlsContext::create(tlsCfg, &err);
         ASSERT_NE(tlsCtx, nullptr) << err;
 
-        router.freeze();
-        ASSERT_TRUE(middleware.freeze());
-        auto hostPtr = std::make_unique<FakeConnectionHost>(kInitialEvents);
-        host = hostPtr.get();
-        conn = std::make_unique<Connection>(
-            id,
-            std::move(hostPtr),
-            tlsCtx->createTransport(),
-            kInitialEvents,
-            config,
-            router,
-            middleware,
-            metrics);
-        host->bindCloseHandler([c = conn.get()]() noexcept {
-            c->markClosedAndCloseWire();
-        });
+        initWithTransport(tlsCtx->createTransport(limits), id);
     }
 
     // Drives a real OpenSSL MemoryBioTlsClient <-> Connection(TlsTransport) handshake
@@ -177,15 +174,14 @@ public:
         return plain;
     }
 
-    ServerConfig config;
     std::optional<TlsVersion> maxProtocolVersion;
     std::shared_ptr<const TlsContext> tlsCtx;
-    Router router;
-    MiddlewareChain middleware;
-    LoopMetrics metrics;
-    FakeConnectionHost* host = nullptr;
-    std::unique_ptr<Connection> conn;
 };
+
+OffloadQuotaLease acquireTestQuotaLease(const std::shared_ptr<SharedServerState>& sharedState) {
+    sharedState->outstandingWorkerTasks.value.fetch_add(1, std::memory_order_acq_rel);
+    return OffloadQuotaLease(sharedState);
+}
 
 void fireDueTimer(FakeConnectionHost& host, Connection& conn) {
     ASSERT_TRUE(host.popDueTimer());
@@ -265,7 +261,7 @@ TEST(ConnectionUnitTest, PlainKeepAliveRoundTripAndGracefulClose) {
     EXPECT_EQ(h.metrics.status2xx.load(), 2U);
 }
 
-TEST(ConnectionUnitTest, ClosePathsReleaseChannelAndAreIdempotent) {
+TEST(ConnectionUnitTest, ClosePathsReleaseWireAndAreIdempotent) {
     PlainConnectionHarness h;
     h.init();
     h.conn->start();
@@ -316,7 +312,7 @@ TEST(ConnectionUnitTest, WriteBackpressureResumeAndWriteErrorClose) {
     const std::string resp = h.host->takeOutbound();
     EXPECT_NE(resp.find("\r\n\r\n0123456789abcdef"), std::string::npos);
 
-    // Write error immediately closes connection and releases channel.
+    // Write error immediately closes connection and releases wire.
     h.host->setNextWriteError(EPIPE);
     h.host->pushInbound("GET /data HTTP/1.1\r\nHost: localhost\r\n\r\n");
     h.conn->handleEvent(kEventRead);
@@ -915,8 +911,8 @@ TEST(ConnectionUnitTest, InboundHighLowWaterMarkHysteresisAndSoftHighWaterNoDead
         EXPECT_NE(h.host->interestEvents() & kEventRead, 0U);
     }
 
-    // 4. Multiple sequential pipelined worker requests stay paused above high water
-    // and resume cleanly once buffered bytes drain below low water.
+    // 4. Hysteresis band (readLowWaterMark < buffered < readHighWaterMark) stays paused
+    // without flapping and resumes only once buffered bytes drop to <= readLowWaterMark.
     {
         PlainConnectionHarness h;
         h.config.readHighWaterMark = 100;
@@ -939,12 +935,11 @@ TEST(ConnectionUnitTest, InboundHighLowWaterMarkHysteresisAndSoftHighWaterNoDead
         h.host->pushInbound(req + req + req + req);
         h.conn->handleEvent(kEventRead);
         ASSERT_EQ(h.host->submittedTasks().size(), 1U);
+        EXPECT_EQ(h.conn->totalInboundPending(), 3U * req.size());
         EXPECT_GT(h.conn->totalInboundPending(), h.config.readHighWaterMark);
         EXPECT_EQ(h.host->interestEvents() & (kEventRead | kEventRdHup), 0U);
 
-        // Drain all 4 pipelined worker requests in order -> read interest resumes.
-        for (std::size_t i = 0; i < 4; ++i) {
-            ASSERT_EQ(h.host->submittedTasks().size(), i + 1);
+        auto completeNextWorker = [&]() {
             WorkerResult res;
             res.connId = h.conn->id();
             res.requestSeq = h.host->submittedTasks().back().requestSeq;
@@ -954,36 +949,187 @@ TEST(ConnectionUnitTest, InboundHighLowWaterMarkHysteresisAndSoftHighWaterNoDead
             while (h.host->consumeContinuation()) {
                 h.conn->handleContinuation();
             }
-        }
+        };
+
+        // Complete req1 -> req2 admitted; 2*36 = 72 B remain inside (50, 100) -> MUST stay paused.
+        completeNextWorker();
+        ASSERT_EQ(h.host->submittedTasks().size(), 2U);
+        EXPECT_EQ(h.conn->totalInboundPending(), 2U * req.size());
+        EXPECT_GT(h.conn->totalInboundPending(), h.config.readLowWaterMark);
+        EXPECT_LT(h.conn->totalInboundPending(), h.config.readHighWaterMark);
+        EXPECT_EQ(h.host->interestEvents() & (kEventRead | kEventRdHup), 0U);
+
+        // Complete req2 -> req3 admitted; 1*36 = 36 B <= low=50 -> MUST resume read interest.
+        completeNextWorker();
+        ASSERT_EQ(h.host->submittedTasks().size(), 3U);
+        EXPECT_EQ(h.conn->totalInboundPending(), req.size());
+        EXPECT_LE(h.conn->totalInboundPending(), h.config.readLowWaterMark);
+        EXPECT_NE(h.host->interestEvents() & (kEventRead | kEventRdHup), 0U);
+
+        // Drain req3 and req4 -> all buffered bytes consumed and read interest stays enabled.
+        completeNextWorker();
+        ASSERT_EQ(h.host->submittedTasks().size(), 4U);
+        completeNextWorker();
         EXPECT_EQ(h.conn->totalInboundPending(), 0U);
         EXPECT_NE(h.host->interestEvents() & (kEventRead | kEventRdHup), 0U);
     }
 }
 
-TEST(ConnectionUnitTest, ProcessAppInputSchedulesContinuationOnWriteBudgetExhaustion) {
-    // roundWriteBudgetRemaining_ == 0 triggers continuation with remaining pipelined request.
-    PlainConnectionHarness h;
-    h.config.perRoundWriteBudget = 32;
-    std::size_t handled = 0;
-    ASSERT_TRUE(h.router.addRoute(HttpMethod::kGet, "/s", [&](RequestContext& ctx) {
-        ++handled;
+TEST(ConnectionUnitTest, ProcessAppInputSchedulesContinuationOnReadAndWriteBudgets) {
+    // 1. roundWriteBudgetRemaining_ == 0 triggers continuation with remaining pipelined request.
+    {
+        PlainConnectionHarness h;
+        h.config.perRoundWriteBudget = 32;
+        std::size_t handled = 0;
+        ASSERT_TRUE(h.router.addRoute(HttpMethod::kGet, "/s", [&](RequestContext& ctx) {
+            ++handled;
+            ctx.response.setStatus(HttpStatus::kOk);
+            ctx.response.setBody("payload");
+        }));
+        h.init();
+        h.conn->start();
+
+        const std::string req = "GET /s HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        h.host->pushInbound(req + req);
+        h.conn->handleEvent(kEventRead);
+
+        EXPECT_EQ(handled, 1U);
+        EXPECT_TRUE(h.host->continuationPending());
+        EXPECT_GE(h.host->scheduleContinuationCalls(), 1U);
+
+        ASSERT_TRUE(h.host->consumeContinuation());
+        h.conn->handleContinuation();
+        EXPECT_EQ(handled, 2U);
+    }
+
+    // 2. bytesConsumed >= perRoundReadBudget_ with leftover appInput schedules continuation
+    //    even when roundWriteBudgetRemaining_ is still plentiful.
+    {
+        PlainConnectionHarness h;
+        h.config.perRoundReadBudget = 64;
+        h.config.perRoundWriteBudget = 4096;
+        h.config.readHighWaterMark = 4096;
+        h.config.readLowWaterMark = 2048;
+        std::size_t handled = 0;
+        ASSERT_TRUE(h.router.addRoute(
+            HttpMethod::kGet,
+            "/w",
+            [](RequestContext& ctx) {
+                ctx.response.setStatus(HttpStatus::kOk);
+                ctx.response.setBody("w");
+            },
+            ExecMode::kWorkerPool));
+        ASSERT_TRUE(h.router.addRoute(HttpMethod::kGet, "/r", [&](RequestContext& ctx) {
+            ++handled;
+            ctx.response.setStatus(HttpStatus::kOk);
+            ctx.response.setBody("ok");
+        }));
+        h.init();
+        h.conn->start();
+        h.host->setWorkerSubmissionEnabled(true);
+
+        const std::string workerReq = "GET /w HTTP/1.1\r\nHost: localhost\r\n\r\n"; // 36 B
+        const std::string localReq = "GET /r HTTP/1.1\r\nHost: localhost\r\n\r\n";  // 36 B
+
+        // Admit /w into single-flight worker, then buffer 3 local requests (108 B > 64 B)
+        // in appInputBuffer_ across bounded read rounds.
+        h.host->pushInbound(workerReq + localReq + localReq + localReq);
+        h.conn->handleEvent(kEventRead);
+        ASSERT_EQ(h.host->submittedTasks().size(), 1U);
+        h.conn->handleEvent(kEventRead);
+        h.conn->handleEvent(kEventRead);
+        ASSERT_EQ(h.conn->totalInboundPending(), 3U * localReq.size());
+
+        // Complete worker -> continuation runs processAppInput: consuming req1 + req2 (72 B >= 64 B)
+        // stops with req3 still buffered in appInputBuffer_ and schedules another continuation
+        // even though roundWriteBudgetRemaining_ is still plentiful.
+        WorkerResult res;
+        res.connId = h.conn->id();
+        res.requestSeq = h.host->submittedTasks().front().requestSeq;
+        res.response.setStatus(HttpStatus::kOk);
+        res.response.setBody("w-ok");
+        h.conn->onWorkerResult(std::move(res));
+
+        ASSERT_TRUE(h.host->consumeContinuation());
+        h.conn->handleContinuation();
+        EXPECT_EQ(handled, 2U);
+        EXPECT_TRUE(h.host->continuationPending());
+        EXPECT_GE(h.host->scheduleContinuationCalls(), 2U);
+
+        ASSERT_TRUE(h.host->consumeContinuation());
+        h.conn->handleContinuation();
+        EXPECT_EQ(handled, 3U);
+        EXPECT_EQ(h.conn->totalInboundPending(), 0U);
+    }
+}
+
+TEST(ConnectionUnitTest, TlsCiphertextPacingSchedulesOutboundContinuation) {
+    // Measure exact ciphertext length for a single 16 KiB TLS 1.3 record so the pacing
+    // test below exhausts perRoundWriteBudget at the exact record boundary without hardcoding.
+    std::size_t oneRecordCipherLen = 0;
+    {
+        TlsConnectionHarness probe;
+        probe.config.perRoundWriteBudget = 64 * 1024;
+        probe.init(sharedTestCerts());
+        probe.conn->start();
+        MemoryBioTlsClient client(TLS1_3_VERSION, TLS1_3_VERSION);
+        ASSERT_TRUE(client.valid());
+        probe.completeHandshake(client);
+
+        ASSERT_TRUE(probe.conn->send(std::string(16 * 1024, 'P')));
+        oneRecordCipherLen = probe.host->takeOutbound().size();
+        ASSERT_GT(oneRecordCipherLen, 16 * 1024U);
+    }
+
+    // Configure low ciphertextPacingWaterMark so writePlaintext encrypts only the first 16 KiB
+    // record and leaves the rest pending inside TlsTransport. Setting
+    // perRoundWriteBudget == oneRecordCipherLen empties wireOutputBuffer_ right as the round
+    // write budget hits 0 on the HTTP response, exercising Connection::driveOutbound()'s
+    // continuation scheduling without spinning kEventWrite.
+    const std::string body = std::string(16 * 1024, 'A') + std::string(16 * 1024, 'B');
+    TlsConnectionHarness h;
+    h.config.perRoundWriteBudget = oneRecordCipherLen;
+    ASSERT_TRUE(h.router.addRoute(HttpMethod::kGet, "/big", [&](RequestContext& ctx) {
         ctx.response.setStatus(HttpStatus::kOk);
-        ctx.response.setBody("payload");
+        ctx.response.setBody(body);
     }));
-    h.init();
+    TlsTransportLimits limits;
+    limits.ciphertextPacingWaterMark = 1024;
+    h.init(sharedTestCerts(), kFirstConnId, limits);
     h.conn->start();
 
-    const std::string req = "GET /s HTTP/1.1\r\nHost: localhost\r\n\r\n";
-    h.host->pushInbound(req + req);
+    MemoryBioTlsClient client(TLS1_3_VERSION, TLS1_3_VERSION);
+    ASSERT_TRUE(client.valid());
+    h.completeHandshake(client);
+
+    ASSERT_TRUE(client.writePlaintext("GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+    h.host->pushInbound(client.drainWire());
     h.conn->handleEvent(kEventRead);
 
-    EXPECT_EQ(handled, 1U);
+    EXPECT_FALSE(h.conn->isClosed());
+    EXPECT_EQ(h.host->outboundView().size(), oneRecordCipherLen);
+    EXPECT_GT(h.conn->totalOutboundPending(), 0U);
+    EXPECT_EQ(h.host->interestEvents() & kEventWrite, 0U);
     EXPECT_TRUE(h.host->continuationPending());
     EXPECT_GE(h.host->scheduleContinuationCalls(), 1U);
 
-    ASSERT_TRUE(h.host->consumeContinuation());
-    h.conn->handleContinuation();
-    EXPECT_EQ(handled, 2U);
+    // Feed first ciphertext record to client, then drain scheduled outbound continuations.
+    client.feedWire(h.host->takeOutbound());
+    std::string received = client.readPlaintext();
+    EXPECT_EQ(received.size(), 16 * 1024U);
+
+    while (!h.conn->isClosed() && h.host->consumeContinuation()) {
+        h.conn->handleContinuation();
+        const std::string wire = h.host->takeOutbound();
+        if (!wire.empty()) {
+            client.feedWire(wire);
+            received += client.readPlaintext();
+        }
+    }
+
+    EXPECT_EQ(h.conn->totalOutboundPending(), 0U);
+    EXPECT_NE(received.find("HTTP/1.1 200 OK\r\n"), std::string::npos);
+    EXPECT_NE(received.find("\r\n\r\n" + body), std::string::npos);
 }
 
 TEST(ConnectionUnitTest, PerRoundReadAndWriteBudgetsAndWriteHardCap) {
@@ -1125,11 +1271,10 @@ TEST(ConnectionUnitTest, MalformedAndOversizedRequestsCloseProperly) {
 
 TEST(ConnectionUnitTest, WorkerTimeoutAndStaleOrLateResultsAreHandledSafely) {
     auto sharedState = std::make_shared<SharedServerState>(1);
-
-    // 1. Stale sequence number is safely discarded and releases OffloadQuotaLease.
-    {
-        PlainConnectionHarness h;
-        h.config.workerTimeout = std::chrono::milliseconds(5000);
+    auto initWorkerHarness = [](PlainConnectionHarness& h,
+                                ConnId id,
+                                std::chrono::milliseconds timeout) {
+        h.config.workerTimeout = timeout;
         ASSERT_TRUE(h.router.addRoute(
             HttpMethod::kGet,
             "/work",
@@ -1138,21 +1283,27 @@ TEST(ConnectionUnitTest, WorkerTimeoutAndStaleOrLateResultsAreHandledSafely) {
                 ctx.response.setBody("work");
             },
             ExecMode::kWorkerPool));
-        h.init(10);
+        h.init(id);
         h.conn->start();
         h.host->setWorkerSubmissionEnabled(true);
+    };
+
+    // 1. Stale sequence number is safely discarded and releases OffloadQuotaLease.
+    {
+        PlainConnectionHarness h;
+        initWorkerHarness(h, 10, std::chrono::milliseconds(5000));
         h.host->pushInbound("GET /work HTTP/1.1\r\nHost: localhost\r\n\r\n");
         h.conn->handleEvent(kEventRead);
         ASSERT_EQ(h.host->submittedTasks().size(), 1U);
         const auto activeSeq = h.host->submittedTasks().front().requestSeq;
 
-        sharedState->outstandingWorkerTasks.value.store(1, std::memory_order_relaxed);
         WorkerResult stale;
         stale.connId = h.conn->id();
         stale.requestSeq = activeSeq + 99;
         stale.response.setStatus(HttpStatus::kOk);
         stale.response.setBody("stale");
-        stale.quotaLease = OffloadQuotaLease(sharedState);
+        stale.quotaLease = acquireTestQuotaLease(sharedState);
+        ASSERT_EQ(sharedState->outstandingWorkerTasks.value.load(), 1U);
         h.conn->onWorkerResult(std::move(stale));
 
         EXPECT_EQ(sharedState->outstandingWorkerTasks.value.load(), 0U);
@@ -1163,18 +1314,7 @@ TEST(ConnectionUnitTest, WorkerTimeoutAndStaleOrLateResultsAreHandledSafely) {
     // 2. Late result arriving at/after workerDeadline loses to timeout (503 + cancelToken).
     {
         PlainConnectionHarness h;
-        h.config.workerTimeout = std::chrono::milliseconds(2000);
-        ASSERT_TRUE(h.router.addRoute(
-            HttpMethod::kGet,
-            "/work",
-            [](RequestContext& ctx) {
-                ctx.response.setStatus(HttpStatus::kOk);
-                ctx.response.setBody("work");
-            },
-            ExecMode::kWorkerPool));
-        h.init(11);
-        h.conn->start();
-        h.host->setWorkerSubmissionEnabled(true);
+        initWorkerHarness(h, 11, std::chrono::milliseconds(2000));
         const auto t0 = h.host->now();
         h.host->pushInbound("GET /work HTTP/1.1\r\nHost: localhost\r\n\r\n");
         h.conn->handleEvent(kEventRead);
@@ -1182,14 +1322,14 @@ TEST(ConnectionUnitTest, WorkerTimeoutAndStaleOrLateResultsAreHandledSafely) {
         const auto& task = h.host->submittedTasks().front();
         EXPECT_FALSE(task.cancelToken->load());
 
-        sharedState->outstandingWorkerTasks.value.store(1, std::memory_order_relaxed);
         h.host->setNow(t0 + h.config.workerTimeout);
         WorkerResult late;
         late.connId = h.conn->id();
         late.requestSeq = task.requestSeq;
         late.response.setStatus(HttpStatus::kOk);
         late.response.setBody("too-late");
-        late.quotaLease = OffloadQuotaLease(sharedState);
+        late.quotaLease = acquireTestQuotaLease(sharedState);
+        ASSERT_EQ(sharedState->outstandingWorkerTasks.value.load(), 1U);
         h.conn->onWorkerResult(std::move(late));
 
         EXPECT_EQ(sharedState->outstandingWorkerTasks.value.load(), 0U);
@@ -1204,18 +1344,7 @@ TEST(ConnectionUnitTest, WorkerTimeoutAndStaleOrLateResultsAreHandledSafely) {
     // 3. Direct timer expiry on workerTimeout cancels token and responds 503.
     {
         PlainConnectionHarness h;
-        h.config.workerTimeout = std::chrono::milliseconds(1500);
-        ASSERT_TRUE(h.router.addRoute(
-            HttpMethod::kGet,
-            "/work",
-            [](RequestContext& ctx) {
-                ctx.response.setStatus(HttpStatus::kOk);
-                ctx.response.setBody("work");
-            },
-            ExecMode::kWorkerPool));
-        h.init(12);
-        h.conn->start();
-        h.host->setWorkerSubmissionEnabled(true);
+        initWorkerHarness(h, 12, std::chrono::milliseconds(1500));
         const auto t0 = h.host->now();
         h.host->pushInbound("GET /work HTTP/1.1\r\nHost: localhost\r\n\r\n");
         h.conn->handleEvent(kEventRead);
@@ -1306,6 +1435,116 @@ TEST(ConnectionUnitTest, DrainWindowIdleInFlightAndCloseDeadlineTightening) {
         fireDueTimer(*h.host, *h.conn);
         EXPECT_TRUE(h.conn->isClosed());
         EXPECT_TRUE(task.cancelToken->load());
+    }
+
+    // 4. New request arriving after Drain Window starts is rejected without executing handler
+    //    or submitting a new worker task.
+    {
+        PlainConnectionHarness h;
+        bool localCalled = false;
+        ASSERT_TRUE(h.router.addRoute(HttpMethod::kGet, "/local", [&](RequestContext& ctx) {
+            localCalled = true;
+            ctx.response.setStatus(HttpStatus::kOk);
+            ctx.response.setBody("should-not-run");
+        }));
+        ASSERT_TRUE(h.router.addRoute(
+            HttpMethod::kGet,
+            "/work",
+            [](RequestContext& ctx) {
+                ctx.response.setStatus(HttpStatus::kOk);
+                ctx.response.setBody("should-not-run");
+            },
+            ExecMode::kWorkerPool));
+        h.init();
+        h.conn->start();
+        h.host->setWorkerSubmissionEnabled(true);
+
+        // Begin drain before a newly arrived request is dispatched.
+        h.host->beginDrain(h.host->now() + std::chrono::milliseconds(500));
+        h.host->pushInbound("GET /local HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        h.conn->handleEvent(kEventRead);
+        EXPECT_FALSE(localCalled);
+        EXPECT_EQ(h.host->workerSubmitAttempts(), 0U);
+        EXPECT_TRUE(h.host->outboundView().empty());
+        EXPECT_FALSE(h.conn->isClosed());
+
+        // When a partial request was already buffered before drain, the next read rejects with 503.
+        PlainConnectionHarness h2;
+        bool workerCalled = false;
+        ASSERT_TRUE(h2.router.addRoute(
+            HttpMethod::kGet,
+            "/work",
+            [&](RequestContext& ctx) {
+                workerCalled = true;
+                ctx.response.setStatus(HttpStatus::kOk);
+                ctx.response.setBody("work");
+            },
+            ExecMode::kWorkerPool));
+        h2.init();
+        h2.conn->start();
+        h2.host->setWorkerSubmissionEnabled(true);
+        h2.host->pushInbound("GET /work HTTP/1.1\r\n");
+        h2.conn->handleEvent(kEventRead);
+        ASSERT_FALSE(h2.conn->isClosed());
+
+        h2.host->beginDrain(h2.host->now() + std::chrono::milliseconds(500));
+        h2.host->pushInbound("Host: localhost\r\n\r\n");
+        h2.conn->handleEvent(kEventRead);
+        EXPECT_FALSE(workerCalled);
+        EXPECT_TRUE(h2.host->submittedTasks().empty());
+        const std::string resp = h2.host->takeOutbound();
+        EXPECT_NE(resp.find("HTTP/1.1 503 Service Unavailable\r\n"), std::string::npos);
+        EXPECT_NE(resp.find("connection: close\r\n"), std::string::npos);
+        EXPECT_TRUE(h2.host->writeShutdown());
+    }
+
+    // 5. In-flight worker finishing before drainDeadline sends 200 with Connection: close
+    //    and completes graceful close cleanly without cancelling the worker.
+    {
+        PlainConnectionHarness h;
+        h.config.workerTimeout = std::chrono::milliseconds(30000);
+        h.config.shutdownTimeout = std::chrono::milliseconds(10000);
+        ASSERT_TRUE(h.router.addRoute(
+            HttpMethod::kGet,
+            "/work",
+            [](RequestContext& ctx) {
+                ctx.response.setStatus(HttpStatus::kOk);
+                ctx.response.setBody("ok");
+            },
+            ExecMode::kWorkerPool));
+        h.init();
+        h.conn->start();
+        h.host->setWorkerSubmissionEnabled(true);
+        h.host->pushInbound("GET /work HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        h.conn->handleEvent(kEventRead);
+        ASSERT_EQ(h.host->submittedTasks().size(), 1U);
+        const auto& task = h.host->submittedTasks().front();
+
+        const auto deadline = h.host->now() + std::chrono::milliseconds(800);
+        h.host->beginDrain(deadline);
+        h.conn->onServerDrain(deadline);
+        ASSERT_FALSE(h.conn->isClosed());
+
+        h.host->advance(std::chrono::milliseconds(200));
+        WorkerResult res;
+        res.connId = h.conn->id();
+        res.requestSeq = task.requestSeq;
+        res.response.setStatus(HttpStatus::kOk);
+        res.response.setBody("done-in-time");
+        h.conn->onWorkerResult(std::move(res));
+
+        EXPECT_FALSE(task.cancelToken->load());
+        const std::string resp = h.host->takeOutbound();
+        EXPECT_NE(resp.find("HTTP/1.1 200 OK\r\n"), std::string::npos);
+        EXPECT_NE(resp.find("connection: close\r\n"), std::string::npos);
+        EXPECT_NE(resp.find("\r\n\r\ndone-in-time"), std::string::npos);
+        EXPECT_TRUE(h.host->writeShutdown());
+        EXPECT_FALSE(h.conn->isClosed());
+
+        h.host->pushInboundEof();
+        h.conn->handleEvent(kEventRead | kEventRdHup);
+        EXPECT_TRUE(h.conn->isClosed());
+        EXPECT_TRUE(h.host->wireClosed());
     }
 }
 
