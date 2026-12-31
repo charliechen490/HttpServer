@@ -11,6 +11,7 @@ docs/api/cli.md#--host
 docs/api/cli.md#--port
 docs/api/cli.md#--io-threads
 docs/api/cli.md#--worker-threads
+docs/api/cli.md#--max-connections
 docs/api/cli.md#--slow-mode
 docs/api/cli.md#--tls-cert
 docs/api/cli.md#--tls-key

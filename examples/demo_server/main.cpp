@@ -24,6 +24,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <sys/resource.h>
 #include <thread>
 
 namespace {
@@ -49,6 +50,7 @@ struct CliOptions {
     std::uint16_t port = 8080;
     std::size_t ioThreads = 0;
     std::size_t workerThreads = 0;
+    std::optional<std::size_t> maxConnections;
     httpserver::ExecMode slowMode = httpserver::ExecMode::kIoLoop;
     std::string tlsCert;
     std::string tlsKey;
@@ -68,6 +70,8 @@ void printUsage(std::ostream& out, const char* prog) {
         << "  --port=PORT                 Bind port, 0 for ephemeral (default: 8080)\n"
         << "  --io-threads=N              Number of Sub Loops, 0 for single-loop (default: 0)\n"
         << "  --worker-threads=N          Worker pool thread count (default: 0)\n"
+        << "  --max-connections=N         Max concurrent connections (default: 10000, auto-clamped\n"
+        << "                              to RLIMIT_NOFILE - reservedFds when omitted)\n"
         << "  --slow-mode=io|worker       Execution mode for GET /api/slow (default: io)\n"
         << "  --tls-cert=PATH             TLS certificate chain PEM path (requires --tls-key)\n"
         << "  --tls-key=PATH              TLS private key PEM path (requires --tls-cert)\n"
@@ -196,6 +200,20 @@ bool parseCli(int argc, char* argv[], CliOptions& opts, std::string& errorOut) {
                 errorOut = "invalid --worker-threads value '" + std::string(value) + "'";
                 return false;
             }
+            continue;
+        }
+
+        if (!consumeFlagValue(argc, argv, i, "--max-connections", value, matched, errorOut)) {
+            return false;
+        }
+        if (matched) {
+            std::size_t mc = 0;
+            if (!parseUnsigned(value, mc) || mc == 0) {
+                errorOut = "invalid --max-connections value '" + std::string(value) +
+                           "' (expected positive integer)";
+                return false;
+            }
+            opts.maxConnections = mc;
             continue;
         }
 
@@ -718,6 +736,29 @@ int main(int argc, char* argv[]) {
     serverCfg.port = opts.port;
     serverCfg.ioThreads = opts.ioThreads;
     serverCfg.workerThreads = opts.workerThreads;
+    if (opts.maxConnections.has_value()) {
+        serverCfg.maxConnections = *opts.maxConnections;
+    } else {
+        struct rlimit rl{};
+        if (::getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+            const std::size_t softLimit = static_cast<std::size_t>(rl.rlim_cur);
+            if (softLimit > serverCfg.reservedFds) {
+                const std::size_t maxAllowed = softLimit - serverCfg.reservedFds;
+                if (serverCfg.maxConnections > maxAllowed) {
+                    const std::string warnMsg =
+                        "Warning: RLIMIT_NOFILE soft limit (" + std::to_string(softLimit) +
+                        ") is below default maxConnections (" +
+                        std::to_string(serverCfg.maxConnections) + ") + reservedFds (" +
+                        std::to_string(serverCfg.reservedFds) + "); clamping maxConnections to " +
+                        std::to_string(maxAllowed) +
+                        ". Raise `ulimit -n` for high concurrency or pass --max-connections explicitly.";
+                    std::cerr << warnMsg << '\n';
+                    logger->warn(warnMsg);
+                    serverCfg.maxConnections = maxAllowed;
+                }
+            }
+        }
+    }
     serverCfg.logger = logger;
     serverCfg.sessionManager = sessionManager;
 

@@ -16,8 +16,10 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <sys/resource.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <thread>
@@ -112,7 +114,8 @@ std::vector<char*> buildArgv(const std::string& bin, const std::vector<std::stri
     return argv;
 }
 
-CommandResult runDemoCommand(const std::vector<std::string>& args) {
+CommandResult runDemoCommand(const std::vector<std::string>& args,
+                             std::optional<rlim_t> nofileSoftLimit = std::nullopt) {
     CommandResult result;
     int outPipe[2]{-1, -1};
     int errPipe[2]{-1, -1};
@@ -139,6 +142,16 @@ CommandResult runDemoCommand(const std::vector<std::string>& args) {
     }
 
     if (pid == 0) {
+        if (nofileSoftLimit.has_value()) {
+            struct rlimit rl{};
+            if (::getrlimit(RLIMIT_NOFILE, &rl) != 0) {
+                _exit(126);
+            }
+            rl.rlim_cur = *nofileSoftLimit;
+            if (::setrlimit(RLIMIT_NOFILE, &rl) != 0) {
+                _exit(126);
+            }
+        }
         ::dup2(outPipe[1], STDOUT_FILENO);
         ::dup2(errPipe[1], STDERR_FILENO);
         ::close(outPipe[0]);
@@ -189,7 +202,8 @@ public:
     DemoServerProcess& operator=(const DemoServerProcess&) = delete;
 
     bool start(const std::vector<std::string>& args,
-               std::chrono::milliseconds startupTimeout = std::chrono::seconds(10)) {
+               std::chrono::milliseconds startupTimeout = std::chrono::seconds(10),
+               std::optional<rlim_t> nofileSoftLimit = std::nullopt) {
         int errPipe[2]{-1, -1};
         if (::pipe(errPipe) != 0) {
             return false;
@@ -207,6 +221,16 @@ public:
         }
 
         if (pid == 0) {
+            if (nofileSoftLimit.has_value()) {
+                struct rlimit rl{};
+                if (::getrlimit(RLIMIT_NOFILE, &rl) != 0) {
+                    _exit(126);
+                }
+                rl.rlim_cur = *nofileSoftLimit;
+                if (::setrlimit(RLIMIT_NOFILE, &rl) != 0) {
+                    _exit(126);
+                }
+            }
             ::dup2(errPipe[1], STDERR_FILENO);
             ::close(errPipe[0]);
             ::close(errPipe[1]);
@@ -768,6 +792,60 @@ TEST(DemoServerE2ETest, HttpsTlsMaxVersion12AndSecureCookieAutoToggle) {
     int exitCode = -1;
     ASSERT_TRUE(proc.stopAndWait(SIGTERM, exitCode));
     EXPECT_EQ(exitCode, 0);
+}
+
+TEST(DemoServerE2ETest, LowNofileClampsByDefaultAndFailsWhenExplicit) {
+    struct rlimit rl{};
+    ASSERT_EQ(::getrlimit(RLIMIT_NOFILE, &rl), 0);
+    if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < 1024) {
+        GTEST_SKIP() << "RLIMIT_NOFILE hard limit < 1024";
+    }
+
+    // 1. Invalid --max-connections values fail fast with exit code 2.
+    {
+        const CommandResult res = runDemoCommand({"--max-connections=0"});
+        ASSERT_TRUE(res.exitedNormally);
+        EXPECT_EQ(res.exitCode, 2);
+    }
+    {
+        const CommandResult res = runDemoCommand({"--max-connections=abc"});
+        ASSERT_TRUE(res.exitedNormally);
+        EXPECT_EQ(res.exitCode, 2);
+    }
+
+    // 2. Omitting --max-connections under RLIMIT_NOFILE=1024 auto-clamps with a warning.
+    {
+        DemoServerProcess proc;
+        ASSERT_TRUE(proc.start(
+            {"--host=127.0.0.1", "--port=0", "--log-level=warn"},
+            std::chrono::seconds(10),
+            static_cast<rlim_t>(1024)))
+            << proc.stderrLog();
+
+        RawHttpResponse resp;
+        ASSERT_TRUE(sendPlainRequest(
+            proc.port(),
+            "GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            true,
+            resp));
+        EXPECT_NE(resp.headerBlock.find("HTTP/1.1 200 OK\r\n"), std::string::npos);
+        EXPECT_EQ(resp.body, "pong");
+
+        int exitCode = -1;
+        ASSERT_TRUE(proc.stopAndWait(SIGTERM, exitCode));
+        EXPECT_EQ(exitCode, 0);
+        EXPECT_NE(proc.stderrLog().find("clamping maxConnections to 960"), std::string::npos);
+    }
+
+    // 3. Explicit --max-connections exceeding RLIMIT_NOFILE still fails fast clearly.
+    {
+        const CommandResult res = runDemoCommand(
+            {"--host=127.0.0.1", "--port=0", "--max-connections=10000"},
+            static_cast<rlim_t>(1024));
+        ASSERT_TRUE(res.exitedNormally);
+        EXPECT_EQ(res.exitCode, 1);
+        EXPECT_NE(res.stderrText.find("RLIMIT_NOFILE"), std::string::npos);
+    }
 }
 
 } // namespace

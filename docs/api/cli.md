@@ -29,6 +29,13 @@
 - **作用**：配置 `ServerConfig::workerThreads`。
 - **相关概念**：[Worker Pool、Offload Quota 与协作式取消](../learn/04-concurrency-and-shutdown.md#worker-pool-and-offload-quota)。
 
+## --max-connections
+
+- **默认值**：未指定时取 `ServerConfig::maxConnections`（`10000`）；若当前进程 `RLIMIT_NOFILE` 软限制小于 `10000 + reservedFds`（`10064`），示例服务自动将其夹紧至 `RLIMIT_NOFILE - reservedFds` 并输出告警。
+- **取值范围**：正整数（`>= 1`）。显式指定时不做自动夹紧，超出 `RLIMIT_NOFILE - reservedFds` 时由 `Server::start()` 严格 fail-fast 并输出原因。
+- **作用**：配置 `ServerConfig::maxConnections`。
+- **相关概念**：[Server 生命周期与启动前冻结](../learn/01-overview-and-reactor.md#server-lifecycle-and-freeze)。
+
 ## --slow-mode
 
 - **默认值**：`io`

@@ -23,7 +23,7 @@
 
 启用 2 个 [Sub Loop](../learn/01-overview-and-reactor.md#main-loop-and-sub-loop)（[`--io-threads`](../api/cli.md#--io-threads)）、2 个 [Worker Pool](../learn/04-concurrency-and-shutdown.md#worker-pool-and-offload-quota) 线程（[`--worker-threads`](../api/cli.md#--worker-threads)），并将慢接口卸载到 Worker Pool（[`--slow-mode`](../api/cli.md#--slow-mode)）：
 
-> **文件描述符限制提示**：默认 [`ServerConfig::maxConnections`](../api/net.md#serverconfig)（`10000`）与 `reservedFds`（`64`）要求进程软限制 `ulimit -n >= 10064`。在默认 `ulimit -n` 为 `1024` 的 Linux 宿主机上启动前，请先执行 `ulimit -n 65536`（开发容器默认已满足）。
+> **文件描述符限制提示**：默认 [`ServerConfig::maxConnections`](../api/net.md#serverconfig)（`10000`）与 `reservedFds`（`64`）要求进程软限制 `ulimit -n >= 10064`。在默认 `ulimit -n` 为 `1024` 的 Linux 宿主机上，`httpserver_demo` 未显式传入 [`--max-connections`](../api/cli.md#--max-connections) 时会自动下调 `maxConnections` 并打印告警以保证开箱即用；高并发场景或正式压测前请先执行 `ulimit -n 65536`。
 
 ```bash
 ./scripts/dev-container.sh ./build/release/examples/httpserver_demo \
