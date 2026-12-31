@@ -706,7 +706,8 @@ public:
 描述符安全的内存静态文件处理器，设计为挂载在 `ExecMode::kWorkerPool` 上。
 
 - **`create(config, errorOut)`**：校验目录与字节预算上限，失败返回空指针并填充 `errorOut`。
-- **`makeHandler()` / `makeFixedFileHandler(relativePath)`**：生成持有内部共享状态的 `Handler`（即使调用方释放外部 `StaticFileHandler` 句柄仍保持有效）；分别从通配路由参数或固定相对路径提供 `GET`/`HEAD` 文件服务。
-- **安全保障**：单次路径解码、逐段 `openat(O_NOFOLLOW)` 防符号链接 TOCTOU、末段 `O_NONBLOCK` 防 FIFO 阻塞、`fstat(S_ISREG)` 校验、目录与不存在路径统一返回 `404`、绝不使用 `sendfile()`。
+- `makeHandler()` 和 `makeFixedFileHandler(relativePath)` 生成持有内部共享状态的 `Handler`，在调用方释放 `StaticFileHandler` 句柄后仍可提供 `GET`/`HEAD` 文件服务。
+- `makeHandler()` 和 `handleRequest(ctx)` 对通配路由参数执行一次百分号解码。`makeFixedFileHandler(relativePath)` 和 `handleFixedFile(ctx, relativePath)` 接受字面相对路径，文件名中的 `%` 和空格按原样匹配。
+- 两类路径共用路径段校验，并通过逐段 `openat(O_NOFOLLOW)` 防止符号链接 TOCTOU。末段用 `O_NONBLOCK` 防 FIFO 阻塞，并用 `fstat(S_ISREG)` 校验文件类型。目录与不存在路径统一返回 `404`。服务通过 `read()` 从已打开的描述符读取文件内容。
 
 相关概念：[挂载于 Worker Pool 的安全静态文件服务](../learn/04-concurrency-and-shutdown.md#static-file-security)。
