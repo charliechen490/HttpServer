@@ -77,7 +77,9 @@ SessionManager::Clock::time_point SessionManager::now() const {
 
 std::int64_t SessionManager::initialMaxAgeSeconds() const noexcept {
     const auto effective = std::min(config_.ttl, config_.maxLifetime);
-    return std::chrono::duration_cast<std::chrono::seconds>(effective).count();
+    const auto maxAgeSeconds = std::chrono::duration_cast<std::chrono::seconds>(effective).count();
+    // Keep a newly issued cookie alive even when the server TTL is less than a second.
+    return effective.count() > 0 ? std::max<std::int64_t>(1, maxAgeSeconds) : maxAgeSeconds;
 }
 
 bool SessionManager::tryReserveSlotCas() noexcept {

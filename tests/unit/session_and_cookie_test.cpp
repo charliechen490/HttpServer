@@ -316,15 +316,27 @@ TEST(SessionManagerTest, SubSecondRemainingLifetimeDoesNotEmitMaxAgeZero) {
     cfg.maxLifetime = std::chrono::seconds{5};
     cfg.clock = [clock]() { return clock->operator()(); };
     httpserver::SessionManager manager(cfg);
+    ASSERT_TRUE(manager.validateConfig());
 
-    auto s = manager.createSession();
+    std::int64_t initialMaxAge = 0;
+    auto s = manager.createSession(&initialMaxAge);
     ASSERT_NE(s, nullptr);
+    EXPECT_EQ(initialMaxAge, 1);
 
     clock->advance(std::chrono::milliseconds{500});
     bool shouldEmit = true;
-    std::int64_t maxAge = 99;
-    ASSERT_NE(manager.getSession(s->id(), &shouldEmit, &maxAge), nullptr);
+    ASSERT_EQ(manager.getSession(s->id(), &shouldEmit), s);
     EXPECT_FALSE(shouldEmit);
+
+    std::int64_t rotatedMaxAge = 0;
+    auto rotated = manager.regenerateId(s, &rotatedMaxAge);
+    ASSERT_NE(rotated, nullptr);
+    EXPECT_EQ(rotatedMaxAge, 1);
+
+    clock->advance(std::chrono::milliseconds{799});
+    EXPECT_EQ(manager.getSession(rotated->id()), rotated);
+    clock->advance(std::chrono::milliseconds{1});
+    EXPECT_EQ(manager.getSession(rotated->id()), nullptr);
 }
 
 TEST(SessionManagerTest, RegenerateIdResetsTimestampsCopiesDataAndDestroysOld) {

@@ -302,6 +302,89 @@ TEST(SessionIntegrationTest, ConcurrentSameUserOpsSweepCapAndCleanShutdown) {
     EXPECT_EQ(snap.activeSessions, 64U);
 }
 
+TEST(SessionIntegrationTest, SubSecondSessionCookiesAndServerExpiry) {
+    std::atomic<std::chrono::milliseconds::rep> elapsedMs{0};
+    httpserver::SessionConfig scfg;
+    scfg.ttl = std::chrono::milliseconds{80};
+    scfg.sweepShardsPerSecond = 0;
+    scfg.clock = [&elapsedMs]() {
+        return httpserver::Session::Clock::time_point{std::chrono::milliseconds{elapsedMs.load()}};
+    };
+    auto manager = std::make_shared<httpserver::SessionManager>(scfg);
+
+    httpserver::ServerConfig config;
+    config.ioThreads = 0;
+    config.sessionManager = manager;
+    httpserver::Server server(config);
+    ASSERT_TRUE(server.use(std::make_shared<httpserver::SessionMiddleware>(manager)));
+    ASSERT_TRUE(server.Post("/login", [](httpserver::RequestContext& ctx) {
+        ctx.response.setStatus(ctx.createSession() ? httpserver::HttpStatus::kOk
+                                                  : httpserver::HttpStatus::kServiceUnavailable);
+    }));
+    ASSERT_TRUE(server.Post("/rotate", [](httpserver::RequestContext& ctx) {
+        ctx.response.setStatus(ctx.regenerateSession() ? httpserver::HttpStatus::kOk
+                                                      : httpserver::HttpStatus::kUnauthorized);
+    }));
+    ASSERT_TRUE(server.Post("/current", [](httpserver::RequestContext& ctx) {
+        ctx.response.setStatus(ctx.session() ? httpserver::HttpStatus::kOk
+                                             : httpserver::HttpStatus::kUnauthorized);
+    }));
+    ASSERT_TRUE(server.Post("/logout", [](httpserver::RequestContext& ctx) {
+        ctx.response.setStatus(ctx.destroySession() ? httpserver::HttpStatus::kOk
+                                                   : httpserver::HttpStatus::kUnauthorized);
+    }));
+    ASSERT_TRUE(server.start());
+    const std::uint16_t port = server.boundPort();
+
+    httpserver::test_util::RawHttpResponse resp;
+    const auto post = [port, &resp](std::string_view path, std::string_view sid = {}) {
+        httpserver::test_util::ScopedFd fd(httpserver::test_util::connectLoopback(port));
+        std::string req = "POST " + std::string(path) + " HTTP/1.1\r\nHost: localhost\r\n";
+        if (!sid.empty()) {
+            req.append("Cookie: SID=").append(sid).append("\r\n");
+        }
+        req.append("Content-Length: 0\r\nConnection: close\r\n\r\n");
+        std::string carry;
+        return fd.fd >= 0 && httpserver::test_util::sendAll(fd.fd, req) &&
+               httpserver::test_util::readHttpResponse(fd.fd, carry, true, resp);
+    };
+
+    ASSERT_TRUE(post("/login"));
+    EXPECT_NE(resp.headerBlock.find("200 OK"), std::string::npos);
+    const std::string sid = extractCookieValue(resp.headerBlock, "SID");
+    ASSERT_EQ(sid.size(), 64U);
+    EXPECT_NE(resp.headerBlock.find("set-cookie: SID=" + sid + "; Path=/; Max-Age=1;"),
+              std::string::npos);
+
+    elapsedMs.store(40);
+    ASSERT_TRUE(post("/rotate", sid));
+    EXPECT_NE(resp.headerBlock.find("200 OK"), std::string::npos);
+    const std::string rotatedSid = extractCookieValue(resp.headerBlock, "SID");
+    ASSERT_EQ(rotatedSid.size(), 64U);
+    EXPECT_NE(rotatedSid, sid);
+    EXPECT_NE(resp.headerBlock.find("set-cookie: SID=" + rotatedSid + "; Path=/; Max-Age=1;"),
+              std::string::npos);
+
+    // The rotated session is valid at 79 ms and expires at 80 ms.
+    elapsedMs.store(119);
+    ASSERT_TRUE(post("/current", rotatedSid));
+    EXPECT_NE(resp.headerBlock.find("200 OK"), std::string::npos);
+    EXPECT_EQ(resp.headerBlock.find("set-cookie:"), std::string::npos);
+    elapsedMs.store(120);
+    ASSERT_TRUE(post("/current", rotatedSid));
+    EXPECT_NE(resp.headerBlock.find("401 Unauthorized"), std::string::npos);
+
+    ASSERT_TRUE(post("/login"));
+    const std::string logoutSid = extractCookieValue(resp.headerBlock, "SID");
+    ASSERT_EQ(logoutSid.size(), 64U);
+    ASSERT_TRUE(post("/logout", logoutSid));
+    EXPECT_NE(resp.headerBlock.find("200 OK"), std::string::npos);
+    EXPECT_NE(resp.headerBlock.find("set-cookie: SID=; Path=/; Max-Age=0;"), std::string::npos);
+
+    server.stop();
+    server.wait();
+}
+
 TEST(SessionIntegrationTest, MainLoopTimerSweepsExpiredSessionsWithoutExtraThread) {
     auto manager = std::make_shared<httpserver::SessionManager>([]() {
         httpserver::SessionConfig scfg;
