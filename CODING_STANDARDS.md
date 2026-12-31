@@ -13,7 +13,8 @@ Review-time judgement standards enforced by `/code-review`. Mechanical invariant
 
 - **Keep mutable counters in one authoritative place**: Avoid mirroring the same metric or size across two cooperating classes (for example, `SessionManager` and `SessionStorage`) where direct mutation of one can silently drift from the other.
 - **Re-read state snapshots after mutating side effects**: Never reuse a cached state snapshot (such as `TransportStep`) across calls that mutate transport or connection state (e.g., `driveOutbound`), and document the invalidation contract whenever a derived value is cached across a seam.
-- **Expire and validate consistently**: Every lookup, renewal, or ID regeneration path on time-bounded state (`Session`, timers, **Drain Window**) must apply the same idle and max-lifetime expiration checks.
+- **Expire and validate consistently**: Every lookup, renewal, or ID regeneration path on time-bounded state (`Session`, timers, **Drain Window**) must apply the same expiration checks. For global cutoffs like **Drain Window**, every entry point that can fire ahead of timer dispatch (cross-thread worker results, I/O read paths, local drain callbacks, and timer callbacks) must share the same `now >= drainDeadline` check and close immediately without writing responses once expired.
+- **Keep lifecycle and ordering docs aligned with code**: When changing startup/shutdown ordering, freeze timing, or state-machine failure semantics, verify that prose in `docs/api/` and `docs/learn/` still matches the implementation (`scripts/check-docs.py` verifies signatures and examples, not behavioral ordering prose).
 
 ## Numeric, Protocol & Security Hygiene
 
@@ -25,6 +26,7 @@ Review-time judgement standards enforced by `/code-review`. Mechanical invariant
 
 - **Reuse existing internal utilities**: Check shared helpers (`src/http/ascii_utils.h`, `src/http/http_types.cpp`, `tests/tls_test_helpers.h`) before introducing duplicate parsing, ASCII case-folding, or test harness code.
 - **Test through public seams (and sanctioned internal seams)**: Write unit and integration tests against public interfaces (`Server`, `HttpParser`, `Router`, `SessionManager`, CLI binaries) or sanctioned internal seams (`ConnectionHost` with real `PlainTransport`/`TlsTransport`—never mock `Transport`). Wrap global test hooks or OpenSSL BIO callbacks in RAII guards, acquire quota/state via real RAII leases rather than raw atomic stores, and keep integration shutdown tests deterministic without arbitrary long sleeps.
+- **Cover deadline races with controllable clocks and consistent fixtures**: Test timeout precedence, event-before-timer ordering, and global-drain-before-local-drain boundaries deterministically at both `now < deadline` and `now >= deadline` using `FakeConnectionHost`'s virtual clock rather than relying on integration tests that synchronize after EOF. Construct test preconditions with the minimal non-conflicting config (for example, `shutdownTimeout = 0` rather than an expired `beginDrain` to anchor a zero-delay close).
 
 ## Shell & Benchmark Scripts
 

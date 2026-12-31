@@ -134,7 +134,7 @@ bool inspectConnectionIdentity(const httpserver::Server& server, httpserver::Con
 [`Server`](../api/net.md#server) 将生命周期严格划分为三个阶段：
 
 1. **配置期**：构造 [`Server`](../api/net.md#server)，通过 `use()` 注册全局[中间件](02-http-and-routing.md#onion-middleware-and-cors)，通过 `Get()` / `Post()` / `addRoute()` 等注册[路由](02-http-and-routing.md#request-context-and-router)。
-2. **冻结与启动期**：调用 [`Server::start()`](../api/net.md#server)。框架先校验全部配置不变量与跨层阈值，再将[路由树](02-http-and-routing.md#request-context-and-router)与[中间件链](02-http-and-routing.md#onion-middleware-and-cors)冻结为只读不可变结构，随后同步完成套接字绑定监听并拉起事件循环线程。`start()` 返回 `true` 后，[`Server::boundPort()`](../api/net.md#server) 立即可用（适用于 `port = 0` 随机端口测试），此后一切路由/中间件注册调用都会返回 `false`。
+2. **冻结与启动期**：调用 [`Server::start()`](../api/net.md#server)。框架先校验全部配置不变量、跨层阈值与中间件配置，完成可选 TLS 上下文初始化与套接字同步绑定监听，再在拉起任何事件循环或工作线程之前将[路由树](02-http-and-routing.md#request-context-and-router)与[中间件链](02-http-and-routing.md#onion-middleware-and-cors)冻结为只读不可变结构（既保证绑定失败时不提前锁死配置，又以线程创建建立无锁读的 happens-before 屏障），最后拉起事件循环与可选工作线程。`start()` 返回 `true` 后，[`Server::boundPort()`](../api/net.md#server) 立即可用（适用于 `port = 0` 随机端口测试），此后一切路由/中间件注册调用都会返回 `false`。
 3. **[停机与回收期](04-concurrency-and-shutdown.md#drain-window-and-graceful-shutdown)**：任意线程调用幂等的 [`Server::stop()`](../api/net.md#server) 触发停机，外部生命周期线程调用 [`Server::wait()`](../api/net.md#server) 阻塞等待全部线程有序回收。
 
 ### 示例

@@ -335,6 +335,10 @@ void Connection::processAppInput(bool peerClosed) {
 
     while (!closed_ && state_ == State::kOpen && !inFlightWorker_.has_value()) {
         if (host_->isDraining()) {
+            if (isCloseOrDrainExpired(host_->now())) {
+                closeNow();
+                return;
+            }
             if (!peerClosed && (requestInProgress_ || parser_.hasParsedRequestLine())) {
                 sendErrorAndClose(HttpStatus::kServiceUnavailable);
                 return;
@@ -359,6 +363,10 @@ void Connection::processAppInput(bool peerClosed) {
             requestInProgress_ =
                 parser_.hasParsedRequestLine() || !appInputBuffer_.empty();
             if (host_->isDraining()) {
+                if (isCloseOrDrainExpired(host_->now())) {
+                    closeNow();
+                    return;
+                }
                 if (requestInProgress_) {
                     sendErrorAndClose(HttpStatus::kServiceUnavailable);
                     return;
@@ -405,6 +413,10 @@ void Connection::processAppInput(bool peerClosed) {
 
         // Re-check shared draining state before dispatching any newly parsed request.
         if (host_->isDraining()) {
+            if (isCloseOrDrainExpired(host_->now())) {
+                closeNow();
+                return;
+            }
             if (peerClosed) {
                 appInputBuffer_.retrieveAll();
                 break;
@@ -523,8 +535,17 @@ void Connection::onWorkerResult(WorkerResult&& result) {
         return;
     }
 
-    // End-to-end workerTimeout check: timeout wins when now >= deadline.
     const Clock::time_point now = host_->now();
+    // Drain Window / closeDeadline takes precedence over worker results and workerTimeout:
+    // EventLoop drains worker results before firing expired timers, and a Sub Loop may see
+    // a published global drain before processing its local onDrainRequested task.
+    if (isCloseOrDrainExpired(now)) {
+        result.quotaLease.release();
+        closeNow();
+        return;
+    }
+
+    // End-to-end workerTimeout check: timeout wins when now >= deadline.
     if (inFlightWorker_->workerDeadline.has_value() &&
         now >= *inFlightWorker_->workerDeadline) {
         result.quotaLease.release();
@@ -999,6 +1020,11 @@ void Connection::expireInFlightWorker() {
     }
 }
 
+bool Connection::isCloseOrDrainExpired(Clock::time_point now) const noexcept {
+    return (closeDeadline_.has_value() && now >= *closeDeadline_) ||
+           (host_->isDraining() && now >= host_->drainDeadline());
+}
+
 void Connection::onTimerExpired(Clock::time_point now) {
     if (closed_) {
         return;
@@ -1006,7 +1032,7 @@ void Connection::onTimerExpired(Clock::time_point now) {
     // Host has already popped this timer entry before dispatching onTimerExpired;
     // clear local cache so subsequent syncTimer() calls never falsely short-circuit.
     cachedTimerDeadline_.reset();
-    if (closeDeadline_ && now >= *closeDeadline_) {
+    if (isCloseOrDrainExpired(now)) {
         closeNow();
         return;
     }
@@ -1047,6 +1073,10 @@ void Connection::onTimerExpired(Clock::time_point now) {
 
 void Connection::onServerDrain(Clock::time_point drainDeadline) {
     if (closed_) {
+        return;
+    }
+    if (host_->now() >= drainDeadline || isCloseOrDrainExpired(host_->now())) {
+        closeNow();
         return;
     }
     if (state_ == State::kDrainingOutput || state_ == State::kClosing) {

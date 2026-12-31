@@ -480,11 +480,11 @@ TEST(ConnectionUnitTest, TimerExpiryClearsCacheSoReArmingSameDeadlineIsNotSkippe
         EXPECT_EQ(*h.host->activeTimer(), t0 + h.config.idleTimeout);
     }
 
-    // 2. Real header timeout whose tightened closeDeadline equals the expired headerDeadline.
+    // 2. Real header timeout whose anchored closeDeadline equals the expired headerDeadline.
     {
         PlainConnectionHarness h;
         h.config.headerTimeout = std::chrono::milliseconds(5000);
-        h.config.shutdownTimeout = std::chrono::milliseconds(5000);
+        h.config.shutdownTimeout = std::chrono::milliseconds(0);
         h.config.writeStallTimeout = std::chrono::milliseconds(0);
         h.init();
 
@@ -496,9 +496,8 @@ TEST(ConnectionUnitTest, TimerExpiryClearsCacheSoReArmingSameDeadlineIsNotSkippe
         EXPECT_EQ(*h.host->activeTimer(), headerDeadline);
         const std::size_t callsBeforeExpiry = h.host->setTimerCalls();
 
-        // Drain deadline matches headerDeadline exactly; block writes so 408 stays in kDrainingOutput
-        // and syncTimer() computes earliest == closeDeadline == headerDeadline.
-        h.host->beginDrain(headerDeadline);
+        // Zero shutdownTimeout anchors closeDeadline to headerDeadline; block writes so 408 stays
+        // in kDrainingOutput and syncTimer() computes earliest == closeDeadline == headerDeadline.
         h.host->setBlockWrites(true);
         h.host->setNow(headerDeadline);
         ASSERT_TRUE(h.host->popDueTimer());
@@ -1545,6 +1544,181 @@ TEST(ConnectionUnitTest, DrainWindowIdleInFlightAndCloseDeadlineTightening) {
         h.conn->handleEvent(kEventRead | kEventRdHup);
         EXPECT_TRUE(h.conn->isClosed());
         EXPECT_TRUE(h.host->wireClosed());
+    }
+}
+
+TEST(ConnectionUnitTest, WorkerResultRespectsDrainDeadlineBoundaryWithAndWithoutLocalDrain) {
+    auto sharedState = std::make_shared<SharedServerState>(1);
+
+    auto startWorkerRequest = [](PlainConnectionHarness& h,
+                                 ConnId id,
+                                 std::chrono::milliseconds workerTimeout) {
+        h.config.workerTimeout = workerTimeout;
+        h.config.shutdownTimeout = std::chrono::milliseconds(10000);
+        ASSERT_TRUE(h.router.addRoute(
+            HttpMethod::kGet,
+            "/work",
+            [](RequestContext& ctx) {
+                ctx.response.setStatus(HttpStatus::kOk);
+                ctx.response.setBody("work");
+            },
+            ExecMode::kWorkerPool));
+        h.init(id);
+        h.conn->start();
+        h.host->setWorkerSubmissionEnabled(true);
+        h.host->pushInbound("GET /work HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        h.conn->handleEvent(kEventRead);
+        ASSERT_EQ(h.host->submittedTasks().size(), 1U);
+    };
+
+    auto makeWorkerResult = [&](const PlainConnectionHarness& h,
+                                std::uint64_t seq,
+                                std::string body) {
+        WorkerResult res;
+        res.connId = h.conn->id();
+        res.requestSeq = seq;
+        res.response.setStatus(HttpStatus::kOk);
+        res.response.setBody(std::move(body));
+        res.quotaLease = acquireTestQuotaLease(sharedState);
+        return res;
+    };
+
+    auto runCompleteBeforeDrain = [&](ConnId id, bool callLocalDrain, std::string body) {
+        PlainConnectionHarness h;
+        startWorkerRequest(h, id, std::chrono::milliseconds(0));
+        const auto& task = h.host->submittedTasks().front();
+        const auto deadline = h.host->now() + std::chrono::milliseconds(500);
+
+        OffloadQuotaLease sentinel = acquireTestQuotaLease(sharedState);
+        WorkerResult res = makeWorkerResult(h, task.requestSeq, body);
+        ASSERT_EQ(sharedState->outstandingWorkerTasks.value.load(), 2U);
+
+        h.host->beginDrain(deadline);
+        if (callLocalDrain) {
+            h.conn->onServerDrain(deadline);
+        }
+        h.host->setNow(deadline - std::chrono::milliseconds(1));
+        h.conn->onWorkerResult(std::move(res));
+
+        EXPECT_EQ(sharedState->outstandingWorkerTasks.value.load(), 1U);
+        EXPECT_FALSE(task.cancelToken->load());
+        EXPECT_EQ(h.metrics.status2xx.load(), 1U);
+        EXPECT_EQ(h.metrics.workerTimeouts.load(), 0U);
+        const std::string resp = h.host->takeOutbound();
+        EXPECT_NE(resp.find("HTTP/1.1 200 OK\r\n"), std::string::npos);
+        EXPECT_NE(resp.find("connection: close\r\n"), std::string::npos);
+        EXPECT_NE(resp.find("\r\n\r\n" + body), std::string::npos);
+        EXPECT_TRUE(h.host->writeShutdown());
+        EXPECT_FALSE(h.conn->isClosed());
+        ASSERT_TRUE(h.host->activeTimer().has_value());
+        EXPECT_EQ(*h.host->activeTimer(), deadline);
+    };
+
+    auto runDiscardAtDrain = [&](ConnId id,
+                                 bool callLocalDrain,
+                                 std::chrono::milliseconds workerTimeout,
+                                 std::string body) {
+        PlainConnectionHarness h;
+        startWorkerRequest(h, id, workerTimeout);
+        const auto& task = h.host->submittedTasks().front();
+        const auto deadline = h.host->now() + std::chrono::milliseconds(500);
+
+        OffloadQuotaLease sentinel = acquireTestQuotaLease(sharedState);
+        WorkerResult res = makeWorkerResult(h, task.requestSeq, std::move(body));
+        ASSERT_EQ(sharedState->outstandingWorkerTasks.value.load(), 2U);
+
+        h.host->beginDrain(deadline);
+        if (callLocalDrain) {
+            h.conn->onServerDrain(deadline);
+        }
+        h.host->setNow(deadline);
+        // Intentionally do NOT fire onTimerExpired: mirrors EventLoop consuming
+        // pendingWorkerResults_ before processExpiredTimers().
+        h.conn->onWorkerResult(std::move(res));
+
+        EXPECT_EQ(sharedState->outstandingWorkerTasks.value.load(), 1U);
+        EXPECT_TRUE(h.host->outboundView().empty());
+        EXPECT_TRUE(h.conn->isClosed());
+        EXPECT_TRUE(h.host->wireClosed());
+        EXPECT_EQ(h.host->closeRequestCalls(), 1U);
+        EXPECT_TRUE(task.cancelToken->load());
+        EXPECT_EQ(h.metrics.status2xx.load(), 0U);
+        EXPECT_EQ(h.metrics.status5xx.load(), 0U);
+        EXPECT_EQ(h.metrics.workerTimeouts.load(), 0U);
+    };
+
+    // 1 & 2. Local onServerDrain received: complete before deadline; discard & close at deadline.
+    runCompleteBeforeDrain(20, true, "before-deadline");
+    EXPECT_EQ(sharedState->outstandingWorkerTasks.value.load(), 0U);
+    runDiscardAtDrain(21, true, std::chrono::milliseconds(0), "at-deadline");
+    EXPECT_EQ(sharedState->outstandingWorkerTasks.value.load(), 0U);
+
+    // 3 & 4. Global drain published before Sub Loop runs onDrainRequested/onServerDrain.
+    runCompleteBeforeDrain(22, false, "global-before-deadline");
+    EXPECT_EQ(sharedState->outstandingWorkerTasks.value.load(), 0U);
+    runDiscardAtDrain(23, false, std::chrono::milliseconds(0), "global-at-deadline");
+    EXPECT_EQ(sharedState->outstandingWorkerTasks.value.load(), 0U);
+
+    // 5. Simultaneous workerDeadline and drainDeadline expiry: drainDeadline wins (no 503).
+    runDiscardAtDrain(24, false, std::chrono::milliseconds(500), "both-expired");
+    EXPECT_EQ(sharedState->outstandingWorkerTasks.value.load(), 0U);
+
+    // 6. Sibling Drain Window expiry paths (onServerDrain / onTimerExpired / processAppInput):
+    //    when now >= drainDeadline, close immediately without emitting 503 or 408.
+    {
+        // 6a. onServerDrain called at/after drainDeadline with a partial request buffered.
+        PlainConnectionHarness h;
+        h.init(25);
+        h.conn->start();
+        h.host->pushInbound("GET /partial HTTP/1.1\r\nHost: localhost\r\n");
+        h.conn->handleEvent(kEventRead);
+        ASSERT_FALSE(h.conn->isClosed());
+
+        const auto deadline = h.host->now();
+        h.host->beginDrain(deadline);
+        h.conn->onServerDrain(deadline);
+        EXPECT_TRUE(h.conn->isClosed());
+        EXPECT_TRUE(h.host->wireClosed());
+        EXPECT_TRUE(h.host->outboundView().empty());
+        EXPECT_EQ(h.metrics.status5xx.load(), 0U);
+    }
+    {
+        // 6b. onTimerExpired fires at global drainDeadline before local onServerDrain.
+        PlainConnectionHarness h;
+        h.config.headerTimeout = std::chrono::milliseconds(500);
+        h.init(26);
+        h.conn->start();
+        const auto deadline = h.host->now() + h.config.headerTimeout;
+        h.host->pushInbound("GET /partial HTTP/1.1\r\n");
+        h.conn->handleEvent(kEventRead);
+        ASSERT_FALSE(h.conn->isClosed());
+
+        h.host->beginDrain(deadline);
+        h.host->setNow(deadline);
+        fireDueTimer(*h.host, *h.conn);
+        EXPECT_TRUE(h.conn->isClosed());
+        EXPECT_TRUE(h.host->wireClosed());
+        EXPECT_TRUE(h.host->outboundView().empty());
+        EXPECT_EQ(h.metrics.headerTimeouts.load(), 0U);
+        EXPECT_EQ(h.metrics.status4xx.load(), 0U);
+    }
+    {
+        // 6c. processAppInput sees global drain already at drainDeadline before local onServerDrain.
+        PlainConnectionHarness h;
+        h.init(27);
+        h.conn->start();
+        h.host->pushInbound("GET /partial HTTP/1.1\r\n");
+        h.conn->handleEvent(kEventRead);
+        ASSERT_FALSE(h.conn->isClosed());
+
+        const auto deadline = h.host->now();
+        h.host->beginDrain(deadline);
+        h.host->pushInbound("Host: localhost\r\n\r\n");
+        h.conn->handleEvent(kEventRead);
+        EXPECT_TRUE(h.conn->isClosed());
+        EXPECT_TRUE(h.host->wireClosed());
+        EXPECT_TRUE(h.host->outboundView().empty());
+        EXPECT_EQ(h.metrics.status5xx.load(), 0U);
     }
 }
 

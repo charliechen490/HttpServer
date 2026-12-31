@@ -118,6 +118,7 @@ private:
     bool hasLocalInboundToAdvance() const noexcept;
     void cancelAndClearInFlightWorker() noexcept;
     void expireInFlightWorker();
+    bool isCloseOrDrainExpired(Clock::time_point now) const noexcept;
 
     bool needsMoreInputToProgress() const noexcept;
     void clearRequestDeadlines() noexcept;
