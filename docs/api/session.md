@@ -220,6 +220,8 @@ public:
 
 纯行为的 Session 存储抽象接口，不暴露内部锁或容器实现细节。`put()` 必须保证只插不覆（`try_emplace` 语义）；`removeIfSameAndExpired()` 执行指针身份与过期双校验以防御并发 ABA。
 
+`SessionStorage::activeSessions()` 统计存储条目，包含尚未移除的过期条目。进行中的结构变更全部完成后，计数与实际条目数一致。
+
 相关概念：[64 分片线程安全 Session 与严格 Cookie](../learn/05-session-and-observability.md#sharded-session-and-cookie)。
 
 ---
@@ -323,7 +325,9 @@ public:
 
 线程安全 Session 管理器，不可拷贝。
 
-构造时，`SessionManager` 用存储的现有条目数初始化配额计数，默认空存储的初始计数为 `0`。在存储的接管期间，条目的所有增删（包括 `put()`、`erase()`、惰性淘汰和分片清扫）都须经由接管它的 `SessionManager` 实例，以保持配额计数准确。
+传入已有存储前，调用方须等待进行中的结构变更完成。构造时，`SessionManager` 用存储的现有条目数初始化配额计数，默认空存储的初始计数为 `0`。接管期间，所有条目增删（包括 `put()`、`erase()`、惰性淘汰和分片清扫）都须经由该 `SessionManager` 实例，以保持配额计数准确。
+
+`SessionManager::activeSessions()` 返回已占用的配额槽位数，包含尚未写入存储的预占槽位。
 
 - **`generateSessionId()`**：使用 OpenSSL 3 `RAND_priv_bytes(32)` 生成 64 字符小写十六进制 ID，熵源失败返回 `std::nullopt`。
 - **`createSession()`**：原子 CAS 预占 `maxSessions` 槽位（满时对目标分片执行一次清理重试）；失败时自动回滚预占并返回空指针。

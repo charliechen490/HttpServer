@@ -543,7 +543,7 @@ TEST(SessionManagerTest, PrepopulatedStorageCountsTowardQuotaAndDestroyFreesSlot
     EXPECT_EQ(manager.activeSessions(), cfg.maxSessions);
 }
 
-TEST(SessionManagerTest, MaxSessionsCapSweepsTargetShardAndRollsBackOnPutFailure) {
+TEST(SessionManagerTest, MaxSessionsCapRollsBackOnPutFailureAndSweepsWithinLimit) {
     auto clock = std::make_shared<FakeClock>();
     auto inner = std::make_shared<httpserver::MemorySessionStorage>();
     auto counting = std::make_shared<CountingFailingPutStorage>(inner);
@@ -551,48 +551,49 @@ TEST(SessionManagerTest, MaxSessionsCapSweepsTargetShardAndRollsBackOnPutFailure
     httpserver::SessionConfig cfg;
     cfg.ttl = std::chrono::seconds{10};
     cfg.maxLifetime = std::chrono::seconds{30};
-    cfg.maxSessions = 2;
+    cfg.maxSessions = 3;
     cfg.maxEvictPerShard = 1;
     cfg.clock = [clock]() { return clock->operator()(); };
-    httpserver::SessionManager manager(cfg, counting);
 
-    auto s1 = manager.createSession();
-    auto s2 = manager.createSession();
-    ASSERT_NE(s1, nullptr);
-    ASSERT_NE(s2, nullptr);
-    EXPECT_EQ(manager.activeSessions(), 2U);
-
-    // Cap reached while all live -> refused.
-    EXPECT_EQ(manager.createSession(), nullptr);
-    EXPECT_EQ(manager.activeSessions(), 2U);
-
-    // Put failure rolls back reserved slot cleanly.
-    ASSERT_TRUE(manager.destroySession(s2));
-    EXPECT_EQ(manager.activeSessions(), 1U);
-    counting->failNextPut.store(true);
-    EXPECT_EQ(manager.createSession(), nullptr);
-    EXPECT_EQ(manager.activeSessions(), 1U);
-
-    // Sweep shard honors maxEvict bound.
-    const std::size_t shard = inner->shardIndexFor(s1->id());
-    clock->advance(std::chrono::seconds{11});
-    // Put another expired session in the exact same shard.
-    auto sameShardId = kValidIdA;
-    for (std::size_t i = 0; i < 1024; ++i) {
-        auto candidate = httpserver::SessionManager::generateSessionId();
+    // Preload two sessions in the same shard to exercise the sweep limit.
+    const auto expiresAt = clock->current + cfg.ttl;
+    ASSERT_TRUE(inner->put(
+        std::make_shared<httpserver::Session>(kValidIdA, clock->current, expiresAt)));
+    const std::size_t shard = inner->shardIndexFor(kValidIdA);
+    std::string sameShardId;
+    for (int attempt = 0; attempt < 2048 && sameShardId.empty(); ++attempt) {
+        const auto candidate = httpserver::SessionManager::generateSessionId();
         ASSERT_TRUE(candidate.has_value());
         if (inner->shardIndexFor(*candidate) == shard) {
             sameShardId = *candidate;
-            break;
         }
     }
-    auto sExtra = std::make_shared<httpserver::Session>(
-        sameShardId, clock->current - std::chrono::seconds{20}, clock->current - std::chrono::seconds{1});
-    ASSERT_TRUE(inner->put(sExtra));
-    EXPECT_EQ(inner->sweepShard(shard, clock->current, 1), 1U);
-    EXPECT_EQ(inner->sweepShard(shard, clock->current, 10), 1U);
-    // Sync manager count for the directly inserted/swept session wasn't tracked by manager,
-    // so verify activeSessions on inner storage is exact 0.
+    ASSERT_FALSE(sameShardId.empty());
+    ASSERT_TRUE(inner->put(
+        std::make_shared<httpserver::Session>(sameShardId, clock->current, expiresAt)));
+
+    httpserver::SessionManager manager(cfg, counting);
+    auto session = manager.createSession();
+    ASSERT_NE(session, nullptr);
+    EXPECT_EQ(manager.activeSessions(), 3U);
+
+    // Cap reached while all live -> refused.
+    EXPECT_EQ(manager.createSession(), nullptr);
+    EXPECT_EQ(manager.activeSessions(), 3U);
+
+    // Put failure rolls back reserved slot cleanly.
+    ASSERT_TRUE(manager.destroySession(session));
+    EXPECT_EQ(manager.activeSessions(), 2U);
+    counting->failNextPut.store(true);
+    EXPECT_EQ(manager.createSession(), nullptr);
+    EXPECT_EQ(manager.activeSessions(), 2U);
+
+    // Sweep shard honors maxEvict bound.
+    clock->advance(std::chrono::seconds{11});
+    EXPECT_EQ(manager.sweepShard(shard, clock->current, 1), 1U);
+    EXPECT_EQ(manager.activeSessions(), 1U);
+    EXPECT_EQ(manager.sweepShard(shard, clock->current, 10), 1U);
+    EXPECT_EQ(manager.activeSessions(), 0U);
     EXPECT_EQ(inner->activeSessions(), 0U);
 }
 

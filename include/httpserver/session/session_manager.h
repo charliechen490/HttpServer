@@ -44,9 +44,9 @@ public:
     // Returns std::nullopt if the CSPRNG fails (never falls back to non-CSPRNG).
     static std::optional<std::string> generateSessionId();
 
-    // Initializes the quota count from existing storage entries. While managed,
-    // all storage inserts, erases, and evictions must go through this instance
-    // to keep the quota count accurate.
+    // Finish all external storage mutations before construction so the initial quota
+    // count reflects existing entries. While managed, all storage inserts, erases,
+    // and evictions must go through this instance to keep the quota count accurate.
     explicit SessionManager(SessionConfig config = {},
                             std::shared_ptr<SessionStorage> storage = nullptr);
 
@@ -89,6 +89,7 @@ public:
     // Advances the round-robin shard cursor and sweeps `count` shards honoring maxEvictPerShard.
     std::size_t sweepNextShards(Clock::time_point now, std::size_t count);
 
+    // Counts occupied quota slots, including in-flight reservations before insertion.
     std::size_t activeSessions() const noexcept;
     std::size_t shardCount() const noexcept { return storage_->shardCount(); }
 

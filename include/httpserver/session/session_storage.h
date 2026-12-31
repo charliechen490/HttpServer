@@ -47,6 +47,9 @@ public:
 
     virtual std::size_t shardIndexFor(const std::string& id) const noexcept = 0;
     virtual std::size_t shardCount() const noexcept = 0;
+
+    // Counts stored entries, including expired entries awaiting removal.
+    // The count is exact once in-flight storage mutations have completed.
     virtual std::size_t activeSessions() const noexcept = 0;
 };
 
