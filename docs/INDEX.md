@@ -16,7 +16,7 @@
 
 | 模块 | 职责 | 公开头 / 源码 | 测试入口 |
 | --- | --- | --- | --- |
-| `net` | 多 Sub Loop Reactor、`EpollPoller`、`Buffer`、`Connection`、`WorkerPool`、`SignalBridge`、`Server` | `include/httpserver/net/`、`src/net/` | `tests/unit/buffer_test.cpp`、`worker_pool_test.cpp`、`signal_bridge_test.cpp`、`tests/integration/*reactor*`、`*worker_pool*`、`*graceful_shutdown*` |
+| `net` | 多 Sub Loop Reactor、`EpollPoller`、`Buffer`、`Connection`、`ConnectionHost`、`WorkerPool`、`SignalBridge`、`Server` | `include/httpserver/net/`、`src/net/` | `tests/unit/buffer_test.cpp`、`connection_test.cpp`、`worker_pool_test.cpp`、`signal_bridge_test.cpp`、`tests/integration/*reactor*`、`*worker_pool*`、`*graceful_shutdown*` |
 | `transport` | 无 socket `Transport` 策略、`PlainTransport`、OpenSSL 3 `TlsContext` / Memory BIO `TlsTransport` | `include/httpserver/transport/`、`src/transport/` | `tests/unit/plain_transport_test.cpp`、`tls_transport_test.cpp`、`tests/integration/https_tls_test.cpp`、`tests/tls_test_helpers.h` |
 | `http` | `HeaderMap`、`HttpRequest`/`HttpResponse`、增量 `HttpParser`、`url_codec`、`RequestContext`、`StaticFileHandler` | `include/httpserver/http/`、`src/http/` | `tests/unit/http_*`、`static_file_handler_test.cpp`、`tests/integration/static_file_integration_test.cpp` |
 | `router` | 运行期冻结 Segment Trie 路由树与 `405`/`HEAD`/`OPTIONS *` 分发 | `include/httpserver/router/`、`src/router/` | `tests/unit/router_test.cpp`、`tests/integration/router_middleware_cors_test.cpp` |

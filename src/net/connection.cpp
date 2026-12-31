@@ -4,11 +4,9 @@
 #include "httpserver/http/request_context.h"
 #include "metrics/loop_metrics.h"
 #include "net/epoll_poller.h"
-#include "net/event_loop.h"
-#include "net/socket_ops.h"
 
 #include <algorithm>
-#include <cerrno>
+#include <utility>
 
 namespace httpserver::detail {
 namespace {
@@ -22,26 +20,22 @@ void tightenDeadline(std::optional<Connection::Clock::time_point>& target,
 
 } // namespace
 
-Connection::Connection(EventLoop& loop,
-                       ConnId id,
-                       UniqueFd fd,
+Connection::Connection(ConnId id,
+                       std::unique_ptr<ConnectionHost> host,
                        std::unique_ptr<Transport> transport,
                        std::uint32_t initialEvents,
                        const ServerConfig& config,
                        const Router& router,
                        const MiddlewareChain& middlewareChain,
-                       LoopMetrics& loopMetrics,
-                       WorkerPool* workerPool)
-    : loop_(loop),
-      id_(id),
-      fd_(std::move(fd)),
+                       LoopMetrics& loopMetrics)
+    : id_(id),
+      host_(std::move(host)),
       transport_(std::move(transport)),
       epollEvents_(initialEvents),
       parser_(config.parserLimits),
       router_(router),
       middlewareChain_(middlewareChain),
       loopMetrics_(loopMetrics),
-      workerPool_(workerPool),
       perRoundReadBudget_(config.perRoundReadBudget),
       perRoundWriteBudget_(config.perRoundWriteBudget),
       roundWriteBudgetRemaining_(config.perRoundWriteBudget),
@@ -61,7 +55,7 @@ void Connection::start() {
     if (closed_) {
         return;
     }
-    const Clock::time_point now = Clock::now();
+    const Clock::time_point now = host_->now();
     if (!transport_->isHandshakeComplete()) {
         if (handshakeTimeout_.count() > 0) {
             handshakeDeadline_ = now + handshakeTimeout_;
@@ -107,7 +101,7 @@ void Connection::handleEvent(std::uint32_t events) {
     }
 
     if ((events & kEventHup) != 0) {
-        if (socket_ops::getSocketError(fd_.get()) != 0 || state_ != State::kClosing) {
+        if (host_->getSocketError() != 0 || state_ != State::kClosing) {
             closeNow();
             return;
         }
@@ -195,7 +189,7 @@ void Connection::advanceLocalInbound() {
     if (!closed_ && state_ == State::kOpen) {
         updateReadBackpressure();
         if (!closed_) {
-            updateProtocolTimers(Clock::now());
+            updateProtocolTimers(host_->now());
         }
     }
 }
@@ -204,14 +198,11 @@ void Connection::handleRead() {
     std::size_t remainingBudget = perRoundReadBudget_;
     while (!closed_ && (state_ == State::kOpen || state_ == State::kDrainingOutput) &&
            remainingBudget > 0) {
-        const ReadFdResult res = wireInputBuffer_.readFd(fd_.get(), remainingBudget);
-        if (res.budgetZero) {
+        const WireReadResult res = host_->readWire(wireInputBuffer_, remainingBudget);
+        if (res.budgetZero || res.wouldBlock) {
             break;
         }
         if (res.err != 0) {
-            if (res.err == EAGAIN || res.err == EWOULDBLOCK) {
-                break;
-            }
             closeNow();
             return;
         }
@@ -237,8 +228,11 @@ void Connection::handleRead() {
             onPeerClose(true);
             return;
         }
+        if (res.bytesRead == 0) {
+            break;
+        }
 
-        remainingBudget -= res.bytesRead;
+        remainingBudget -= std::min(res.bytesRead, remainingBudget);
         loopMetrics_.totalBytesIn.add(static_cast<std::uint64_t>(res.bytesRead));
         idleDeadline_.reset();
 
@@ -289,7 +283,7 @@ void Connection::handleRead() {
     if (!closed_ && state_ == State::kOpen) {
         updateReadBackpressure();
         if (!closed_) {
-            updateProtocolTimers(Clock::now());
+            updateProtocolTimers(host_->now());
         }
     }
 }
@@ -298,13 +292,14 @@ bool Connection::finalizeAndSendResponse(HttpResponse& response,
                                          HttpMethod requestMethod,
                                          bool requestKeepAlive,
                                          bool peerClosed) {
-    if (peerClosed || loop_.isDraining()) {
+    const bool draining = host_->isDraining();
+    if (peerClosed || draining) {
         response.setCloseConnection(true);
     }
 
     const HttpStatus respStatus = response.status();
     const bool shouldClose =
-        peerClosed || !requestKeepAlive || response.closeConnection() || loop_.isDraining();
+        peerClosed || !requestKeepAlive || response.closeConnection() || draining;
 
     Buffer serialized;
     response.serializeTo(serialized, requestMethod, !shouldClose);
@@ -331,7 +326,7 @@ void Connection::processAppInput(bool peerClosed) {
     std::size_t bytesConsumed = 0;
 
     while (!closed_ && state_ == State::kOpen && !inFlightWorker_.has_value()) {
-        if (loop_.isDraining()) {
+        if (host_->isDraining()) {
             if (!peerClosed && (requestInProgress_ || parser_.hasParsedRequestLine())) {
                 sendErrorAndClose(HttpStatus::kServiceUnavailable);
                 return;
@@ -355,7 +350,7 @@ void Connection::processAppInput(bool peerClosed) {
             }
             requestInProgress_ =
                 parser_.hasParsedRequestLine() || !appInputBuffer_.empty();
-            if (loop_.isDraining()) {
+            if (host_->isDraining()) {
                 if (requestInProgress_) {
                     sendErrorAndClose(HttpStatus::kServiceUnavailable);
                     return;
@@ -402,7 +397,7 @@ void Connection::processAppInput(bool peerClosed) {
         lastParseStatus_ = ParseStatus::kNeedMoreData;
 
         // Re-check shared draining state before dispatching any newly parsed request.
-        if (loop_.isDraining()) {
+        if (host_->isDraining()) {
             if (peerClosed) {
                 appInputBuffer_.retrieveAll();
                 break;
@@ -414,11 +409,6 @@ void Connection::processAppInput(bool peerClosed) {
         RouteMatch match = router_.match(reqMethod, req.rawPath());
         if (match.kind == MatchKind::kMatched && match.endpoint != nullptr &&
             match.endpoint->execMode == ExecMode::kWorkerPool) {
-            if (workerPool_ == nullptr) {
-                sendErrorAndClose(HttpStatus::kServiceUnavailable, reqMethod);
-                return;
-            }
-
             const std::uint64_t requestSeq = ++nextWorkerRequestSeq_;
             auto cancelToken = std::make_shared<std::atomic<bool>>(false);
 
@@ -427,7 +417,6 @@ void Connection::processAppInput(bool peerClosed) {
             ctx.bindCancellationToken(cancelToken);
 
             WorkerTask task;
-            task.originLoop = &loop_;
             task.connId = id_;
             task.requestSeq = requestSeq;
             task.middlewareChain = &middlewareChain_;
@@ -435,12 +424,12 @@ void Connection::processAppInput(bool peerClosed) {
             task.ctx = std::move(ctx);
             task.cancelToken = cancelToken;
 
-            if (!workerPool_->trySubmit(std::move(task))) {
+            if (!host_->submitWorkerTask(std::move(task))) {
                 sendErrorAndClose(HttpStatus::kServiceUnavailable, reqMethod);
                 return;
             }
 
-            const Clock::time_point now = Clock::now();
+            const Clock::time_point now = host_->now();
             InFlightWorkerRequest inFlight;
             inFlight.requestSeq = requestSeq;
             inFlight.serializeCtx.requestMethod = reqMethod;
@@ -528,7 +517,7 @@ void Connection::onWorkerResult(WorkerResult&& result) {
     }
 
     // End-to-end workerTimeout check: timeout wins when now >= deadline.
-    const Clock::time_point now = Clock::now();
+    const Clock::time_point now = host_->now();
     if (inFlightWorker_->workerDeadline.has_value() &&
         now >= *inFlightWorker_->workerDeadline) {
         result.quotaLease.release();
@@ -567,26 +556,22 @@ void Connection::onWorkerResult(WorkerResult&& result) {
         scheduleInboundContinuation();
     }
     if (!closed_) {
-        updateProtocolTimers(Clock::now());
+        updateProtocolTimers(host_->now());
     }
 }
 
 void Connection::handleClosingDiscard() {
-    // Plaintext discards directly from the socket until TCP EOF.
+    // Plaintext discards directly from the byte channel until TCP EOF.
     // TLS first feeds rbio and loops SSL_read_ex() discard until peer close_notify,
-    // then continues bounded raw recvDiscard() until real TCP EOF.
+    // then continues bounded raw discardWire() until real TCP EOF.
     std::size_t remaining = perRoundReadBudget_;
-    char discardBuf[8192];
     while (!closed_ && remaining > 0) {
         if (transport_->isEncrypted() && !transport_->peerCloseReceived()) {
-            const ReadFdResult res = wireInputBuffer_.readFd(fd_.get(), remaining);
-            if (res.budgetZero) {
+            const WireReadResult res = host_->readWire(wireInputBuffer_, remaining);
+            if (res.budgetZero || res.wouldBlock) {
                 break;
             }
             if (res.err != 0) {
-                if (res.err == EAGAIN || res.err == EWOULDBLOCK) {
-                    break;
-                }
                 closeNow();
                 return;
             }
@@ -597,7 +582,10 @@ void Connection::handleClosingDiscard() {
                 closeNow();
                 return;
             }
-            remaining -= res.bytesRead;
+            if (res.bytesRead == 0) {
+                break;
+            }
+            remaining -= std::min(res.bytesRead, remaining);
             loopMetrics_.totalBytesIn.add(static_cast<std::uint64_t>(res.bytesRead));
             if (transport_->discardWireInput(wireInputBuffer_) == TransportStatus::kError) {
                 closeNow();
@@ -606,24 +594,25 @@ void Connection::handleClosingDiscard() {
             continue;
         }
 
-        const std::size_t toRead = std::min(remaining, sizeof(discardBuf));
-        int err = 0;
-        const ssize_t n = socket_ops::recvDiscard(fd_.get(), discardBuf, toRead, err);
-        if (n == 0) {
+        const WireDiscardResult res = host_->discardWire(remaining);
+        if (res.wouldBlock) {
+            break;
+        }
+        if (res.err != 0) {
+            closeNow();
+            return;
+        }
+        if (res.eof) {
             peerTcpEof_ = true;
             peerHalfClosed_ = true;
             closeNow();
             return;
         }
-        if (n < 0) {
-            if (err == EAGAIN || err == EWOULDBLOCK) {
-                break;
-            }
-            closeNow();
-            return;
+        if (res.bytesDiscarded == 0) {
+            break;
         }
-        remaining -= static_cast<std::size_t>(n);
-        loopMetrics_.totalBytesIn.add(static_cast<std::uint64_t>(n));
+        remaining -= std::min(res.bytesDiscarded, remaining);
+        loopMetrics_.totalBytesIn.add(static_cast<std::uint64_t>(res.bytesDiscarded));
     }
 }
 
@@ -734,13 +723,13 @@ void Connection::driveOutbound(bool allowFastPath, bool waitForWireRead) {
             }
             return;
         }
-        updateProtocolTimers(Clock::now());
+        updateProtocolTimers(host_->now());
         return;
     }
 
     idleDeadline_.reset();
     if (!writeStallDeadline_ && writeStallTimeout_.count() > 0) {
-        writeStallDeadline_ = Clock::now() + writeStallTimeout_;
+        writeStallDeadline_ = host_->now() + writeStallTimeout_;
     }
 
     if (!wireOutputBuffer_.empty()) {
@@ -765,17 +754,16 @@ std::size_t Connection::flushWireOutput(std::size_t budget) {
     while (!closed_ && remaining > 0 && !wireOutputBuffer_.empty()) {
         const std::string_view view = wireOutputBuffer_.readableView();
         const std::size_t toSend = std::min(view.size(), remaining);
-        int err = 0;
-        const ssize_t n = socket_ops::sendNoSignal(fd_.get(), view.data(), toSend, err);
-        if (n > 0) {
-            const std::size_t sent = static_cast<std::size_t>(n);
+        const WireWriteResult res = host_->writeWire(view.substr(0, toSend));
+        if (res.bytesWritten > 0) {
+            const std::size_t sent = std::min(res.bytesWritten, toSend);
             wireOutputBuffer_.retrieve(sent);
             remaining -= sent;
             totalSent += sent;
             loopMetrics_.totalBytesOut.add(static_cast<std::uint64_t>(sent));
             continue;
         }
-        if (n < 0 && (err == EAGAIN || err == EWOULDBLOCK)) {
+        if (res.wouldBlock) {
             break;
         }
         closeNow();
@@ -791,8 +779,8 @@ std::size_t Connection::flushWireOutput(std::size_t budget) {
     if (totalOutboundPending() == 0) {
         writeStallDeadline_.reset();
     } else if (totalSent > 0 && writeStallTimeout_.count() > 0) {
-        // Slide writeStallTimeout only when socket send() actually wrote > 0 bytes.
-        writeStallDeadline_ = Clock::now() + writeStallTimeout_;
+        // Slide writeStallTimeout only when wire write actually wrote > 0 bytes.
+        writeStallDeadline_ = host_->now() + writeStallTimeout_;
     }
 
     return totalSent;
@@ -804,7 +792,7 @@ void Connection::onPeerClose(bool isTcpEof) {
         peerTcpEof_ = true;
     }
     clearRequestDeadlines();
-    anchorCloseDeadline(Clock::now());
+    anchorCloseDeadline(host_->now());
     updateEpollEvents(epollEvents_ & ~(kEventRead | kEventRdHup));
     if (closed_) {
         return;
@@ -869,8 +857,8 @@ void Connection::sendErrorAndClose(HttpStatus status, HttpMethod requestMethod) 
 
 void Connection::anchorCloseDeadline(Clock::time_point now) noexcept {
     Clock::time_point deadline = now + shutdownTimeout_;
-    if (loop_.isDraining()) {
-        deadline = std::min(deadline, loop_.drainDeadline());
+    if (host_->isDraining()) {
+        deadline = std::min(deadline, host_->drainDeadline());
     }
     tightenDeadline(closeDeadline_, deadline);
 }
@@ -886,7 +874,7 @@ void Connection::beginGracefulClose() {
 
     state_ = State::kDrainingOutput;
     clearRequestDeadlines();
-    anchorCloseDeadline(Clock::now());
+    anchorCloseDeadline(host_->now());
 
     const bool wasEmpty = (totalOutboundPending() == 0);
     const TransportStatus shutStatus = transport_->initiateShutdown(wireOutputBuffer_);
@@ -912,7 +900,7 @@ void Connection::enterClosingAfterOutputDrained() {
         return;
     }
 
-    socket_ops::shutdownWrite(fd_.get());
+    host_->shutdownWrite();
     appInputBuffer_.retrieveAll();
     if (!transport_->isEncrypted()) {
         wireInputBuffer_.retrieveAll();
@@ -948,7 +936,7 @@ void Connection::enterClosingAfterOutputDrained() {
 void Connection::scheduleContinuation() {
     if (!closed_ && !continuationScheduled_) {
         continuationScheduled_ = true;
-        loop_.scheduleContinuation(id_);
+        host_->scheduleContinuation();
     }
 }
 
@@ -989,6 +977,9 @@ void Connection::onTimerExpired(Clock::time_point now) {
     if (closed_) {
         return;
     }
+    // Host has already popped this timer entry before dispatching onTimerExpired;
+    // clear local cache so subsequent syncTimer() calls never falsely short-circuit.
+    cachedTimerDeadline_.reset();
     if (closeDeadline_ && now >= *closeDeadline_) {
         closeNow();
         return;
@@ -1060,7 +1051,7 @@ void Connection::closeNow() {
     if (closed_) {
         return;
     }
-    loop_.closeConnection(id_);
+    host_->requestClose();
 }
 
 bool Connection::needsMoreInputToProgress() const noexcept {
@@ -1153,14 +1144,17 @@ void Connection::syncTimer() {
     }
     consider(closeDeadline_);
 
+    if (earliest == cachedTimerDeadline_) {
+        return;
+    }
     if (!earliest) {
-        loop_.cancelConnectionTimer(*this);
+        cachedTimerDeadline_.reset();
+        host_->cancelTimer();
         return;
     }
-    if (hasTimer_ && timerIter_->first == *earliest) {
-        return;
-    }
-    loop_.updateConnectionTimer(*this, *earliest);
+    cachedTimerDeadline_.reset();
+    host_->setTimer(*earliest);
+    cachedTimerDeadline_ = *earliest;
 }
 
 void Connection::enableWriting() {
@@ -1175,7 +1169,7 @@ void Connection::updateEpollEvents(std::uint32_t newEvents) {
     if (closed_ || newEvents == epollEvents_) {
         return;
     }
-    if (loop_.modifyPoller(fd_.get(), id_, newEvents)) {
+    if (host_->updateInterest(newEvents)) {
         epollEvents_ = newEvents;
     } else {
         closeNow();

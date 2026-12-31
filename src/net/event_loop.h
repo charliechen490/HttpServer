@@ -17,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -73,14 +74,25 @@ public:
         return draining_ ? drainDeadline_ : sharedState_->drainDeadline();
     }
 
-    // Loop-thread-only helpers invoked by Connection.
+private:
+    using TimerMap = std::multimap<Clock::time_point, ConnId>;
+    using TimerIter = TimerMap::iterator;
+
+    struct ConnectionSlot {
+        std::shared_ptr<Connection> connection;
+        int fd = -1;
+        std::optional<TimerIter> timerIter;
+    };
+
+    class EventLoopConnectionHost;
+
+    // Loop-thread-only helpers invoked exclusively via EventLoopConnectionHost.
     bool modifyPoller(int fd, ConnId id, std::uint32_t events) noexcept;
     void scheduleContinuation(ConnId id);
-    void updateConnectionTimer(Connection& conn, Clock::time_point deadline);
-    void cancelConnectionTimer(Connection& conn) noexcept;
+    void updateConnectionTimer(ConnId id, Clock::time_point deadline);
+    void cancelConnectionTimer(ConnId id) noexcept;
     void closeConnection(ConnId id);
 
-private:
     void handleAccept();
     void handleWakeup();
     void adoptConnection(PendingConnection pending);
@@ -112,8 +124,8 @@ private:
     ConnId nextConnId_ = kFirstConnId;
     std::size_t nextSubLoopIndex_ = 0;
 
-    std::unordered_map<ConnId, std::shared_ptr<Connection>> connections_;
-    Connection::TimerMap timers_;
+    std::unordered_map<ConnId, ConnectionSlot> connections_;
+    TimerMap timers_;
     std::vector<ConnId> deferredContinuations_;
 
     // Guarded strictly by pendingMutex_ for wakeup submission and teardown.

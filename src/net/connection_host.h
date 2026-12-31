@@ -1,0 +1,66 @@
+#pragma once
+
+#include "httpserver/net/buffer.h"
+#include "net/worker_pool.h"
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <string_view>
+
+namespace httpserver::detail {
+
+struct WireReadResult {
+    std::size_t bytesRead = 0;
+    bool eof = false;
+    bool budgetZero = false;
+    bool wouldBlock = false;
+    int err = 0;
+};
+
+struct WireWriteResult {
+    std::size_t bytesWritten = 0;
+    bool wouldBlock = false;
+    int err = 0;
+};
+
+struct WireDiscardResult {
+    std::size_t bytesDiscarded = 0;
+    bool eof = false;
+    bool wouldBlock = false;
+    int err = 0;
+};
+
+// Internal thin-virtual seam below Connection. Each Connection exclusively owns
+// one ConnectionHost instance implicitly bound to its owning loop and ConnId.
+class ConnectionHost {
+public:
+    using Clock = std::chrono::steady_clock;
+
+    virtual ~ConnectionHost() = default;
+
+    // Byte channel operations.
+    virtual WireReadResult readWire(Buffer& dst, std::size_t maxBytes) = 0;
+    virtual WireWriteResult writeWire(std::string_view data) = 0;
+    virtual WireDiscardResult discardWire(std::size_t maxBytes) noexcept = 0;
+    virtual void shutdownWrite() noexcept = 0;
+    virtual int getSocketError() noexcept = 0;
+    virtual void closeChannel() noexcept = 0;
+
+    // EventLoop control plane.
+    virtual bool updateInterest(std::uint32_t events) noexcept = 0;
+    virtual void setTimer(Clock::time_point deadline) = 0;
+    virtual void cancelTimer() noexcept = 0;
+    virtual void scheduleContinuation() = 0;
+    virtual void requestClose() = 0;
+
+    // Runtime drain state and monotonic clock.
+    virtual bool isDraining() const noexcept = 0;
+    virtual Clock::time_point drainDeadline() const noexcept = 0;
+    virtual Clock::time_point now() const noexcept = 0;
+
+    // Async offload submission (production adapter fills task.originLoop).
+    virtual bool submitWorkerTask(WorkerTask&& task) noexcept = 0;
+};
+
+} // namespace httpserver::detail

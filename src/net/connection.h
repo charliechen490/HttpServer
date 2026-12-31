@@ -6,21 +6,19 @@
 #include "httpserver/net/types.h"
 #include "httpserver/router/router.h"
 #include "httpserver/transport/transport.h"
-#include "net/unique_fd.h"
+#include "net/connection_host.h"
 #include "net/worker_pool.h"
 
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <map>
 #include <memory>
 #include <optional>
 #include <string_view>
 
 namespace httpserver::detail {
 
-class EventLoop;
 struct LoopMetrics;
 
 // Exclusively owned by a single EventLoop. std::shared_ptr<Connection> lives
@@ -28,19 +26,15 @@ struct LoopMetrics;
 class Connection {
 public:
     using Clock = std::chrono::steady_clock;
-    using TimerMap = std::multimap<Clock::time_point, ConnId>;
-    using TimerIter = TimerMap::iterator;
 
-    Connection(EventLoop& loop,
-               ConnId id,
-               UniqueFd fd,
+    Connection(ConnId id,
+               std::unique_ptr<ConnectionHost> host,
                std::unique_ptr<Transport> transport,
                std::uint32_t initialEvents,
                const ServerConfig& config,
                const Router& router,
                const MiddlewareChain& middlewareChain,
-               LoopMetrics& loopMetrics,
-               WorkerPool* workerPool = nullptr);
+               LoopMetrics& loopMetrics);
 
     ~Connection() = default;
 
@@ -48,7 +42,6 @@ public:
     Connection& operator=(const Connection&) = delete;
 
     ConnId id() const noexcept { return id_; }
-    int fd() const noexcept { return fd_.get(); }
     bool isClosed() const noexcept { return closed_; }
     std::uint32_t epollEvents() const noexcept { return epollEvents_; }
 
@@ -74,20 +67,12 @@ public:
     void onTimerExpired(Clock::time_point now);
     void onServerDrain(Clock::time_point drainDeadline);
 
-    // Timer bookkeeping managed exclusively by the owning EventLoop.
-    bool hasTimer() const noexcept { return hasTimer_; }
-    TimerIter timerIter() const noexcept { return timerIter_; }
-    void setTimer(TimerIter iter) noexcept {
-        timerIter_ = iter;
-        hasTimer_ = true;
-    }
-    void clearTimer() noexcept { hasTimer_ = false; }
-
-    // Final step of the 4-step synchronous close sequence.
-    void markClosedAndCloseFd() noexcept {
+    // Final step of the 4-step synchronous close sequence (ADR-0001 / ADR-0003).
+    void markClosedAndCloseChannel() noexcept {
         closed_ = true;
+        cachedTimerDeadline_.reset();
         cancelAndClearInFlightWorker();
-        fd_.reset();
+        host_->closeChannel();
     }
 
 private:
@@ -144,9 +129,8 @@ private:
     void disableWriting();
     void updateEpollEvents(std::uint32_t newEvents);
 
-    EventLoop& loop_;
     ConnId id_;
-    UniqueFd fd_;
+    std::unique_ptr<ConnectionHost> host_;
     std::unique_ptr<Transport> transport_;
     std::uint32_t epollEvents_ = 0;
 
@@ -157,7 +141,6 @@ private:
     const Router& router_;
     const MiddlewareChain& middlewareChain_;
     LoopMetrics& loopMetrics_;
-    WorkerPool* workerPool_ = nullptr;
 
     std::size_t perRoundReadBudget_ = 65536;
     std::size_t perRoundWriteBudget_ = 65536;
@@ -185,8 +168,7 @@ private:
     std::uint64_t nextWorkerRequestSeq_ = 0;
     std::optional<InFlightWorkerRequest> inFlightWorker_;
 
-    TimerIter timerIter_{};
-    bool hasTimer_ = false;
+    std::optional<Clock::time_point> cachedTimerDeadline_;
     State state_ = State::kOpen;
     bool closed_ = false;
     bool peerHalfClosed_ = false;

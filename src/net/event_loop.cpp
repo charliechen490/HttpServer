@@ -2,6 +2,7 @@
 
 #include "httpserver/session/session_manager.h"
 #include "httpserver/transport/transport.h"
+#include "net/connection_host.h"
 #include "net/socket_ops.h"
 
 #include <algorithm>
@@ -10,6 +11,147 @@
 #include <utility>
 
 namespace httpserver::detail {
+
+// Production ConnectionHost exclusively owned by one Connection on its owning EventLoop.
+// Owns the connection's UniqueFd and stamps originLoop when submitting WorkerTasks.
+class EventLoop::EventLoopConnectionHost final : public ConnectionHost {
+public:
+    EventLoopConnectionHost(EventLoop& loop, ConnId id, UniqueFd fd) noexcept
+        : loop_(loop), id_(id), fd_(std::move(fd)) {}
+
+    WireReadResult readWire(Buffer& dst, std::size_t maxBytes) override {
+        WireReadResult out;
+        if (maxBytes == 0) {
+            out.budgetZero = true;
+            return out;
+        }
+        if (!fd_) {
+            out.err = EBADF;
+            return out;
+        }
+        const ReadFdResult res = dst.readFd(fd_.get(), maxBytes);
+        out.bytesRead = res.bytesRead;
+        out.eof = res.eof;
+        out.budgetZero = res.budgetZero;
+        if (res.err == EAGAIN || res.err == EWOULDBLOCK) {
+            out.wouldBlock = true;
+        } else {
+            out.err = res.err;
+        }
+        return out;
+    }
+
+    WireWriteResult writeWire(std::string_view data) override {
+        WireWriteResult out;
+        if (data.empty()) {
+            return out;
+        }
+        if (!fd_) {
+            out.err = EBADF;
+            return out;
+        }
+        int err = 0;
+        const ssize_t n = socket_ops::sendNoSignal(fd_.get(), data.data(), data.size(), err);
+        if (n > 0) {
+            out.bytesWritten = static_cast<std::size_t>(n);
+        } else if (n < 0 && (err == EAGAIN || err == EWOULDBLOCK)) {
+            out.wouldBlock = true;
+        } else {
+            out.err = (err != 0) ? err : EPIPE;
+        }
+        return out;
+    }
+
+    WireDiscardResult discardWire(std::size_t maxBytes) noexcept override {
+        WireDiscardResult out;
+        if (maxBytes == 0) {
+            return out;
+        }
+        if (!fd_) {
+            out.err = EBADF;
+            return out;
+        }
+        char discardBuf[8192];
+        const std::size_t toRead = std::min(maxBytes, sizeof(discardBuf));
+        int err = 0;
+        const ssize_t n = socket_ops::recvDiscard(fd_.get(), discardBuf, toRead, err);
+        if (n > 0) {
+            out.bytesDiscarded = static_cast<std::size_t>(n);
+        } else if (n == 0) {
+            out.eof = true;
+        } else if (err == EAGAIN || err == EWOULDBLOCK) {
+            out.wouldBlock = true;
+        } else {
+            out.err = err;
+        }
+        return out;
+    }
+
+    void shutdownWrite() noexcept override {
+        if (fd_) {
+            socket_ops::shutdownWrite(fd_.get());
+        }
+    }
+
+    int getSocketError() noexcept override {
+        if (!fd_) {
+            return EBADF;
+        }
+        return socket_ops::getSocketError(fd_.get());
+    }
+
+    void closeChannel() noexcept override {
+        fd_.reset();
+    }
+
+    bool updateInterest(std::uint32_t events) noexcept override {
+        if (!fd_) {
+            return false;
+        }
+        return loop_.modifyPoller(fd_.get(), id_, events);
+    }
+
+    void setTimer(Clock::time_point deadline) override {
+        loop_.updateConnectionTimer(id_, deadline);
+    }
+
+    void cancelTimer() noexcept override {
+        loop_.cancelConnectionTimer(id_);
+    }
+
+    void scheduleContinuation() override {
+        loop_.scheduleContinuation(id_);
+    }
+
+    void requestClose() override {
+        loop_.closeConnection(id_);
+    }
+
+    bool isDraining() const noexcept override {
+        return loop_.isDraining();
+    }
+
+    Clock::time_point drainDeadline() const noexcept override {
+        return loop_.drainDeadline();
+    }
+
+    Clock::time_point now() const noexcept override {
+        return Clock::now();
+    }
+
+    bool submitWorkerTask(WorkerTask&& task) noexcept override {
+        if (loop_.workerPool_ == nullptr) {
+            return false;
+        }
+        task.originLoop = &loop_;
+        return loop_.workerPool_->trySubmit(std::move(task));
+    }
+
+private:
+    EventLoop& loop_;
+    ConnId id_;
+    UniqueFd fd_;
+};
 
 EventLoop::EventLoop(LoopRole role,
                      ServerConfig config,
@@ -119,7 +261,7 @@ void EventLoop::run() {
                 continue;
             }
             // Pin shared_ptr solely on the current callback stack frame.
-            std::shared_ptr<Connection> conn = it->second;
+            std::shared_ptr<Connection> conn = it->second.connection;
             conn->handleEvent(ev.events);
         }
 
@@ -128,7 +270,7 @@ void EventLoop::run() {
             if (it == connections_.end()) {
                 continue;
             }
-            std::shared_ptr<Connection> conn = it->second;
+            std::shared_ptr<Connection> conn = it->second.connection;
             conn->handleContinuation();
         }
 
@@ -205,16 +347,32 @@ void EventLoop::scheduleContinuation(ConnId id) {
     deferredContinuations_.push_back(id);
 }
 
-void EventLoop::updateConnectionTimer(Connection& conn, Clock::time_point deadline) {
-    cancelConnectionTimer(conn);
-    const auto iter = timers_.emplace(deadline, conn.id());
-    conn.setTimer(iter);
+void EventLoop::updateConnectionTimer(ConnId id, Clock::time_point deadline) {
+    const auto it = connections_.find(id);
+    if (it == connections_.end()) {
+        return;
+    }
+    ConnectionSlot& slot = it->second;
+    if (slot.timerIter.has_value()) {
+        // Extract and clear slot iterator BEFORE erasing from timers_.
+        const TimerIter existing = *slot.timerIter;
+        slot.timerIter.reset();
+        timers_.erase(existing);
+    }
+    slot.timerIter = timers_.emplace(deadline, id);
 }
 
-void EventLoop::cancelConnectionTimer(Connection& conn) noexcept {
-    if (conn.hasTimer()) {
-        timers_.erase(conn.timerIter());
-        conn.clearTimer();
+void EventLoop::cancelConnectionTimer(ConnId id) noexcept {
+    const auto it = connections_.find(id);
+    if (it == connections_.end()) {
+        return;
+    }
+    ConnectionSlot& slot = it->second;
+    if (slot.timerIter.has_value()) {
+        // Extract and clear slot iterator BEFORE erasing from timers_.
+        const TimerIter existing = *slot.timerIter;
+        slot.timerIter.reset();
+        timers_.erase(existing);
     }
 }
 
@@ -224,23 +382,27 @@ void EventLoop::closeConnection(ConnId id) {
         return;
     }
 
-    // Exact 4-step synchronous close sequence (ADR-0001):
+    // Exact 4-step synchronous close sequence (ADR-0001 & ADR-0003):
     // 1. Erase ConnId from loop connection table (invalidates ID).
-    std::shared_ptr<Connection> conn = std::move(it->second);
+    ConnectionSlot slot = std::move(it->second);
     connections_.erase(it);
 
-    // 2. Remove active timer entry.
-    cancelConnectionTimer(*conn);
-
-    // 3. EPOLL_CTL_DEL(nullptr).
-    const int fd = conn->fd();
-    if (fd >= 0) {
-        (void)poller_.remove(fd);
+    // 2. Extract and clear slot timer iterator, then remove active timer entry.
+    if (slot.timerIter.has_value()) {
+        const TimerIter existing = *slot.timerIter;
+        slot.timerIter.reset();
+        timers_.erase(existing);
     }
 
-    // 4. Close socket file descriptor, then release the connection quota slot
-    // so Main Loop never observes a freed slot while the old fd is still open.
-    conn->markClosedAndCloseFd();
+    // 3. EPOLL_CTL_DEL(nullptr) while the socket fd is still open.
+    if (slot.fd >= 0) {
+        (void)poller_.remove(slot.fd);
+    }
+
+    // 4. Mark connection closed, cancel in-flight worker, and close fd via ConnectionHost,
+    // then release the connection quota slot so Main Loop never observes a freed slot
+    // while the old fd is still open.
+    slot.connection->markClosedAndCloseChannel();
     sharedState_->activeConnections.value.fetch_sub(1, std::memory_order_acq_rel);
 }
 
@@ -327,26 +489,35 @@ void EventLoop::adoptConnection(PendingConnection pending) {
     }
 
     constexpr std::uint32_t kInitialEvents = kEventRead | kEventRdHup;
-    if (!poller_.add(clientFd.get(), connId, kInitialEvents)) {
-        // PendingConnection destructor releases slot quota.
-        return;
-    }
-
-    // Slot ownership transfers from PendingConnection to connections_.
-    pending.releaseSlotOwnership();
-
+    const int rawFd = clientFd.get();
+    auto host = std::make_unique<EventLoopConnectionHost>(*this, connId, std::move(clientFd));
     auto conn = std::make_shared<Connection>(
-        *this,
         connId,
-        std::move(clientFd),
+        std::move(host),
         std::move(transport),
         kInitialEvents,
         config_,
         router_,
         middlewareChain_,
-        loopMetrics_,
-        workerPool_);
-    connections_.emplace(connId, conn);
+        loopMetrics_);
+
+    if (!poller_.add(rawFd, connId, kInitialEvents)) {
+        // PendingConnection destructor releases slot quota; conn/host closes fd.
+        return;
+    }
+
+    try {
+        ConnectionSlot slot;
+        slot.connection = conn;
+        slot.fd = rawFd;
+        connections_.emplace(connId, std::move(slot));
+    } catch (...) {
+        (void)poller_.remove(rawFd);
+        throw;
+    }
+
+    // Slot ownership transfers from PendingConnection to connections_ after emplace succeeds.
+    pending.releaseSlotOwnership();
     conn->start();
 }
 
@@ -368,7 +539,7 @@ void EventLoop::handleWakeup() {
     for (WorkerResult& result : workerResults) {
         const auto it = connections_.find(result.connId);
         if (it != connections_.end()) {
-            std::shared_ptr<Connection> conn = it->second;
+            std::shared_ptr<Connection> conn = it->second.connection;
             conn->onWorkerResult(std::move(result));
         }
         // If connId is absent, result.quotaLease destructs and returns quota.
@@ -427,7 +598,7 @@ void EventLoop::drainLocalConnections() {
     for (const ConnId id : ids) {
         const auto it = connections_.find(id);
         if (it != connections_.end()) {
-            std::shared_ptr<Connection> conn = it->second;
+            std::shared_ptr<Connection> conn = it->second.connection;
             conn->onServerDrain(drainDeadline_);
         }
     }
@@ -475,14 +646,22 @@ void EventLoop::processExpiredTimers(Clock::time_point now) {
             break;
         }
         const ConnId id = it->second;
-        timers_.erase(it);
 
         const auto connIt = connections_.find(id);
         if (connIt == connections_.end()) {
+            timers_.erase(it);
             continue;
         }
-        std::shared_ptr<Connection> conn = connIt->second;
-        conn->clearTimer();
+        ConnectionSlot& slot = connIt->second;
+        std::shared_ptr<Connection> conn = slot.connection;
+        // Extract and clear slot timerIter BEFORE erasing from timers_ or dispatching callback.
+        if (slot.timerIter.has_value() && *slot.timerIter == it) {
+            const TimerIter expired = *slot.timerIter;
+            slot.timerIter.reset();
+            timers_.erase(expired);
+        } else {
+            timers_.erase(it);
+        }
         conn->onTimerExpired(now);
     }
 }
