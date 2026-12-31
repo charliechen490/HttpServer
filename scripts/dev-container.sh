@@ -7,6 +7,8 @@
 
 set -euo pipefail
 
+export DOCKER_CLI_HINTS=false
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 IMAGE_NAME="${HTTPSERVER_DEV_IMAGE:-httpserver-dev:ubuntu24.04}"
@@ -48,12 +50,22 @@ else
     CMD=("$@")
 fi
 
+CCACHE_ARGS=()
+if [[ "${HTTPSERVER_NO_CCACHE:-0}" != "1" ]]; then
+    CCACHE_VOLUME="${HTTPSERVER_CCACHE_VOLUME:-httpserver-ccache}"
+    CCACHE_ARGS=(
+        -v "${CCACHE_VOLUME}:/root/.cache/ccache"
+        -e "CCACHE_DIR=/root/.cache/ccache"
+    )
+fi
+
 exec docker run --rm \
     "${DOCKER_TTY_ARGS[@]}" \
     --cap-add=SYS_PTRACE \
     --security-opt seccomp=unconfined \
     --ulimit nofile=65536:65536 \
     -v "${REPO_ROOT}:/workspace" \
+    "${CCACHE_ARGS[@]+"${CCACHE_ARGS[@]}"}" \
     -w /workspace \
     "${IMAGE_NAME}" \
     "${CMD[@]}"

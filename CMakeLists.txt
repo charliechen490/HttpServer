@@ -10,6 +10,15 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(HTTPSERVER_BUILD_TESTS "Build unit and integration tests" ON)
 option(HTTPSERVER_BUILD_EXAMPLES "Build example binaries" ON)
 option(HTTPSERVER_WARNINGS_AS_ERRORS "Treat warnings as errors on project targets" OFF)
+option(HTTPSERVER_USE_CCACHE "Use ccache as compiler launcher when available" ON)
+
+if(HTTPSERVER_USE_CCACHE AND NOT CMAKE_C_COMPILER_LAUNCHER AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
+    find_program(HTTPSERVER_CCACHE_PROGRAM ccache)
+    if(HTTPSERVER_CCACHE_PROGRAM)
+        set(CMAKE_C_COMPILER_LAUNCHER "${HTTPSERVER_CCACHE_PROGRAM}")
+        set(CMAKE_CXX_COMPILER_LAUNCHER "${HTTPSERVER_CCACHE_PROGRAM}")
+    endif()
+endif()
 
 # Include sanitizer options before subdirectories so from-source GoogleTest
 # automatically inherits the exact sanitizer instrumentation flags.

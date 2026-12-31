@@ -21,6 +21,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         wrk \
     && rm -rf /var/lib/apt/lists/*
 
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ccache \
+        shellcheck \
+    && rm -rf /var/lib/apt/lists/*
+
 # Pre-cache locked GoogleTest source so container configures offline while still
 # compiling GoogleTest from source under the active build preset / sanitizer flags.
 ARG GTEST_TAG=v1.15.2
@@ -42,6 +47,8 @@ RUN set -eux; \
     command -v gdb; gdb --version | head -n 1; \
     command -v curl; curl --version | head -n 1; \
     command -v wrk; \
+    command -v ccache; ccache --version | head -n 1; \
+    command -v shellcheck; shellcheck --version | head -n 2; \
     test -f /opt/third_party/googletest/CMakeLists.txt; \
     printf 'int main(){return 0;}\n' | clang++ -x c++ - -fuse-ld=lld -fsanitize=address,undefined -o /tmp/probe_asan && rm -f /tmp/probe_asan; \
     printf 'int main(){return 0;}\n' | clang++ -x c++ - -fuse-ld=lld -fsanitize=thread -o /tmp/probe_tsan && rm -f /tmp/probe_tsan

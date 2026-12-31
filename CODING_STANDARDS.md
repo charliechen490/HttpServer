@@ -1,0 +1,32 @@
+# Coding Standards
+
+Review-time judgement standards enforced by `/code-review`. Mechanical invariants (read-only `Kama-HTTPServer/`, public header hygiene, `nlohmann/json` isolation, banned `.detach()`/`sendfile()`, explicit CMake source lists, `bash -n`/`shellcheck`, and `-Werror`) are enforced deterministically by `scripts/check.sh` and `cmake/CompilerOptions.cmake` — do not duplicate them here.
+
+## Concurrency & Lifecycle
+
+- **Honor `GLOSSARY.md` ownership and ADRs**: **Connections** and **Transports** belong exclusively to their owning **Sub Loop** (or **Main Loop** in single-loop mode) and are addressed cross-thread only via **ConnId** (`docs/adr/0001`, `0002`, `0003`). Flag any design that weakens an ADR unless explicitly reopening it.
+- **Avoid nested locks**: Release a shard or storage lock before acquiring a per-object lock (such as a `Session` mutex) or invoking user callbacks.
+- **Make leases and teardown exception-safe**: Acquire bounded resources (such as **Offload Quota** or session capacity) via RAII or explicit rollback on every throw and early-return path. Keep buffer shrink, close, and stop barriers `noexcept` where failure cannot be recovered.
+- **Honor member destruction order**: Declare thread pools, loops, and bridges so members owning callbacks or shared state outlive threads that touch them.
+
+## State & Single Source of Truth
+
+- **Keep mutable counters in one authoritative place**: Avoid mirroring the same metric or size across two cooperating classes (for example, `SessionManager` and `SessionStorage`) where direct mutation of one can silently drift from the other.
+- **Expire and validate consistently**: Every lookup, renewal, or ID regeneration path on time-bounded state (`Session`, timers, **Drain Window**) must apply the same idle and max-lifetime expiration checks.
+
+## Numeric, Protocol & Security Hygiene
+
+- **Guard arithmetic before narrowing or wrapping**: Check bounds before adding sizes, computing offsets, converting `uint64_t`/`size_t` to signed/32-bit types, or passing byte counts to POSIX/OpenSSL APIs.
+- **Sanitize untrusted input before logging**: Strip or escape `\r`, `\n`, and control characters on every request-derived log field.
+- **Validate configuration fail-fast at startup**: Reject contradictory or insecure configs (`SameSite=None` without `Secure`, CORS `allowCredentials` with wildcard `*`, invalid capacities/root dirs) during construction/setup rather than silently degrading at runtime.
+
+## Helper Reuse & Test Discipline
+
+- **Reuse existing internal utilities**: Check shared helpers (`src/http/ascii_utils.h`, `src/http/http_types.cpp`, `tests/tls_test_helpers.h`) before introducing duplicate parsing, ASCII case-folding, or test harness code.
+- **Test through public seams**: Write unit and integration tests against public interfaces and observable behavior (`Server`, `HttpParser`, `Router`, `SessionManager`, CLI binaries), keeping integration shutdown tests deterministic without arbitrary long sleeps.
+
+## Shell & Benchmark Scripts
+
+- **Guard CLI option arity**: Verify `$# -ge 2` before every `shift 2` option branch so missing values fail with exit code `2` and a clear usage error.
+- **Keep scripts portable across Ubuntu `mawk` and Bash `set -u`**: Format 64-bit monotonic counters in `awk` with `%.0f` (never `%d`, which overflows 32-bit signed integers in Ubuntu's default `mawk`). Expand potentially empty arrays with `${arr[@]+"${arr[@]}"}`.
+- **Preserve failure diagnostics**: Capture tool stderr (such as `openssl` or server startup errors) and print it on failure rather than discarding it to `/dev/null`.
