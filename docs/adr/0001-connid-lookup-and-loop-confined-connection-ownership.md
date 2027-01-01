@@ -1,6 +1,6 @@
 # Use Main-Loop ConnId Lookup and Loop-Confined Connection Ownership
 
-On the Linux `EpollPoller` Reactor, the **Main Loop** assigns a monotonically increasing, never-reused 64-bit **ConnId** using a plain non-atomic counter (with a low sentinel range reserved for control descriptors such as `listenFd`, `wakeupFd`, and `signalFd`). Events (`epoll_event.data.u64`), timers (`std::multimap<Deadline, ConnId>`), and cross-thread callbacks all identify a **Connection** exclusively by **ConnId** rather than raw pointers or `std::shared_ptr<Connection>`. `std::shared_ptr<Connection>` lives strictly inside the owning loop's connection map and the active callback stack frame; closing executes synchronously in four steps: `erase(connId)` → remove timer entry → `EPOLL_CTL_DEL(nullptr)` → `close(fd)`.
+On the Linux `EpollPoller` Reactor, the **Main Loop** assigns a monotonically increasing, never-reused 64-bit **ConnId** using a plain non-atomic counter (with a low sentinel range reserved for control descriptors such as `listenFd` and `wakeupFd`). Events (`epoll_event.data.u64`), timers (`std::multimap<Deadline, ConnId>`), and cross-thread callbacks all identify a **Connection** exclusively by **ConnId** rather than raw pointers or `std::shared_ptr<Connection>`. `std::shared_ptr<Connection>` lives strictly inside the owning loop's connection map and the active callback stack frame; closing executes synchronously in four steps: `erase(connId)` → remove timer entry → `EPOLL_CTL_DEL(nullptr)` → `close(fd)`.
 
 ## Considered Options
 

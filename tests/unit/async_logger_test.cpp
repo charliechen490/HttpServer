@@ -1,4 +1,5 @@
 #include "httpserver/log/async_logger.h"
+#include "temp_dir_helper.h"
 
 #include <gtest/gtest.h>
 
@@ -6,7 +7,6 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
-#include <cstdlib>
 #include <fcntl.h>
 #include <fstream>
 #include <regex>
@@ -23,26 +23,7 @@ using httpserver::AsyncLogger;
 using httpserver::AsyncLoggerConfig;
 using httpserver::LogLevel;
 using httpserver::LogMode;
-
-struct TempDir {
-    std::string path;
-
-    TempDir() {
-        char tmpl[] = "/tmp/httpserver_log_test_XXXXXX";
-        char* created = ::mkdtemp(tmpl);
-        EXPECT_NE(created, nullptr);
-        if (created != nullptr) {
-            path = created;
-        }
-    }
-
-    ~TempDir() {
-        if (!path.empty()) {
-            // Tests clean up their own files; rmdir ignores non-empty safely.
-            ::rmdir(path.c_str());
-        }
-    }
-};
+using httpserver::test_util::TempDir;
 
 std::string readFileText(const std::string& path) {
     std::ifstream ifs(path, std::ios::binary);
@@ -196,7 +177,8 @@ TEST(AsyncLoggerTest, SanitizesLogFieldControlCharacters) {
 
 TEST(AsyncLoggerTest, AsyncModeFlushesAllMessagesOnRaiiDestruction) {
     TempDir dir;
-    const std::string logPath = dir.path + "/app.log";
+    ASSERT_TRUE(dir.valid());
+    const std::string logPath = (dir.path() / "app.log").string();
 
     {
         AsyncLoggerConfig cfg;
@@ -232,12 +214,12 @@ TEST(AsyncLoggerTest, AsyncModeFlushesAllMessagesOnRaiiDestruction) {
     const std::string contents = readFileText(logPath);
     const std::vector<std::string> lines = splitLines(contents);
     EXPECT_EQ(lines.size(), 800U);
-    ::unlink(logPath.c_str());
 }
 
 TEST(AsyncLoggerTest, DropsNonBlockinglyWhenQueueFullAndEmitsExactDroppedSummary) {
     TempDir dir;
-    const std::string fifoPath = dir.path + "/stall.fifo";
+    ASSERT_TRUE(dir.valid());
+    const std::string fifoPath = (dir.path() / "stall.fifo").string();
     ASSERT_EQ(::mkfifo(fifoPath.c_str(), 0600), 0);
 
     // Open reader non-blocking first so writer open() never blocks.
@@ -306,7 +288,6 @@ TEST(AsyncLoggerTest, DropsNonBlockinglyWhenQueueFullAndEmitsExactDroppedSummary
     stopDraining.store(true, std::memory_order_release);
     drainThread.join();
     ::close(readFd);
-    ::unlink(fifoPath.c_str());
 
     const std::uint64_t droppedTotal = logger.totalDroppedLogs();
     EXPECT_GE(droppedTotal, droppedObserved);

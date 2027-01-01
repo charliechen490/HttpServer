@@ -162,20 +162,6 @@ inline constexpr ConnId kWakeupFdSentinelId = 2;
 
 ---
 
-## kSignalFdSentinelId
-
-```cpp signature
-#include "httpserver/net/types.h"
-
-inline constexpr ConnId kSignalFdSentinelId = 3;
-```
-
-事件循环 `epoll` 中用于标识信号通知描述符的保留哨兵 ID（`3`）。
-
-相关概念：[Connection 与 ConnId](../learn/01-overview-and-reactor.md#connection-and-connid)。
-
----
-
 ## kFirstConnId
 
 ```cpp signature
@@ -258,6 +244,8 @@ struct ReadFdResult {
 相关概念：[用户态 Buffer、单轮预算与背压](../learn/03-transport-and-tls.md#user-space-buffer)。
 
 ---
+
+<a id="ksignalfdsentinelid"></a>
 
 ## SignalBridge
 

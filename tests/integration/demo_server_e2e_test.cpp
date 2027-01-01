@@ -1,6 +1,7 @@
 #ifdef HTTPSERVER_DEMO_BIN
 
 #include "integration/http_test_helpers.h"
+#include "temp_dir_helper.h"
 #include "tls_test_helpers.h"
 
 #include <gtest/gtest.h>
@@ -13,8 +14,6 @@
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
-#include <filesystem>
-#include <fstream>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -32,47 +31,9 @@ using httpserver::test_util::connectLoopback;
 using httpserver::test_util::RawHttpResponse;
 using httpserver::test_util::ScopedFd;
 using httpserver::test_util::sendAll;
+using httpserver::test_util::TempDir;
 using httpserver::test_util::TempTlsCertFiles;
 using httpserver::test_util::readHttpResponse;
-
-class TempStaticDir {
-public:
-    TempStaticDir() {
-        char tmpl[] = "/tmp/httpserver_demo_static_XXXXXX";
-        char* created = ::mkdtemp(tmpl);
-        if (created == nullptr) {
-            return;
-        }
-        dir_ = created;
-        {
-            std::ofstream out(dir_ / "index.html", std::ios::binary);
-            out << "<!doctype html><html><body>demo-index</body></html>";
-        }
-        {
-            std::ofstream out(dir_ / "hello.txt", std::ios::binary);
-            out << "hello-static-world";
-        }
-        valid_ = std::filesystem::exists(dir_ / "index.html") &&
-                 std::filesystem::exists(dir_ / "hello.txt");
-    }
-
-    ~TempStaticDir() {
-        if (!dir_.empty()) {
-            std::error_code ec;
-            std::filesystem::remove_all(dir_, ec);
-        }
-    }
-
-    TempStaticDir(const TempStaticDir&) = delete;
-    TempStaticDir& operator=(const TempStaticDir&) = delete;
-
-    bool valid() const noexcept { return valid_; }
-    std::string path() const { return dir_.string(); }
-
-private:
-    std::filesystem::path dir_;
-    bool valid_ = false;
-};
 
 struct CommandResult {
     int exitCode = -1;
@@ -484,8 +445,11 @@ TEST(DemoServerE2ETest, VersionAndCliValidation) {
 }
 
 TEST(DemoServerE2ETest, HttpAllSixEndpointGroupsAndGracefulSigterm) {
-    TempStaticDir staticDir;
+    TempDir staticDir;
     ASSERT_TRUE(staticDir.valid());
+    ASSERT_TRUE(staticDir.writeFile(
+        "index.html", "<!doctype html><html><body>demo-index</body></html>"));
+    ASSERT_TRUE(staticDir.writeFile("hello.txt", "hello-static-world"));
 
     DemoServerProcess proc;
     ASSERT_TRUE(proc.start({
@@ -494,7 +458,7 @@ TEST(DemoServerE2ETest, HttpAllSixEndpointGroupsAndGracefulSigterm) {
         "--io-threads=1",
         "--worker-threads=2",
         "--slow-mode=worker",
-        "--static-root=" + staticDir.path(),
+        "--static-root=" + staticDir.path().string(),
         "--access-log=on",
         "--log-level=info",
     })) << proc.stderrLog();

@@ -1,16 +1,15 @@
 #include "httpserver/http/static_file_handler.h"
 #include "httpserver/net/server.h"
 #include "http_test_helpers.h"
+#include "temp_dir_helper.h"
 
 #include <gtest/gtest.h>
 
 #include <atomic>
 #include <cerrno>
 #include <chrono>
-#include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <string>
 #include <sys/stat.h>
 #include <thread>
@@ -30,55 +29,20 @@ using httpserver::test_util::RawHttpResponse;
 using httpserver::test_util::readHttpResponse;
 using httpserver::test_util::ScopedFd;
 using httpserver::test_util::sendAll;
+using httpserver::test_util::TempDir;
 using httpserver::test_util::waitUntilActiveConnectionsZero;
 
-class TempStaticDir {
-public:
-    TempStaticDir() {
-        std::string pattern = (fs::temp_directory_path() / "httpserver_static_it_XXXXXX").string();
-        char* created = ::mkdtemp(pattern.data());
-        if (created != nullptr) {
-            path_ = created;
-        }
-    }
-
-    ~TempStaticDir() {
-        if (!path_.empty()) {
-            std::error_code ec;
-            fs::remove_all(path_, ec);
-        }
-    }
-
-    TempStaticDir(const TempStaticDir&) = delete;
-    TempStaticDir& operator=(const TempStaticDir&) = delete;
-
-    bool valid() const noexcept { return !path_.empty(); }
-    const fs::path& path() const noexcept { return path_; }
-
-    void writeFile(const fs::path& relative, std::string_view content) const {
-        const fs::path full = path_ / relative;
-        fs::create_directories(full.parent_path());
-        std::ofstream ofs(full, std::ios::binary | std::ios::trunc);
-        ASSERT_TRUE(ofs.is_open());
-        ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
-        ASSERT_TRUE(ofs.good());
-    }
-
-private:
-    fs::path path_;
-};
-
 TEST(StaticFileIntegrationTest, ServesStaticFilesOnWorkerPoolConcurrentlyAndSafely) {
-    TempStaticDir root;
-    TempStaticDir outside;
+    TempDir root;
+    TempDir outside;
     ASSERT_TRUE(root.valid());
     ASSERT_TRUE(outside.valid());
 
-    root.writeFile("index.html", "<!doctype html><h1>ok</h1>");
-    root.writeFile("assets/app.js", "console.log('hi');");
-    root.writeFile("assets/a+b c.txt", "plus-space-ok");
-    root.writeFile("assets/large.bin", std::string(32 * 1024, 'X'));
-    outside.writeFile("secret.txt", "no-leak");
+    ASSERT_TRUE(root.writeFile("index.html", "<!doctype html><h1>ok</h1>"));
+    ASSERT_TRUE(root.writeFile("assets/app.js", "console.log('hi');"));
+    ASSERT_TRUE(root.writeFile("assets/a+b c.txt", "plus-space-ok"));
+    ASSERT_TRUE(root.writeFile("assets/large.bin", std::string(32 * 1024, 'X')));
+    ASSERT_TRUE(outside.writeFile("secret.txt", "no-leak"));
 
     std::error_code ec;
     fs::create_directory_symlink(outside.path(), root.path() / "escape_dir", ec);

@@ -3,71 +3,32 @@
 #include "http/ascii_utils.h"
 #include "http/url_codec_internal.h"
 #include "httpserver/log/async_logger.h"
+#include "net/socket_ops.h"
+#include "net/unique_fd.h"
 
 #include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstdint>
-#include <cstring>
 #include <fcntl.h>
 #include <optional>
 #include <sys/stat.h>
-#include <type_traits>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace httpserver {
 
 namespace {
 
-std::string errnoToString(int err) {
-    std::array<char, 256> buf{};
-    auto rc = ::strerror_r(err, buf.data(), buf.size());
-    if constexpr (std::is_pointer_v<decltype(rc)>) {
-        return rc != nullptr ? std::string(rc) : ("errno " + std::to_string(err));
-    } else {
-        return rc == 0 ? std::string(buf.data()) : ("errno " + std::to_string(err));
-    }
-}
+using detail::socket_ops::errnoToString;
+using detail::UniqueFd;
 
 void setError(std::string* errorOut, const std::string& message) {
     if (errorOut != nullptr) {
         *errorOut = message;
     }
 }
-
-class ScopedFd {
-public:
-    ScopedFd() noexcept = default;
-    explicit ScopedFd(int fd) noexcept : fd_(fd) {}
-    ~ScopedFd() { reset(); }
-
-    ScopedFd(const ScopedFd&) = delete;
-    ScopedFd& operator=(const ScopedFd&) = delete;
-
-    ScopedFd(ScopedFd&& other) noexcept : fd_(other.fd_) { other.fd_ = -1; }
-    ScopedFd& operator=(ScopedFd&& other) noexcept {
-        if (this != &other) {
-            reset();
-            fd_ = other.fd_;
-            other.fd_ = -1;
-        }
-        return *this;
-    }
-
-    int get() const noexcept { return fd_; }
-    bool valid() const noexcept { return fd_ >= 0; }
-
-    void reset(int newFd = -1) noexcept {
-        if (fd_ >= 0) {
-            ::close(fd_);
-        }
-        fd_ = newFd;
-    }
-
-private:
-    int fd_ = -1;
-};
 
 int openRetryEintr(const char* path, int flags) noexcept {
     int fd = -1;
@@ -225,7 +186,7 @@ void logWarn(const std::shared_ptr<AsyncLogger>& logger,
 
 struct StaticFileHandler::Impl {
     StaticFileConfig config;
-    ScopedFd rootFd;
+    UniqueFd rootFd;
 
     void serveWildcard(RequestContext& ctx) const {
         const auto rawParam = ctx.params.get(config.paramName);
@@ -252,7 +213,7 @@ struct StaticFileHandler::Impl {
 
         // Traverse intermediate directories relative to rootFd without following symlinks.
         int currentDirFd = rootFd.get();
-        ScopedFd ownedDirFd;
+        UniqueFd ownedDirFd;
         for (std::size_t i = 0; i + 1 < segments.size(); ++i) {
             const int nextDirFd = openAtRetryEintr(
                 currentDirFd, segments[i].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -275,9 +236,9 @@ struct StaticFileHandler::Impl {
         // Open leaf with O_NOFOLLOW | O_NONBLOCK so symlinks fail with ELOOP and
         // FIFOs/devices never block the worker thread.
         const std::string& leafName = segments.back();
-        const ScopedFd fileFd(openAtRetryEintr(
+        const UniqueFd fileFd(openAtRetryEintr(
             currentDirFd, leafName.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
-        if (!fileFd.valid()) {
+        if (!fileFd) {
             const int err = errno;
             if (isUniformNotFoundErrno(err)) {
                 writeErrorResponse(ctx.response, HttpStatus::kNotFound, "404 Not Found\n");
@@ -397,17 +358,18 @@ std::shared_ptr<StaticFileHandler> StaticFileHandler::create(const StaticFileCon
         return nullptr;
     }
 
-    const int rawFd = openRetryEintr(config.rootDir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (rawFd < 0) {
+    UniqueFd rootFd(openRetryEintr(config.rootDir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (!rootFd) {
+        const int err = errno;
         setError(errorOut,
                  "failed to open static root directory '" + config.rootDir +
-                     "': " + errnoToString(errno));
+                     "': " + errnoToString(err));
         return nullptr;
     }
 
     auto impl = std::make_shared<Impl>();
     impl->config = config;
-    impl->rootFd.reset(rawFd);
+    impl->rootFd = std::move(rootFd);
     return std::shared_ptr<StaticFileHandler>(new StaticFileHandler(std::move(impl)));
 }
 

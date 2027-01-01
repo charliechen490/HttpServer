@@ -1,6 +1,7 @@
 #pragma once
 
 #include "httpserver/net/buffer.h"
+#include "temp_dir_helper.h"
 
 #include <openssl/bio.h>
 #include <openssl/evp.h>
@@ -9,12 +10,8 @@
 #include <openssl/x509.h>
 
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <filesystem>
 #include <string>
 #include <string_view>
-#include <unistd.h>
 
 namespace httpserver::test_util {
 
@@ -23,23 +20,13 @@ namespace httpserver::test_util {
 class TempTlsCertFiles {
 public:
     TempTlsCertFiles() {
-        char tmpl[] = "/tmp/httpserver_tls_test_XXXXXX";
-        char* created = ::mkdtemp(tmpl);
-        if (created == nullptr) {
+        if (!dir_.valid()) {
             return;
         }
-        dir_ = created;
-        certPath_ = (dir_ / "cert.pem").string();
-        keyPath_ = (dir_ / "key.pem").string();
-        otherKeyPath_ = (dir_ / "other_key.pem").string();
+        certPath_ = (dir_.path() / "cert.pem").string();
+        keyPath_ = (dir_.path() / "key.pem").string();
+        otherKeyPath_ = (dir_.path() / "other_key.pem").string();
         valid_ = generateCertAndKey(certPath_, keyPath_) && generateKeyOnly(otherKeyPath_);
-    }
-
-    ~TempTlsCertFiles() {
-        if (!dir_.empty()) {
-            std::error_code ec;
-            std::filesystem::remove_all(dir_, ec);
-        }
     }
 
     TempTlsCertFiles(const TempTlsCertFiles&) = delete;
@@ -108,7 +95,7 @@ private:
         return ok;
     }
 
-    std::filesystem::path dir_;
+    TempDir dir_;
     std::string certPath_;
     std::string keyPath_;
     std::string otherKeyPath_;

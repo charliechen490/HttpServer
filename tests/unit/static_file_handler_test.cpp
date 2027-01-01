@@ -1,10 +1,10 @@
 #include "httpserver/http/static_file_handler.h"
 #include "httpserver/log/async_logger.h"
+#include "temp_dir_helper.h"
 
 #include <gtest/gtest.h>
 
 #include <cerrno>
-#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -28,47 +28,12 @@ using httpserver::LogMode;
 using httpserver::RequestContext;
 using httpserver::StaticFileConfig;
 using httpserver::StaticFileHandler;
-
-class TempDir {
-public:
-    TempDir() {
-        std::string pattern = (fs::temp_directory_path() / "httpserver_static_XXXXXX").string();
-        char* created = ::mkdtemp(pattern.data());
-        if (created != nullptr) {
-            path_ = created;
-        }
-    }
-
-    ~TempDir() {
-        if (!path_.empty()) {
-            std::error_code ec;
-            fs::remove_all(path_, ec);
-        }
-    }
-
-    TempDir(const TempDir&) = delete;
-    TempDir& operator=(const TempDir&) = delete;
-
-    bool valid() const noexcept { return !path_.empty(); }
-    const fs::path& path() const noexcept { return path_; }
-
-    void writeFile(const fs::path& relative, std::string_view content) const {
-        const fs::path full = path_ / relative;
-        fs::create_directories(full.parent_path());
-        std::ofstream ofs(full, std::ios::binary | std::ios::trunc);
-        ASSERT_TRUE(ofs.is_open());
-        ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
-        ASSERT_TRUE(ofs.good());
-    }
-
-private:
-    fs::path path_;
-};
+using httpserver::test_util::TempDir;
 
 TEST(StaticFileHandlerTest, CreateValidatesConfigAndRootDirectory) {
     TempDir dir;
     ASSERT_TRUE(dir.valid());
-    dir.writeFile("regular.txt", "not a dir");
+    ASSERT_TRUE(dir.writeFile("regular.txt", "not a dir"));
 
     std::string err;
 
@@ -167,14 +132,14 @@ TEST(StaticFileHandlerTest, CreateValidatesConfigAndRootDirectory) {
 TEST(StaticFileHandlerTest, ServesGetHeadMimeTypesFixedFileAndRejectsOtherMethods) {
     TempDir dir;
     ASSERT_TRUE(dir.valid());
-    dir.writeFile("index.html", "<h1>hello</h1>");
-    dir.writeFile("assets/app.CSS", "body { color: red; }");
-    dir.writeFile("assets/script.mjs", "export const x = 1;");
-    dir.writeFile("assets/data.json", "{\"ok\":true}");
-    dir.writeFile("assets/blob.unknownext", "raw-bytes");
-    dir.writeFile("assets/noext", "plain");
-    dir.writeFile("assets/.hidden", "secret-format");
-    dir.writeFile("assets/pic.png", std::string("\x89PNG\r\n\x1a\n", 8));
+    ASSERT_TRUE(dir.writeFile("index.html", "<h1>hello</h1>"));
+    ASSERT_TRUE(dir.writeFile("assets/app.CSS", "body { color: red; }"));
+    ASSERT_TRUE(dir.writeFile("assets/script.mjs", "export const x = 1;"));
+    ASSERT_TRUE(dir.writeFile("assets/data.json", "{\"ok\":true}"));
+    ASSERT_TRUE(dir.writeFile("assets/blob.unknownext", "raw-bytes"));
+    ASSERT_TRUE(dir.writeFile("assets/noext", "plain"));
+    ASSERT_TRUE(dir.writeFile("assets/.hidden", "secret-format"));
+    ASSERT_TRUE(dir.writeFile("assets/pic.png", std::string("\x89PNG\r\n\x1a\n", 8)));
 
     StaticFileConfig cfg;
     cfg.rootDir = dir.path().string();
@@ -273,7 +238,7 @@ TEST(StaticFileHandlerTest, FixedFilePathsUseLiteralFileNames) {
         {"a b.txt", "literal space"},
     };
     for (const auto& [path, body] : files) {
-        dir.writeFile(path, body);
+        ASSERT_TRUE(dir.writeFile(path, body));
     }
 
     StaticFileConfig cfg;
@@ -300,8 +265,8 @@ TEST(StaticFileHandlerTest, FixedFilePathsUseLiteralFileNames) {
 TEST(StaticFileHandlerTest, SinglePercentDecodeAndPathValidationRejections) {
     TempDir dir;
     ASSERT_TRUE(dir.valid());
-    dir.writeFile("a+b c.txt", "plus-and-space");
-    dir.writeFile("%2f", "literal-percent-2f");
+    ASSERT_TRUE(dir.writeFile("a+b c.txt", "plus-and-space"));
+    ASSERT_TRUE(dir.writeFile("%2f", "literal-percent-2f"));
 
     StaticFileConfig cfg;
     cfg.rootDir = dir.path().string();
@@ -403,8 +368,8 @@ TEST(StaticFileHandlerTest, HidesMissingDirsSymlinksAndFifoWithUniform404) {
     ASSERT_TRUE(root.valid());
     ASSERT_TRUE(outside.valid());
 
-    root.writeFile("real_dir/inside.txt", "inside");
-    outside.writeFile("secret.txt", "top-secret");
+    ASSERT_TRUE(root.writeFile("real_dir/inside.txt", "inside"));
+    ASSERT_TRUE(outside.writeFile("secret.txt", "top-secret"));
 
     std::error_code ec;
     fs::create_directory_symlink(outside.path(), root.path() / "dir_link", ec);
@@ -465,9 +430,9 @@ TEST(StaticFileHandlerTest, OversizedFileReturns500AndLogsWarningAndMultiChunkRe
     for (std::size_t i = 0; i < 40 * 1024; ++i) {
         multiChunk.push_back(static_cast<char>('a' + (i % 26)));
     }
-    dir.writeFile("exact.bin", exactContent);
-    dir.writeFile("too_big.bin", std::string(4097, 'B'));
-    dir.writeFile("multi.txt", multiChunk);
+    ASSERT_TRUE(dir.writeFile("exact.bin", exactContent));
+    ASSERT_TRUE(dir.writeFile("too_big.bin", std::string(4097, 'B')));
+    ASSERT_TRUE(dir.writeFile("multi.txt", multiChunk));
 
     const fs::path logPath = logDir.path() / "static_warn.log";
     AsyncLoggerConfig logCfg;

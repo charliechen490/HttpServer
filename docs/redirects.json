@@ -1,4 +1,6 @@
 {
   "pages": {},
-  "anchors": {}
+  "anchors": {
+    "docs/api/net.md#ksignalfdsentinelid": "docs/api/net.md#signalbridge"
+  }
 }

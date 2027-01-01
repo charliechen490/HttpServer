@@ -65,7 +65,6 @@ docs/api/net.md#connid
 docs/api/net.md#kinvalidconnid
 docs/api/net.md#klistenfdsentinelid
 docs/api/net.md#kwakeupfdsentinelid
-docs/api/net.md#ksignalfdsentinelid
 docs/api/net.md#kfirstconnid
 docs/api/net.md#buffer
 docs/api/net.md#readfdresult
@@ -74,6 +73,7 @@ docs/api/net.md#signalwaitresult
 docs/api/net.md#buildinfo
 docs/api/net.md#buildinfo-1
 docs/api/net.md#formatbuildinfo
+docs/api/net.md#ksignalfdsentinelid
 docs/api/observability.md
 docs/api/observability.md#reference异步日志与运行期指标
 docs/api/observability.md#loglevel

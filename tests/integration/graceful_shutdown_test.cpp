@@ -3,20 +3,19 @@
 #include "httpserver/net/server.h"
 #include "httpserver/net/signal_bridge.h"
 #include "integration/http_test_helpers.h"
+#include "temp_dir_helper.h"
 
 #include <gtest/gtest.h>
 
 #include <atomic>
 #include <chrono>
 #include <csignal>
-#include <cstdlib>
 #include <fstream>
 #include <future>
 #include <memory>
 #include <sstream>
 #include <string>
 #include <thread>
-#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -40,26 +39,8 @@ using httpserver::test_util::RawHttpResponse;
 using httpserver::test_util::readHttpResponse;
 using httpserver::test_util::ScopedFd;
 using httpserver::test_util::sendAll;
+using httpserver::test_util::TempDir;
 using httpserver::test_util::waitForEof;
-
-struct TempDir {
-    std::string path;
-
-    TempDir() {
-        char tmpl[] = "/tmp/httpserver_shutdown_test_XXXXXX";
-        char* created = ::mkdtemp(tmpl);
-        EXPECT_NE(created, nullptr);
-        if (created != nullptr) {
-            path = created;
-        }
-    }
-
-    ~TempDir() {
-        if (!path.empty()) {
-            ::rmdir(path.c_str());
-        }
-    }
-};
 
 std::string readFileText(const std::string& path) {
     std::ifstream ifs(path, std::ios::binary);
@@ -493,7 +474,8 @@ TEST(GracefulShutdownTest, DecoupledSignalBridgeTriggersGracefulStop) {
 
 TEST(GracefulShutdownTest, OutermostAsyncLoggerFlushesAllLogsAfterServerTeardown) {
     TempDir dir;
-    const std::string logPath = dir.path + "/graceful.log";
+    ASSERT_TRUE(dir.valid());
+    const std::string logPath = (dir.path() / "graceful.log").string();
 
     AsyncLoggerConfig logCfg;
     logCfg.mode = LogMode::kAsync;
@@ -548,8 +530,6 @@ TEST(GracefulShutdownTest, OutermostAsyncLoggerFlushesAllLogsAfterServerTeardown
     const std::string content = readFileText(logPath);
     EXPECT_NE(content.find("server started"), std::string::npos);
     EXPECT_NE(content.find("/logged"), std::string::npos);
-
-    ::unlink(logPath.c_str());
 }
 
 void runWaitBeforeStopTest(std::size_t ioThreads, std::size_t workerThreads) {

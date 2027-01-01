@@ -17,7 +17,7 @@ ADR References: ADR-0001, ADR-0002, ADR-0003
 6. **预装存储计数（Ticket 06）**：`SessionManager` 用 `storage_->activeSessions()` 初始化配额计数，并明确接管后由单一 `SessionManager` 负责结构变更。
 7. **后台清扫时钟（Ticket 07）**：`EventLoop::processExpiredTimers` 仅将传给 `sweepNextShards` 的过期判断时刻替换为 `config_.sessionManager->now()`，Loop 自身定时调度与唤醒继续使用单调时钟。
 8. **独立补齐（Tickets 08–09）**：HTTPS 空闲超时/排空复用有截止时间的 `beginGracefulClose()` 经可续写队列发送 `close_notify`；`formatBuildInfo()` 补齐运行期 OpenSSL 版本并与压测虚拟化标记独立补齐。
-9. **延后项（Ticket 10）**：代码去重（`kSignalFdSentinelId`、`UniqueFd`/`errnoToString`、测试 `TempDir`）与热路径分配优化置于正确性回归全部通过后再评估（`needs-triage`）。
+9. **正确性回归后的清理（Tickets 10–11）**：工单 10 在前置门禁通过后合并内部工具与测试临时目录，并移除未使用的 `kSignalFdSentinelId`。工单 11 跟踪响应序列化与路由匹配的热路径候选项，按裸机 Linux 前后对照结果决定是否合入。
 
 ## Ticket Index
 
@@ -31,6 +31,7 @@ ADR References: ADR-0001, ADR-0002, ADR-0003
 - [08: HTTPS 空闲超时与排空关闭复用 beginGracefulClose 发送 close_notify](issues/08-https-idle-close-notify-graceful-close.md)
 - [09: formatBuildInfo 输出 OpenSSL 版本与压测报告虚拟化标记对齐](issues/09-build-info-openssl-version-and-benchmark-virt-flag.md)
 - [10: 正确性回归后的代码去重与热路径优化评估（延后）](issues/10-post-correctness-dedup-and-hotpath-cleanup.md)
+- [11: 裸机评估响应序列化与路由匹配优化](issues/11-bare-metal-hotpath-benchmarks.md)
 
 ## Verification Gate
 

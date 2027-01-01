@@ -36,6 +36,7 @@
 - `scripts/check-docs.py`：用户文档 5 项自动化检查脚本（C++ 示例与签名编译校验、Clang AST + CLI 双向覆盖率、交叉链接、断链、URL 清单与重定向）。
 - `scripts/githooks/pre-commit`：本地 Git `pre-commit` 钩子（通过 `git config core.hooksPath scripts/githooks` 启用，提交前自动执行 `scripts/check.sh`）。
 - `scripts/verify-sanitizers.sh`：串行 `asan-ubsan` 与 `tsan` 门禁脚本。
+- `tests/temp_dir_helper.h`：单元测试和集成测试共用的临时目录，离开作用域时递归清理日志、FIFO 和文件夹等测试文件。
 - `scripts/gen-dev-cert.sh`：本地自签 ECDSA P-256 证书生成脚本（默认输出 `.dev-certs/`）。
 - `scripts/smoke-benchmarks.sh`：压测脚本与 CLI 防呆快速冒烟验证。
 - `benchmarks/`：裸机只读预检（`preflight.sh`）、6 场景压测套件（`run-benchmarks.sh`、`scripts/`）与报告模板（`REPORT_TEMPLATE.md`）。

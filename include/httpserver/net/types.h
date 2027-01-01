@@ -22,7 +22,6 @@ using ConnId = std::uint64_t;
 inline constexpr ConnId kInvalidConnId = 0;
 inline constexpr ConnId kListenFdSentinelId = 1;
 inline constexpr ConnId kWakeupFdSentinelId = 2;
-inline constexpr ConnId kSignalFdSentinelId = 3;
 inline constexpr ConnId kFirstConnId = 1024;
 
 struct ServerConfig {

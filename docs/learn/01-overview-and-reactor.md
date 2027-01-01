@@ -114,7 +114,7 @@ bool inspectConnectionIdentity(const httpserver::Server& server, httpserver::Con
 <details>
 <summary>深入细节：保留哨兵 ConnId</summary>
 
-`0` 到 `3` 为框架保留的哨兵标识：[`kInvalidConnId`](../api/net.md#kinvalidconnid)（无效 ID）、[`kListenFdSentinelId`](../api/net.md#klistenfdsentinelid)（监听套接字）、[`kWakeupFdSentinelId`](../api/net.md#kwakeupfdsentinelid)（跨线程唤醒 `eventfd`）和 [`kSignalFdSentinelId`](../api/net.md#ksignalfdsentinelid)（信号通道）。真实客户端连接始终从 [`kFirstConnId`](../api/net.md#kfirstconnid)（`1024`）开始分配。
+框架使用三个哨兵标识。[`kInvalidConnId`](../api/net.md#kinvalidconnid)（`0`）表示无效 ID，[`kListenFdSentinelId`](../api/net.md#klistenfdsentinelid)（`1`）标识监听套接字，[`kWakeupFdSentinelId`](../api/net.md#kwakeupfdsentinelid)（`2`）标识跨线程唤醒 `eventfd`。客户端连接从 [`kFirstConnId`](../api/net.md#kfirstconnid)（`1024`）开始分配。
 
 </details>
 

@@ -5,12 +5,12 @@
 #include "httpserver/middleware/access_log_middleware.h"
 #include "httpserver/net/server.h"
 #include "integration/http_test_helpers.h"
+#include "temp_dir_helper.h"
 
 #include <gtest/gtest.h>
 
 #include <atomic>
 #include <chrono>
-#include <cstdlib>
 #include <fcntl.h>
 #include <fstream>
 #include <memory>
@@ -39,27 +39,9 @@ using httpserver::test_util::RawHttpResponse;
 using httpserver::test_util::readHttpResponse;
 using httpserver::test_util::ScopedFd;
 using httpserver::test_util::sendAll;
+using httpserver::test_util::TempDir;
 using httpserver::test_util::waitForEof;
 using httpserver::test_util::waitUntilActiveConnectionsZero;
-
-struct TempDir {
-    std::string path;
-
-    TempDir() {
-        char tmpl[] = "/tmp/httpserver_obs_test_XXXXXX";
-        char* created = ::mkdtemp(tmpl);
-        EXPECT_NE(created, nullptr);
-        if (created != nullptr) {
-            path = created;
-        }
-    }
-
-    ~TempDir() {
-        if (!path.empty()) {
-            ::rmdir(path.c_str());
-        }
-    }
-};
 
 std::string readFileText(const std::string& path) {
     std::ifstream ifs(path, std::ios::binary);
@@ -70,7 +52,8 @@ std::string readFileText(const std::string& path) {
 
 TEST(ObservabilityIntegrationTest, StartupLogIncludesBuildInfoAndAccessLogSanitizesUntrustedFields) {
     TempDir dir;
-    const std::string logPath = dir.path + "/server.log";
+    ASSERT_TRUE(dir.valid());
+    const std::string logPath = (dir.path() / "server.log").string();
 
     AsyncLoggerConfig logCfg;
     logCfg.mode = LogMode::kAsync;
@@ -119,7 +102,6 @@ TEST(ObservabilityIntegrationTest, StartupLogIncludesBuildInfoAndAccessLogSaniti
     logger->stop();
 
     const std::string logText = readFileText(logPath);
-    ::unlink(logPath.c_str());
 
     const std::string expectedBuild = httpserver::formatBuildInfo();
     EXPECT_NE(logText.find("server started | " + expectedBuild), std::string::npos) << logText;
@@ -419,7 +401,8 @@ TEST(ObservabilityIntegrationTest, RecordsHeaderBodyIdleWriteStallAndDrain503Met
 
 TEST(ObservabilityIntegrationTest, BurstLoggingUnderMultiLoopPreservesMonotonicDroppedLogsInSnapshot) {
     TempDir dir;
-    const std::string fifoPath = dir.path + "/burst.fifo";
+    ASSERT_TRUE(dir.valid());
+    const std::string fifoPath = (dir.path() / "burst.fifo").string();
     ASSERT_EQ(::mkfifo(fifoPath.c_str(), 0600), 0);
 
     const int readFd = ::open(fifoPath.c_str(), O_RDONLY | O_NONBLOCK);
@@ -517,7 +500,6 @@ TEST(ObservabilityIntegrationTest, BurstLoggingUnderMultiLoopPreservesMonotonicD
     stopDrain.store(true, std::memory_order_release);
     drainer.join();
     ::close(readFd);
-    ::unlink(fifoPath.c_str());
 
     const MetricsSnapshot snap = server.metricsSnapshot();
     EXPECT_GT(snap.totalDroppedLogs, 0U);
