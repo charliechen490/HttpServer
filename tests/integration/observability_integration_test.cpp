@@ -405,17 +405,18 @@ TEST(ObservabilityIntegrationTest, BurstLoggingUnderMultiLoopPreservesMonotonicD
     const std::string fifoPath = (dir.path() / "burst.fifo").string();
     ASSERT_EQ(::mkfifo(fifoPath.c_str(), 0600), 0);
 
-    const int readFd = ::open(fifoPath.c_str(), O_RDONLY | O_NONBLOCK);
-    ASSERT_GE(readFd, 0);
+    const ScopedFd reader(::open(fifoPath.c_str(), O_RDONLY | O_NONBLOCK));
+    ASSERT_GE(reader.fd, 0);
 #ifdef F_SETPIPE_SZ
-    (void)::fcntl(readFd, F_SETPIPE_SZ, 4096);
+    (void)::fcntl(reader.fd, F_SETPIPE_SZ, 4096);
 #endif
-    const int fillFd = ::open(fifoPath.c_str(), O_WRONLY | O_NONBLOCK);
-    ASSERT_GE(fillFd, 0);
-    const std::string filler(4096, 'Q');
-    while (::write(fillFd, filler.data(), filler.size()) > 0) {
+    {
+        const ScopedFd fillFd(::open(fifoPath.c_str(), O_WRONLY | O_NONBLOCK));
+        ASSERT_GE(fillFd.fd, 0);
+        const std::string filler(4096, 'Q');
+        while (::write(fillFd.fd, filler.data(), filler.size()) > 0) {
+        }
     }
-    ::close(fillFd);
 
     AsyncLoggerConfig logCfg;
     logCfg.mode = LogMode::kAsync;
@@ -481,13 +482,14 @@ TEST(ObservabilityIntegrationTest, BurstLoggingUnderMultiLoopPreservesMonotonicD
     done.store(true, std::memory_order_release);
     observer.join();
 
-    ASSERT_TRUE(waitUntilActiveConnectionsZero(server, std::chrono::milliseconds(1500)));
+    // On failure, still drain the FIFO and stop the logger before leaving the test.
+    EXPECT_TRUE(waitUntilActiveConnectionsZero(server, std::chrono::milliseconds(1500)));
     server.stop();
     server.wait();
 
     // Drain FIFO so logger->stop() unblocks and flushes final summary cleanly.
     std::atomic<bool> stopDrain{false};
-    std::thread drainer([readFd, &stopDrain]() {
+    std::thread drainer([readFd = reader.fd, &stopDrain]() {
         char buf[4096];
         while (!stopDrain.load(std::memory_order_acquire)) {
             if (::read(readFd, buf, sizeof(buf)) <= 0) {
@@ -499,7 +501,6 @@ TEST(ObservabilityIntegrationTest, BurstLoggingUnderMultiLoopPreservesMonotonicD
     logger->stop();
     stopDrain.store(true, std::memory_order_release);
     drainer.join();
-    ::close(readFd);
 
     const MetricsSnapshot snap = server.metricsSnapshot();
     EXPECT_GT(snap.totalDroppedLogs, 0U);
