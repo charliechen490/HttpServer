@@ -288,6 +288,6 @@ public:
 };
 ```
 
-可选的全局访问日志中间件。跨 `next()` 使用 `steady_clock` 测量请求耗时，对方法、路径等不可信字段执行 `sanitizeLogField()` 清洗后写入 `AsyncLogger`。`logger` 为空时 `validate()` 返回 `false`。
+可选的全局访问日志中间件。跨 `next()` 使用 `steady_clock` 测量请求耗时，对路径等字段执行 `sanitizeLogField()` 清洗，并对双引号包裹字段（`ua="..."`）同时转义反斜杠 `\` 与双引号 `"` 以阻断引号闭合与字段注入；下游抛出未处理异常时仍会记录一条 `status=500` 的访问日志再重新抛出给异常隔离层（不漏记也不重复输出）。`logger` 为空时 `validate()` 返回 `false`。
 
 相关概念：[双缓冲异步日志 AsyncLogger](../learn/05-session-and-observability.md#async-logger)。

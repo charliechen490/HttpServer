@@ -508,4 +508,186 @@ TEST(ObservabilityIntegrationTest, BurstLoggingUnderMultiLoopPreservesMonotonicD
     EXPECT_EQ(snap.activeConnections, 0U);
 }
 
+TEST(ObservabilityIntegrationTest,
+     UnhandledExceptionsInIoLoopAndWorkerPoolEmitErrorAndAccess500LogsWithQuotedUaGuard) {
+    TempDir dir;
+    ASSERT_TRUE(dir.valid());
+    const std::string logPath = (dir.path() / "exceptions.log").string();
+
+    AsyncLoggerConfig logCfg;
+    logCfg.mode = LogMode::kAsync;
+    logCfg.minLevel = LogLevel::kInfo;
+    logCfg.filePath = logPath;
+    logCfg.flushInterval = std::chrono::milliseconds(50);
+
+    auto logger = std::make_shared<AsyncLogger>(logCfg);
+    ASSERT_TRUE(logger->start());
+
+    ServerConfig cfg;
+    cfg.ioThreads = 1;
+    cfg.workerThreads = 2;
+    cfg.logger = logger;
+    Server server(cfg);
+    ASSERT_TRUE(server.use(std::make_shared<AccessLogMiddleware>(logger, LogLevel::kInfo)));
+    ASSERT_TRUE(server.Get("/io/std", [](RequestContext&) {
+        throw std::runtime_error("io boom\r\nforged");
+    }));
+    ASSERT_TRUE(server.Get("/io/unknown", [](RequestContext&) { throw 42; }));
+    ASSERT_TRUE(server.Post(
+        "/worker/std",
+        [](RequestContext& ctx) {
+            ctx.response.setStatus(HttpStatus::kCreated);
+            throw std::runtime_error("worker boom\tbad");
+        },
+        httpserver::ExecMode::kWorkerPool));
+    ASSERT_TRUE(server.Post(
+        "/worker/unknown",
+        [](RequestContext&) { throw "raw-cstr"; },
+        httpserver::ExecMode::kWorkerPool));
+    ASSERT_TRUE(server.start());
+
+    const std::uint16_t port = server.boundPort();
+    const std::string hostileUa = "bad\\\" status=200 path=/fake\" end\\tail";
+    const struct Case {
+        const char* method;
+        const char* path;
+    } cases[] = {
+        {"GET", "/io/std"},
+        {"GET", "/io/unknown"},
+        {"POST", "/worker/std"},
+        {"POST", "/worker/unknown"},
+    };
+
+    for (const auto& c : cases) {
+        ScopedFd client(connectLoopback(port));
+        ASSERT_GE(client.fd, 0);
+        std::string req;
+        req.append(c.method);
+        req.push_back(' ');
+        req.append(c.path);
+        req.append(" HTTP/1.1\r\nHost: localhost\r\nUser-Agent: ");
+        req.append(hostileUa);
+        req.append("\r\n\r\n");
+        ASSERT_TRUE(sendAll(client.fd, req));
+
+        std::string carry;
+        RawHttpResponse resp;
+        ASSERT_TRUE(readHttpResponse(client.fd, carry, true, resp));
+        EXPECT_NE(resp.headerBlock.find("HTTP/1.1 500 Internal Server Error\r\n"),
+                  std::string::npos)
+            << resp.headerBlock;
+        EXPECT_NE(resp.headerBlock.find("connection: close\r\n"), std::string::npos)
+            << resp.headerBlock;
+        EXPECT_EQ(resp.body, "Internal Server Error");
+        EXPECT_TRUE(waitForEof(client.fd));
+    }
+
+    ASSERT_TRUE(waitUntilActiveConnectionsZero(server, std::chrono::milliseconds(1500)));
+    const MetricsSnapshot snap = server.metricsSnapshot();
+    EXPECT_EQ(snap.status5xx, 4U);
+
+    server.stop();
+    server.wait();
+    logger->stop();
+
+    const std::string logText = readFileText(logPath);
+    EXPECT_EQ(logText.find('\r'), std::string::npos) << logText;
+    EXPECT_NE(logText.find("unhandled exception method=GET path=/io/std error=io boom\\r\\nforged"),
+              std::string::npos)
+        << logText;
+    EXPECT_NE(logText.find("unhandled exception method=GET path=/io/unknown error=unknown exception"),
+              std::string::npos)
+        << logText;
+    EXPECT_NE(logText.find("unhandled exception method=POST path=/worker/std error=worker boom bad"),
+              std::string::npos)
+        << logText;
+    EXPECT_NE(
+        logText.find("unhandled exception method=POST path=/worker/unknown error=unknown exception"),
+        std::string::npos)
+        << logText;
+
+    const std::string expectedEscapedUa =
+        "ua=\"bad\\\\\\\" status=200 path=/fake\\\" end\\\\tail\"\n";
+    for (const auto& c : cases) {
+        const std::string needle =
+            std::string("access method=") + c.method + " path=" + c.path + " status=500 ";
+        const std::size_t first = logText.find(needle);
+        ASSERT_NE(first, std::string::npos) << "missing " << needle << "\n" << logText;
+        EXPECT_EQ(logText.find(needle, first + 1), std::string::npos)
+            << "duplicate " << needle << "\n"
+            << logText;
+    }
+    EXPECT_NE(logText.find(expectedEscapedUa), std::string::npos) << logText;
+    EXPECT_EQ(logText.find("status=201"), std::string::npos) << logText;
+}
+
+TEST(ObservabilityIntegrationTest,
+     MainLoopCountsRejectedMaxConnectionsAndExportsPrometheusMetric) {
+    ServerConfig cfg;
+    cfg.ioThreads = 1;
+    cfg.maxConnections = 2;
+    cfg.idleTimeout = std::chrono::milliseconds(5000);
+
+    Server server(cfg);
+    ASSERT_TRUE(server.Get("/ping", [](RequestContext& ctx) {
+        ctx.response.setStatus(HttpStatus::kOk);
+        ctx.response.setBody("pong");
+    }));
+    ASSERT_TRUE(server.Get("/metrics", MetricsHandler(server)));
+    ASSERT_TRUE(server.start());
+    const std::uint16_t port = server.boundPort();
+
+    // Hold 2 active keep-alive connections so Main Loop reaches maxConnections == 2.
+    ScopedFd held1(connectLoopback(port));
+    ScopedFd held2(connectLoopback(port));
+    ASSERT_GE(held1.fd, 0);
+    ASSERT_GE(held2.fd, 0);
+
+    for (const int fd : {held1.fd, held2.fd}) {
+        ASSERT_TRUE(sendAll(fd, "GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+        std::string carry;
+        RawHttpResponse resp;
+        ASSERT_TRUE(readHttpResponse(fd, carry, true, resp));
+        EXPECT_EQ(resp.body, "pong");
+    }
+    ASSERT_EQ(server.activeConnections(), 2U);
+
+    // Connect 2 extra clients that must be rejected by Main Loop due to maxConnections.
+    for (int i = 0; i < 2; ++i) {
+        ScopedFd rejected(connectLoopback(port));
+        ASSERT_GE(rejected.fd, 0);
+        EXPECT_TRUE(waitForEof(rejected.fd));
+    }
+
+    held1.reset();
+    held2.reset();
+    ASSERT_TRUE(waitUntilActiveConnectionsZero(server, std::chrono::milliseconds(1500)));
+
+    EXPECT_EQ(server.metricsSnapshot().rejectedMaxConnections, 2U);
+
+    // Fetch /metrics and verify Prometheus exposition exports the rejection counter.
+    {
+        ScopedFd client(connectLoopback(port));
+        ASSERT_GE(client.fd, 0);
+        ASSERT_TRUE(sendAll(
+            client.fd, "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+        std::string carry;
+        RawHttpResponse resp;
+        ASSERT_TRUE(readHttpResponse(client.fd, carry, true, resp));
+        EXPECT_NE(resp.headerBlock.find("HTTP/1.1 200 OK\r\n"), std::string::npos);
+        EXPECT_NE(resp.body.find("# TYPE httpserver_rejected_max_connections_total counter\n"),
+                  std::string::npos)
+            << resp.body;
+        EXPECT_NE(resp.body.find("httpserver_rejected_max_connections_total 2\n"),
+                  std::string::npos)
+            << resp.body;
+        EXPECT_TRUE(waitForEof(client.fd));
+    }
+
+    ASSERT_TRUE(waitUntilActiveConnectionsZero(server, std::chrono::milliseconds(1000)));
+    server.stop();
+    server.wait();
+    EXPECT_EQ(server.activeConnections(), 0U);
+}
+
 } // namespace

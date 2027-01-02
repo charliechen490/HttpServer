@@ -79,6 +79,14 @@ std::string formatPrometheusMetrics(const MetricsSnapshot& snapshot) {
     appendMetricSample(out, "httpserver_rejected_503_total", snapshot.rejected503);
 
     appendMetricHeader(
+        out,
+        "httpserver_rejected_max_connections_total",
+        "Total connections rejected due to maxConnections limit.",
+        "counter");
+    appendMetricSample(
+        out, "httpserver_rejected_max_connections_total", snapshot.rejectedMaxConnections);
+
+    appendMetricHeader(
         out, "httpserver_emfile_backoffs_total", "Total EMFILE/ENFILE accept backoff events.", "counter");
     appendMetricSample(out, "httpserver_emfile_backoffs_total", snapshot.emfileBackoffs);
 

@@ -1,3 +1,5 @@
+#include "httpserver/log/async_logger.h"
+#include "httpserver/middleware/access_log_middleware.h"
 #include "httpserver/middleware/middleware.h"
 #include "net/shared_server_state.h"
 #include "net/worker_pool.h"
@@ -8,6 +10,8 @@
 #include <chrono>
 #include <future>
 #include <memory>
+#include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -202,6 +206,104 @@ TEST(WorkerPoolUnitTest, ConcurrentSubmissionsNeverExceedCap) {
               100U);
     EXPECT_LE(maxObserved.load(std::memory_order_relaxed), kCap);
     EXPECT_EQ(state->outstandingWorkerTasks.value.load(std::memory_order_acquire), 0U);
+}
+
+TEST(WorkerPoolUnitTest, LogsErrorWithSanitizedPathAndAccess500OnUnhandledExceptions) {
+    httpserver::AsyncLoggerConfig logCfg;
+    logCfg.mode = httpserver::LogMode::kSyncStderr;
+    logCfg.minLevel = httpserver::LogLevel::kInfo;
+    auto logger = std::make_shared<httpserver::AsyncLogger>(logCfg);
+    ASSERT_TRUE(logger->start());
+
+    auto state = std::make_shared<SharedServerState>(1);
+    MiddlewareChain chain;
+    ASSERT_TRUE(chain.use(
+        std::make_shared<httpserver::AccessLogMiddleware>(logger, httpserver::LogLevel::kInfo)));
+    ASSERT_TRUE(chain.freeze());
+
+    WorkerPool pool(1, 4, state);
+    pool.start();
+
+    Handler throwStd = [](RequestContext& ctx) {
+        ctx.response.setStatus(HttpStatus::kOk);
+        throw std::runtime_error("worker\nbroke");
+    };
+    Handler throwUnknown = [](RequestContext&) { throw 99; };
+
+    testing::internal::CaptureStderr();
+    {
+        httpserver::HttpRequest req1;
+        req1.setMethod(httpserver::HttpMethod::kPost);
+        req1.setRawPath("/worker/crash\r\nINJECT");
+
+        WorkerTask t1;
+        t1.connId = 1;
+        t1.requestSeq = 1;
+        t1.middlewareChain = &chain;
+        t1.handler = &throwStd;
+        t1.logger = logger;
+        t1.ctx = RequestContext(std::move(req1));
+        t1.cancelToken = std::make_shared<std::atomic<bool>>(false);
+        t1.ctx.bindCancellationToken(t1.cancelToken);
+        ASSERT_TRUE(pool.trySubmit(std::move(t1)));
+
+        httpserver::HttpRequest req2;
+        req2.setMethod(httpserver::HttpMethod::kDelete);
+        req2.setRawPath("/worker/unknown");
+
+        WorkerTask t2;
+        t2.connId = 2;
+        t2.requestSeq = 1;
+        t2.middlewareChain = &chain;
+        t2.handler = &throwUnknown;
+        t2.logger = logger;
+        t2.ctx = RequestContext(std::move(req2));
+        t2.cancelToken = std::make_shared<std::atomic<bool>>(false);
+        t2.ctx.bindCancellationToken(t2.cancelToken);
+        ASSERT_TRUE(pool.trySubmit(std::move(t2)));
+
+        pool.beginDrain(WorkerPool::Clock::now() + std::chrono::seconds(5));
+        pool.join();
+    }
+    const std::string output = testing::internal::GetCapturedStderr();
+
+    EXPECT_NE(
+        output.find("[ERROR]"), std::string::npos) << output;
+    EXPECT_NE(
+        output.find("unhandled exception method=POST path=/worker/crash\\r\\nINJECT error=worker\\nbroke"),
+        std::string::npos)
+        << output;
+    EXPECT_NE(
+        output.find("unhandled exception method=DELETE path=/worker/unknown error=unknown exception"),
+        std::string::npos)
+        << output;
+    EXPECT_NE(
+        output.find("access method=POST path=/worker/crash\\r\\nINJECT status=500 "),
+        std::string::npos)
+        << output;
+    EXPECT_NE(
+        output.find("access method=DELETE path=/worker/unknown status=500 "),
+        std::string::npos)
+        << output;
+    EXPECT_EQ(output.find('\r'), std::string::npos) << output;
+    EXPECT_EQ(state->outstandingWorkerTasks.value.load(std::memory_order_acquire), 0U);
+
+    // Direct executeChainIsolated sanity check for clean 500 + closeConnection without logger.
+    {
+        MiddlewareChain emptyChain;
+        ASSERT_TRUE(emptyChain.freeze());
+        httpserver::HttpRequest req;
+        req.setMethod(httpserver::HttpMethod::kGet);
+        req.setRawPath("/direct");
+        RequestContext ctx(std::move(req));
+        ctx.response.setBody("sensitive");
+        httpserver::detail::executeChainIsolated(emptyChain, ctx, throwStd, nullptr);
+        EXPECT_EQ(ctx.response.status(), HttpStatus::kInternalServerError);
+        EXPECT_TRUE(ctx.response.closeConnection());
+        EXPECT_EQ(ctx.response.body(), "Internal Server Error");
+    }
+
+    logger->stop();
 }
 
 } // namespace

@@ -1,11 +1,50 @@
 #include "net/worker_pool.h"
 
 #include "httpserver/http/http_types.h"
+#include "httpserver/log/async_logger.h"
 #include "net/event_loop.h"
 
+#include <exception>
+#include <string>
+#include <string_view>
 #include <utility>
 
 namespace httpserver::detail {
+namespace {
+
+void setGenericInternalServerError(RequestContext& ctx) {
+    ctx.response = HttpResponse{};
+    ctx.response.setStatus(HttpStatus::kInternalServerError);
+    ctx.response.setCloseConnection(true);
+    ctx.response.setBody(std::string(defaultReasonPhrase(HttpStatus::kInternalServerError)));
+}
+
+void logUnhandledException(AsyncLogger* logger,
+                           const RequestContext& ctx,
+                           std::string_view summary) noexcept {
+    if (logger == nullptr || !logger->shouldLog(LogLevel::kError)) {
+        return;
+    }
+    try {
+        const std::string_view method = httpMethodToString(ctx.request.method());
+        const std::string sanitizedPath = sanitizeLogField(ctx.request.rawPath());
+        const std::string sanitizedError = sanitizeLogField(
+            summary.empty() ? std::string_view("std::exception") : summary);
+
+        std::string msg;
+        msg.reserve(48 + method.size() + sanitizedPath.size() + sanitizedError.size());
+        msg.append("unhandled exception method=");
+        msg.append(method);
+        msg.append(" path=");
+        msg.append(sanitizedPath);
+        msg.append(" error=");
+        msg.append(sanitizedError);
+        logger->error(msg);
+    } catch (...) {
+    }
+}
+
+} // namespace
 
 WorkerPool::WorkerPool(std::size_t threadCount,
                        std::size_t maxOutstandingTasks,
@@ -133,7 +172,8 @@ void WorkerPool::workerMain() {
         }
 
         if (task.middlewareChain != nullptr && task.handler != nullptr) {
-            executeChainIsolated(*task.middlewareChain, task.ctx, *task.handler);
+            executeChainIsolated(
+                *task.middlewareChain, task.ctx, *task.handler, task.logger.get());
         }
 
         if (task.originLoop != nullptr) {
@@ -150,14 +190,18 @@ void WorkerPool::workerMain() {
 
 void executeChainIsolated(const MiddlewareChain& chain,
                           RequestContext& ctx,
-                          const Handler& handler) {
+                          const Handler& handler,
+                          AsyncLogger* logger) {
     try {
         chain.execute(ctx, handler);
+    } catch (const std::exception& ex) {
+        const char* what = ex.what();
+        logUnhandledException(
+            logger, ctx, what != nullptr ? std::string_view(what) : std::string_view{});
+        setGenericInternalServerError(ctx);
     } catch (...) {
-        ctx.response = HttpResponse{};
-        ctx.response.setStatus(HttpStatus::kInternalServerError);
-        ctx.response.setCloseConnection(true);
-        ctx.response.setBody(std::string(defaultReasonPhrase(HttpStatus::kInternalServerError)));
+        logUnhandledException(logger, ctx, "unknown exception");
+        setGenericInternalServerError(ctx);
     }
 }
 

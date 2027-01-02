@@ -67,6 +67,7 @@ struct WorkerTask {
     std::uint64_t requestSeq = 0;
     const MiddlewareChain* middlewareChain = nullptr;
     const Handler* handler = nullptr;
+    std::shared_ptr<AsyncLogger> logger;
     RequestContext ctx;
     std::shared_ptr<std::atomic<bool>> cancelToken;
     OffloadQuotaLease quotaLease;
@@ -129,10 +130,12 @@ private:
 };
 
 // Runs the onion chain + terminal handler; any escaping exception is isolated by
-// replacing ctx.response with a clean generic 500 that closes the connection.
+// replacing ctx.response with a clean generic 500 that closes the connection, and
+// emitting an ERROR diagnostic log when logger is configured.
 // Shared by the IoLoop (Connection) and WorkerPool execution paths.
 void executeChainIsolated(const MiddlewareChain& chain,
                           RequestContext& ctx,
-                          const Handler& handler);
+                          const Handler& handler,
+                          AsyncLogger* logger = nullptr);
 
 } // namespace httpserver::detail

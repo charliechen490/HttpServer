@@ -49,6 +49,7 @@ struct alignas(64) LoopMetrics {
     SingleWriterCounter writeStallTimeouts;
     SingleWriterCounter workerTimeouts;
     SingleWriterCounter rejected503;
+    SingleWriterCounter rejectedMaxConnections;
     SingleWriterCounter emfileBackoffs;
 
     void recordResponse(HttpStatus status) noexcept {
@@ -86,6 +87,7 @@ struct alignas(64) LoopMetrics {
         writeStallTimeouts.reset();
         workerTimeouts.reset();
         rejected503.reset();
+        rejectedMaxConnections.reset();
         emfileBackoffs.reset();
     }
 };
