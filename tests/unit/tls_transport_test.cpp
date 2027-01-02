@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
@@ -255,6 +256,11 @@ TEST(TlsTransportTest, ValidatesTlsContextConfigurationAndOptions) {
     EXPECT_EQ(mode & SSL_MODE_ENABLE_PARTIAL_WRITE, 0L);
     EXPECT_EQ(mode & SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER, 0L);
 
+    // Non-interactive password callback MUST be installed on the underlying SSL_CTX.
+    SSL_CTX* rawCtx = SSL_get_SSL_CTX(ssl);
+    ASSERT_NE(rawCtx, nullptr);
+    EXPECT_NE(SSL_CTX_get_default_passwd_cb(rawCtx), nullptr);
+
     // Lazy 16 KiB inflight chunk must NOT be allocated before first write.
     EXPECT_FALSE(tls->hasInflightChunkAllocated());
     const TransportStep initial = tls->state();
@@ -270,6 +276,26 @@ TEST(TlsTransportTest, ValidatesTlsContextConfigurationAndOptions) {
     EXPECT_EQ(early.status, TransportStatus::kError);
     EXPECT_EQ(early.phase, TransportPhase::kHandshaking);
     EXPECT_FALSE(tls->hasInflightChunkAllocated());
+}
+
+TEST(TlsTransportTest, RejectsEncryptedPrivateKeyWithoutInteractivePrompt) {
+    TempTlsCertFiles certs;
+    ASSERT_TRUE(certs.valid());
+
+    TlsConfig cfg;
+    cfg.certChainFile = certs.certPath();
+    cfg.privateKeyFile = certs.encryptedKeyPath();
+
+    std::string err;
+    const auto start = std::chrono::steady_clock::now();
+    auto ctx = TlsContext::create(cfg, &err);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+
+    EXPECT_EQ(ctx, nullptr);
+    EXPECT_FALSE(err.empty());
+    EXPECT_NE(err.find("SSL_CTX_use_PrivateKey_file"), std::string::npos) << err;
+    EXPECT_NE(err.find("passphrase"), std::string::npos) << err;
+    EXPECT_LT(elapsed, std::chrono::seconds(2));
 }
 
 TEST(TlsTransportTest, HandshakesWithOneByteFragmentationOnTls12AndTls13) {
@@ -794,6 +820,142 @@ TEST(TlsTransportTest, EnforcesWriteWantReadInvariantAndClosingWireDiscardToggle
         pair.client->feedWire(drainBuffer(pair.serverWireOut));
         (void)pair.client->readPlaintext();
         EXPECT_TRUE(pair.client->receivedCloseNotify());
+    }
+}
+
+struct WbioReadObserverState {
+    const char* rangeBegin = nullptr;
+    const char* rangeEnd = nullptr;
+    std::size_t readCalls = 0;
+    std::size_t outsideRangeCalls = 0;
+};
+
+WbioReadObserverState* gWbioReadObserver = nullptr;
+
+long observeWbioReadCallback(BIO* /*bio*/,
+                             int oper,
+                             const char* argp,
+                             std::size_t /*len*/,
+                             int /*argi*/,
+                             long /*argl*/,
+                             int ret,
+                             std::size_t* /*processed*/) {
+    if (oper == BIO_CB_READ && gWbioReadObserver != nullptr) {
+        ++gWbioReadObserver->readCalls;
+        if (std::less<const char*>{}(argp, gWbioReadObserver->rangeBegin) ||
+            std::greater_equal<const char*>{}(argp, gWbioReadObserver->rangeEnd)) {
+            ++gWbioReadObserver->outsideRangeCalls;
+        }
+    }
+    return ret;
+}
+
+class ScopedWbioReadObserver {
+public:
+    ScopedWbioReadObserver(BIO* bio, WbioReadObserverState& state) noexcept : bio_(bio) {
+        gWbioReadObserver = &state;
+        BIO_set_callback_ex(bio_, observeWbioReadCallback);
+    }
+
+    ~ScopedWbioReadObserver() { reset(); }
+
+    ScopedWbioReadObserver(const ScopedWbioReadObserver&) = delete;
+    ScopedWbioReadObserver& operator=(const ScopedWbioReadObserver&) = delete;
+
+    void reset() noexcept {
+        if (bio_ != nullptr) {
+            BIO_set_callback_ex(bio_, nullptr);
+            bio_ = nullptr;
+            gWbioReadObserver = nullptr;
+        }
+    }
+
+private:
+    BIO* bio_ = nullptr;
+};
+
+TEST(TlsTransportTest, ZeroCopyWbioDrainAndDirectAppReadPreserveLimitsAndRetries) {
+    TempTlsCertFiles certs;
+    ASSERT_TRUE(certs.valid());
+
+    // 1. drainWbio writes directly into wireOutput's writable slice without a 16 KiB stack bounce.
+    {
+        TlsTransportLimits limits;
+        limits.maxWriteBufferBytes = 128 * 1024;
+        limits.ciphertextPacingWaterMark = 64 * 1024;
+
+        TlsTestPair pair;
+        ASSERT_TRUE(createPair(
+            certs, TlsVersion::kTls1_3, TLS1_3_VERSION, TLS1_3_VERSION, limits, pair));
+        performHandshake(pair);
+
+        Buffer wireOut(64 * 1024);
+        const char* outBegin = wireOut.writableData();
+        const char* outEnd = outBegin + wireOut.writableBytes();
+        ASSERT_NE(outBegin, nullptr);
+
+        WbioReadObserverState obs;
+        obs.rangeBegin = outBegin;
+        obs.rangeEnd = outEnd;
+        ScopedWbioReadObserver guard(pair.server->nativeWbioForTest(), obs);
+
+        const std::string payload(24 * 1024, 'K');
+        const TransportStep ws = pair.server->writePlaintext(payload, wireOut);
+        EXPECT_EQ(ws.status, TransportStatus::kOk);
+        EXPECT_GT(obs.readCalls, 0U);
+        EXPECT_EQ(obs.outsideRangeCalls, 0U);
+        EXPECT_FALSE(wireOut.empty());
+
+        guard.reset();
+
+        pair.client->feedWire(drainBuffer(wireOut));
+        EXPECT_EQ(pair.client->readPlaintext(), payload);
+    }
+
+    // 2. readAppData decrypts directly into appInput without over-allocating small requests
+    //    and handles compaction + multi-record (>32 KiB) fragmented payloads cleanly.
+    {
+        TlsTestPair pair;
+        ASSERT_TRUE(createPair(
+            certs, TlsVersion::kTls1_3, TLS1_3_VERSION, TLS1_3_VERSION, TlsTransportLimits{}, pair));
+        performHandshake(pair);
+
+        ASSERT_EQ(pair.serverAppIn.capacity(), 0U);
+
+        const std::string smallReq(200, 'S');
+        ASSERT_TRUE(pair.client->writePlaintext(smallReq));
+        pair.serverWireIn.append(pair.client->drainWire());
+        const TransportStep s1 =
+            pair.server->onWireInput(pair.serverWireIn, pair.serverAppIn, pair.serverWireOut);
+        EXPECT_EQ(s1.status, TransportStatus::kOk);
+        EXPECT_EQ(pair.serverAppIn.readableView(), smallReq);
+        EXPECT_EQ(pair.serverAppIn.size(), Buffer::kInitialSize);
+
+        // Partial retrieve creates front prependable room; next read compacts cleanly.
+        pair.serverAppIn.retrieve(150);
+        const std::string nextReq(3800, 'M');
+        ASSERT_TRUE(pair.client->writePlaintext(nextReq));
+        pair.serverWireIn.append(pair.client->drainWire());
+        const TransportStep s2 =
+            pair.server->onWireInput(pair.serverWireIn, pair.serverAppIn, pair.serverWireOut);
+        EXPECT_EQ(s2.status, TransportStatus::kOk);
+        EXPECT_EQ(pair.serverAppIn.readableView(), std::string(50, 'S') + nextReq);
+        EXPECT_EQ(pair.serverAppIn.size(), Buffer::kInitialSize);
+
+        pair.serverAppIn.retrieveAll();
+
+        // Multi-record payload (>32 KiB) delivered in fragmented chunks.
+        const std::string largeReq(40 * 1024, 'L');
+        ASSERT_TRUE(pair.client->writePlaintext(largeReq));
+        const std::string wire = pair.client->drainWire();
+        for (std::size_t off = 0; off < wire.size(); off += 137) {
+            const std::size_t chunk = std::min<std::size_t>(137, wire.size() - off);
+            pair.serverWireIn.append(wire.data() + off, chunk);
+            const TransportStep st =
+                pair.server->onWireInput(pair.serverWireIn, pair.serverAppIn, pair.serverWireOut);
+            ASSERT_EQ(st.status, TransportStatus::kOk);
+        }
+        EXPECT_EQ(pair.serverAppIn.readableView(), largeReq);
     }
 }
 

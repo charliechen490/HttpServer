@@ -1,4 +1,6 @@
 #include "httpserver/http/request_context.h"
+#include "httpserver/log/async_logger.h"
+#include "httpserver/middleware/access_log_middleware.h"
 #include "httpserver/middleware/middleware.h"
 #include "httpserver/router/router.h"
 #include "httpserver/transport/tls_config.h"
@@ -15,6 +17,7 @@
 
 #include <cerrno>
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -2238,6 +2241,251 @@ TEST(ConnectionUnitTest, SharedLoopScratchBufferStaysIsolatedAcrossConnectionsAn
               "content-length: 2\r\n"
               "\r\n"
               "ok");
+}
+
+TEST(ConnectionUnitTest, IoLoopUnhandledExceptionLogsErrorAndAccess500AndClosesConnection) {
+    httpserver::AsyncLoggerConfig logCfg;
+    logCfg.mode = httpserver::LogMode::kSyncStderr;
+    logCfg.minLevel = httpserver::LogLevel::kInfo;
+    auto logger = std::make_shared<httpserver::AsyncLogger>(logCfg);
+    ASSERT_TRUE(logger->start());
+
+    // 1. Handler throws std::runtime_error with control chars in message.
+    {
+        ServerConfig cfg;
+        cfg.logger = logger;
+        cfg.shutdownTimeout = std::chrono::milliseconds(0);
+        PlainConnectionHarness h(cfg);
+        ASSERT_TRUE(h.middleware.use(
+            std::make_shared<httpserver::AccessLogMiddleware>(logger, httpserver::LogLevel::kInfo)));
+        ASSERT_TRUE(h.router.addRoute(HttpMethod::kPost, "/boom/std", [](RequestContext& ctx) {
+            ctx.response.setStatus(HttpStatus::kOk);
+            ctx.response.setBody("secret");
+            throw std::runtime_error("db failure\r\nforged");
+        }));
+        h.init();
+        h.conn->start();
+
+        testing::internal::CaptureStderr();
+        h.host->pushInbound("POST /boom/std HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        h.conn->handleEvent(kEventRead);
+        const std::string output = testing::internal::GetCapturedStderr();
+
+        const std::string out = h.host->takeOutbound();
+        EXPECT_NE(out.find("HTTP/1.1 500 Internal Server Error\r\n"), std::string::npos) << out;
+        EXPECT_NE(out.find("connection: close\r\n"), std::string::npos) << out;
+        EXPECT_EQ(out.find("secret"), std::string::npos) << out;
+        EXPECT_EQ(out.find("db failure"), std::string::npos) << out;
+        EXPECT_TRUE(h.conn->isClosed());
+
+        EXPECT_NE(output.find("[ERROR]"), std::string::npos) << output;
+        EXPECT_NE(output.find("method=POST"), std::string::npos) << output;
+        EXPECT_NE(output.find("path=/boom/std"), std::string::npos) << output;
+        EXPECT_NE(output.find("db failure\\r\\nforged"), std::string::npos) << output;
+        EXPECT_EQ(output.find('\r'), std::string::npos) << output;
+        EXPECT_NE(output.find("access method=POST path=/boom/std status=500 "), std::string::npos)
+            << output;
+    }
+
+    // 2. Middleware throws unknown non-std::exception.
+    {
+        ServerConfig cfg;
+        cfg.logger = logger;
+        cfg.shutdownTimeout = std::chrono::milliseconds(0);
+        PlainConnectionHarness h(cfg);
+        ASSERT_TRUE(h.middleware.use(
+            std::make_shared<httpserver::AccessLogMiddleware>(logger, httpserver::LogLevel::kInfo)));
+        ASSERT_TRUE(h.middleware.use([](RequestContext&, httpserver::Next&) { throw 42; }));
+        ASSERT_TRUE(h.router.addRoute(HttpMethod::kGet, "/boom/unknown", [](RequestContext& ctx) {
+            ctx.response.setStatus(HttpStatus::kOk);
+        }));
+        h.init();
+        h.conn->start();
+
+        testing::internal::CaptureStderr();
+        h.host->pushInbound("GET /boom/unknown HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        h.conn->handleEvent(kEventRead);
+        const std::string output = testing::internal::GetCapturedStderr();
+
+        const std::string out = h.host->takeOutbound();
+        EXPECT_NE(out.find("HTTP/1.1 500 Internal Server Error\r\n"), std::string::npos) << out;
+        EXPECT_NE(out.find("connection: close\r\n"), std::string::npos) << out;
+        EXPECT_TRUE(h.conn->isClosed());
+
+        EXPECT_NE(output.find("[ERROR]"), std::string::npos) << output;
+        EXPECT_NE(output.find("method=GET"), std::string::npos) << output;
+        EXPECT_NE(output.find("path=/boom/unknown"), std::string::npos) << output;
+        EXPECT_NE(output.find("unknown exception"), std::string::npos) << output;
+        EXPECT_NE(output.find("access method=GET path=/boom/unknown status=500 "),
+                  std::string::npos)
+            << output;
+    }
+
+    // 3. Unconfigured logger still isolates exceptions cleanly without crashing.
+    {
+        ServerConfig cfg;
+        cfg.shutdownTimeout = std::chrono::milliseconds(0);
+        PlainConnectionHarness h(cfg);
+        ASSERT_TRUE(h.router.addRoute(HttpMethod::kGet, "/boom/nolog", [](RequestContext&) {
+            throw std::runtime_error("no logger attached");
+        }));
+        h.init();
+        h.conn->start();
+
+        h.host->pushInbound("GET /boom/nolog HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        h.conn->handleEvent(kEventRead);
+
+        const std::string out = h.host->takeOutbound();
+        EXPECT_NE(out.find("HTTP/1.1 500 Internal Server Error\r\n"), std::string::npos) << out;
+        EXPECT_NE(out.find("connection: close\r\n"), std::string::npos) << out;
+        EXPECT_TRUE(h.conn->isClosed());
+    }
+
+    logger->stop();
+}
+
+TEST(ConnectionUnitTest, PlaintextDirectWriteZeroCopyAndTailQueueingPreservesContract) {
+    auto isPointerInRange = [](const char* ptr, const char* begin, const char* end) noexcept {
+        return std::greater_equal<const char*>{}(ptr, begin) &&
+               std::less<const char*>{}(ptr, end);
+    };
+
+    // 1. Queue-empty plaintext response writes directly from responseScratchBuffer
+    //    without copying through wireOutputBuffer_.
+    {
+        httpserver::Buffer sharedScratch(httpserver::Buffer::kInitialSize);
+        const char* scratchBegin = sharedScratch.writableData();
+        const char* scratchEnd = scratchBegin + sharedScratch.writableBytes();
+
+        ServerConfig cfg;
+        cfg.perRoundWriteBudget = 4096;
+        cfg.writeStallTimeout = std::chrono::milliseconds(5000);
+        PlainConnectionHarness h(cfg);
+        ASSERT_TRUE(h.router.Get("/ping", [](RequestContext& ctx) {
+            ctx.response.setStatus(HttpStatus::kOk);
+            ctx.response.setBody("pong");
+        }));
+        h.init();
+        h.host->setSharedResponseScratchBuffer(&sharedScratch);
+        h.conn->start();
+
+        h.host->pushInbound("GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        h.conn->handleEvent(kEventRead);
+
+        EXPECT_EQ(h.host->writeWireCalls(), 1U);
+        ASSERT_NE(h.host->lastWriteDataPtr(), nullptr);
+        EXPECT_TRUE(isPointerInRange(h.host->lastWriteDataPtr(), scratchBegin, scratchEnd));
+        EXPECT_EQ(h.conn->totalOutboundPending(), 0U);
+        EXPECT_EQ(h.host->interestEvents() & kEventWrite, 0U);
+        const std::string out = h.host->takeOutbound();
+        EXPECT_NE(out.find("\r\n\r\npong"), std::string::npos);
+        EXPECT_EQ(h.metrics.totalBytesOut.load(), out.size());
+    }
+
+    // 2. Per-round write budget caps direct write and enqueues only the tail,
+    //    arming writeStallTimeout and flushing the exact remainder on kEventWrite.
+    {
+        httpserver::Buffer sharedScratch(httpserver::Buffer::kInitialSize);
+        const char* scratchBegin = sharedScratch.writableData();
+        const char* scratchEnd = scratchBegin + sharedScratch.writableBytes();
+
+        ServerConfig cfg;
+        cfg.perRoundWriteBudget = 32;
+        cfg.idleTimeout = std::chrono::milliseconds(60000);
+        cfg.writeStallTimeout = std::chrono::milliseconds(4000);
+        PlainConnectionHarness h(cfg);
+        const std::string body(100, 'Q');
+        ASSERT_TRUE(h.router.Get("/chunked", [&body](RequestContext& ctx) {
+            ctx.response.setStatus(HttpStatus::kOk);
+            ctx.response.setBody(body);
+        }));
+        h.init();
+        h.host->setSharedResponseScratchBuffer(&sharedScratch);
+        h.conn->start();
+
+        const auto t0 = h.host->now();
+        h.host->pushInbound("GET /chunked HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        h.conn->handleEvent(kEventRead);
+
+        // First write came directly from scratch and stopped at 32-byte budget.
+        ASSERT_NE(h.host->lastWriteDataPtr(), nullptr);
+        EXPECT_TRUE(isPointerInRange(h.host->lastWriteDataPtr(), scratchBegin, scratchEnd));
+        EXPECT_EQ(h.host->outboundView().size(), 32U);
+        EXPECT_GT(h.conn->totalOutboundPending(), 0U);
+        EXPECT_NE(h.host->interestEvents() & kEventWrite, 0U);
+        ASSERT_TRUE(h.host->activeTimer().has_value());
+        EXPECT_EQ(*h.host->activeTimer(), t0 + cfg.writeStallTimeout);
+
+        // Subsequent kEventWrite flushes queued tail from wireOutputBuffer_ (not scratch).
+        h.host->resetWriteObservation();
+        while (h.conn->totalOutboundPending() > 0) {
+            h.conn->handleEvent(kEventWrite);
+        }
+        ASSERT_NE(h.host->lastWriteDataPtr(), nullptr);
+        EXPECT_FALSE(isPointerInRange(h.host->lastWriteDataPtr(), scratchBegin, scratchEnd));
+        EXPECT_EQ(h.host->interestEvents() & kEventWrite, 0U);
+        const std::string out = h.host->takeOutbound();
+        EXPECT_NE(out.find("\r\n\r\n" + body), std::string::npos);
+        EXPECT_EQ(h.metrics.totalBytesOut.load(), out.size());
+    }
+
+    // 3. Direct send() on empty queue with immediate EAGAIN queues entire buffer and
+    //    subsequent send() on non-empty queue never bypasses FIFO or resets writeStallTimeout.
+    {
+        ServerConfig cfg;
+        cfg.perRoundWriteBudget = 64;
+        cfg.writeStallTimeout = std::chrono::milliseconds(3000);
+        cfg.idleTimeout = std::chrono::milliseconds(60000);
+        PlainConnectionHarness h(cfg);
+        h.init();
+        h.conn->start();
+
+        const auto t0 = h.host->now();
+        h.host->setBlockWrites(true);
+        ASSERT_TRUE(h.conn->send("FIRST-"));
+        EXPECT_EQ(h.conn->totalOutboundPending(), 6U);
+        ASSERT_TRUE(h.host->activeTimer().has_value());
+        EXPECT_EQ(*h.host->activeTimer(), t0 + cfg.writeStallTimeout);
+
+        h.host->advance(std::chrono::milliseconds(1000));
+        h.host->setBlockWrites(false);
+        // Queue is non-empty so direct write MUST NOT bypass queued "FIRST-".
+        ASSERT_TRUE(h.conn->send("SECOND"));
+        EXPECT_TRUE(h.host->outboundView().empty());
+        EXPECT_EQ(h.conn->totalOutboundPending(), 12U);
+        EXPECT_EQ(*h.host->activeTimer(), t0 + cfg.writeStallTimeout);
+
+        h.conn->handleEvent(kEventWrite);
+        EXPECT_EQ(h.host->takeOutbound(), "FIRST-SECOND");
+        EXPECT_EQ(h.conn->totalOutboundPending(), 0U);
+    }
+
+    // 4. TLS connection never bypasses encryption via direct wire write.
+    {
+        httpserver::Buffer sharedScratch(httpserver::Buffer::kInitialSize);
+        const char* scratchBegin = sharedScratch.writableData();
+        const char* scratchEnd = scratchBegin + sharedScratch.writableBytes();
+
+        ServerConfig cfg;
+        TlsConnectionHarness h(cfg);
+        ASSERT_TRUE(h.router.Get("/tls-ping", [](RequestContext& ctx) {
+            ctx.response.setStatus(HttpStatus::kOk);
+            ctx.response.setBody("secret-pong");
+        }));
+        h.init(sharedTestCerts());
+        h.host->setSharedResponseScratchBuffer(&sharedScratch);
+        h.conn->start();
+        MemoryBioTlsClient client;
+        ASSERT_TRUE(client.valid());
+        h.completeHandshake(client);
+
+        h.host->resetWriteObservation();
+        ASSERT_TRUE(client.writePlaintext("GET /tls-ping HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+        const std::string reply = h.exchangeAndRead(client);
+        EXPECT_NE(reply.find("\r\n\r\nsecret-pong"), std::string::npos);
+        ASSERT_NE(h.host->lastWriteDataPtr(), nullptr);
+        EXPECT_FALSE(isPointerInRange(h.host->lastWriteDataPtr(), scratchBegin, scratchEnd));
+    }
 }
 
 } // namespace

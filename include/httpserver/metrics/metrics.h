@@ -22,6 +22,7 @@ struct MetricsSnapshot {
     std::uint64_t writeStallTimeouts = 0;
     std::uint64_t workerTimeouts = 0;
     std::uint64_t rejected503 = 0;
+    std::uint64_t rejectedMaxConnections = 0;
     std::uint64_t emfileBackoffs = 0;
 
     // Cache-line-isolated global real-time gauges / monotonic counters.

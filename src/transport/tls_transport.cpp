@@ -13,7 +13,7 @@ namespace {
 constexpr std::size_t kTlsRecordExpansionAllowance = 512;
 constexpr std::size_t kMaxBioIoChunk =
     static_cast<std::size_t>(std::numeric_limits<int>::max());
-constexpr std::size_t kReadScratchSize = 16 * 1024;
+constexpr std::size_t kMaxReadChunkSize = 16 * 1024;
 constexpr std::size_t kDiscardScratchSize = 8 * 1024;
 
 bool tryAdd(std::size_t a, std::size_t b, std::size_t& out) noexcept {
@@ -246,16 +246,21 @@ bool TlsTransport::drainWbio(Buffer& wireOutput) {
         return false;
     }
 
-    char scratch[kReadScratchSize];
+    wireOutput.ensureWritableBytes(wbioPending);
     std::size_t remaining = wbioPending;
     while (remaining > 0) {
-        const std::size_t chunk = std::min({remaining, sizeof(scratch), kMaxBioIoChunk});
-        const int n = BIO_read(wbio_, scratch, static_cast<int>(chunk));
+        const std::size_t chunk =
+            std::min({remaining, wireOutput.writableBytes(), kMaxBioIoChunk});
+        if (chunk == 0) {
+            break;
+        }
+        const int n = BIO_read(wbio_, wireOutput.writableData(), static_cast<int>(chunk));
         if (n <= 0) {
             break;
         }
-        wireOutput.append(scratch, static_cast<std::size_t>(n));
-        remaining -= static_cast<std::size_t>(n);
+        const std::size_t bytes = static_cast<std::size_t>(n);
+        wireOutput.commitWrite(bytes);
+        remaining -= bytes;
     }
     return true;
 }
@@ -496,15 +501,38 @@ TlsTransport::IoResult TlsTransport::handlePeerCloseNotify(Buffer& wireOutput) {
 TlsTransport::IoResult TlsTransport::readAppData(Buffer& appInput,
                                                  Buffer& wireOutput,
                                                  bool fromEof) {
-    char scratch[kReadScratchSize];
     for (;;) {
+        if (!fromEof && pendingRbioBytes() == 0 && SSL_has_pending(ssl_.get()) == 0 &&
+            (SSL_get_shutdown(ssl_.get()) & SSL_RECEIVED_SHUTDOWN) == 0) {
+            if (!drainWbio(wireOutput)) {
+                return IoResult::kError;
+            }
+            lastReadWantedMoreWire_ = true;
+            return IoResult::kBlocked;
+        }
+
+        const std::size_t sslPending = sslPendingNonNeg(ssl_.get());
+        if (sslPending > 0) {
+            appInput.ensureWritableBytes(sslPending);
+        } else if (appInput.writableBytes() == 0) {
+            appInput.ensureWritableBytes(Buffer::kInitialSize);
+        } else if (appInput.prependableBytes() > 0 &&
+                   appInput.writableBytes() < Buffer::kInitialSize &&
+                   appInput.prependableBytes() + appInput.writableBytes() >=
+                       Buffer::kInitialSize) {
+            appInput.ensureWritableBytes(Buffer::kInitialSize);
+        }
+
+        const std::size_t readCap =
+            sslPending > 0 ? sslPending : std::min(appInput.writableBytes(), kMaxReadChunkSize);
+
         ERR_clear_error();
         std::size_t readBytes = 0;
-        const int ret = SSL_read_ex(ssl_.get(), scratch, sizeof(scratch), &readBytes);
+        const int ret = SSL_read_ex(ssl_.get(), appInput.writableData(), readCap, &readBytes);
         if (ret == 1) {
             lastReadWantedMoreWire_ = false;
             if (readBytes > 0) {
-                appInput.append(scratch, readBytes);
+                appInput.commitWrite(readBytes);
             }
             if (!drainWbio(wireOutput)) {
                 return IoResult::kError;

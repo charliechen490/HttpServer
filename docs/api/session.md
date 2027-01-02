@@ -157,15 +157,19 @@ std::string formatClearCookie(const CookieConfig& config);
 class Session {
 public:
     using Clock = std::chrono::steady_clock;
+    static constexpr std::size_t kDefaultMaxDataBytes = 16U * 1024U;
 
     Session(std::string id,
             Clock::time_point createdAt,
             Clock::time_point expiresAt,
-            std::unordered_map<std::string, std::string> initialData = {});
+            std::unordered_map<std::string, std::string> initialData = {},
+            std::size_t maxDataBytes = kDefaultMaxDataBytes);
 
     const std::string& id() const noexcept;
     Clock::time_point createdAt() const noexcept;
     Clock::time_point expiresAt() const noexcept;
+    std::size_t maxDataBytes() const noexcept;
+    std::size_t dataBytes() const noexcept;
 
     bool tryExtendExpiry(Clock::time_point expected, Clock::time_point newExpiry) noexcept;
 
@@ -184,8 +188,9 @@ public:
 
 跨请求共享的线程安全单用户 Session 实例，不可拷贝。
 
-- **并发纪律**：`id()` 与 `createdAt()` 不可变；`expiresAt()` 与 `tryExtendExpiry()` 通过无锁原子毫秒时间戳访问；键值读写（`get`/`set`/`remove`/`clear`）与销毁状态由对象内部 `std::mutex` 保护，绝不与 `SessionStorage` 分片锁嵌套。
-- **销毁语义**：`markDestroyed()` 或 `snapshotDataAndMarkDestroyed()` 将 Session 置为已销毁后，后续 `set()` / `remove()` / `clear()` 均返回 `false`。
+- **并发纪律**：`id()`、`createdAt()` 与 `maxDataBytes()` 不可变；`expiresAt()` 与 `tryExtendExpiry()` 通过无锁原子毫秒时间戳访问；键值读写（`get`/`set`/`remove`/`clear`/`dataBytes`）与销毁状态由对象内部 `std::mutex` 保护，绝不与 `SessionStorage` 分片锁嵌套。
+- **单会话字节配额**：`set()` 按键值总字节数计账（上限 `maxDataBytes()`，默认 `16 KiB`）；超出上限或发生溢出时返回 `false` 并保持已有键值不受破坏，`remove()` / `clear()` / 缩容更新会实时归还已占字节。
+- **销毁语义**：`markDestroyed()` 或 `snapshotDataAndMarkDestroyed()` 将 Session 置为已销毁并立即清空内部键值容器（`dataBytes()` 归零）；后续 `set()` / `remove()` / `clear()` 均返回 `false`，`get()` 返回 `std::nullopt`，`snapshotData()` 返回空映射。
 
 相关概念：[64 分片线程安全 Session 与严格 Cookie](../learn/05-session-and-observability.md#sharded-session-and-cookie)。
 
@@ -208,9 +213,11 @@ public:
         const std::shared_ptr<Session>& expected,
         Session::Clock::time_point now,
         std::optional<std::chrono::milliseconds> maxLifetime = std::nullopt) = 0;
-    virtual std::size_t sweepShard(std::size_t shardIdx,
-                                   Session::Clock::time_point now,
-                                   std::size_t maxEvict) = 0;
+    virtual std::size_t sweepShard(
+        std::size_t shardIdx,
+        Session::Clock::time_point now,
+        std::size_t maxEvict,
+        std::optional<std::chrono::milliseconds> maxLifetime = std::nullopt) = 0;
 
     virtual std::size_t shardIndexFor(const std::string& id) const noexcept = 0;
     virtual std::size_t shardCount() const noexcept = 0;
@@ -218,7 +225,7 @@ public:
 };
 ```
 
-纯行为的 Session 存储抽象接口，不暴露内部锁或容器实现细节。`put()` 必须保证只插不覆（`try_emplace` 语义）；`removeIfSameAndExpired()` 执行指针身份与过期双校验以防御并发 ABA。
+纯行为的 Session 存储抽象接口，不暴露内部锁或容器实现细节。`put()` 必须保证只插不覆（`try_emplace` 语义）；`removeIfSameAndExpired()` 与 `sweepShard()` 统一按空闲 `expiresAt` 与可选绝对 `maxLifetime` 判定过期，前者额外执行指针身份双校验以防御并发 ABA。
 
 `SessionStorage::activeSessions()` 统计存储条目，包含尚未移除的过期条目。进行中的结构变更全部完成后，计数与实际条目数一致。
 
@@ -245,9 +252,11 @@ public:
         const std::shared_ptr<Session>& expected,
         Session::Clock::time_point now,
         std::optional<std::chrono::milliseconds> maxLifetime = std::nullopt) override;
-    std::size_t sweepShard(std::size_t shardIdx,
-                           Session::Clock::time_point now,
-                           std::size_t maxEvict) override;
+    std::size_t sweepShard(
+        std::size_t shardIdx,
+        Session::Clock::time_point now,
+        std::size_t maxEvict,
+        std::optional<std::chrono::milliseconds> maxLifetime = std::nullopt) override;
 
     std::size_t shardIndexFor(const std::string& id) const noexcept override;
     std::size_t shardCount() const noexcept override;
@@ -273,6 +282,7 @@ struct SessionConfig {
     std::chrono::milliseconds ttl{std::chrono::hours{1}};
     std::chrono::milliseconds maxLifetime{std::chrono::hours{24}};
     std::size_t maxSessions = 100000;
+    std::size_t maxSessionDataBytes = Session::kDefaultMaxDataBytes;
     std::size_t sweepShardsPerSecond = 4;
     std::size_t maxEvictPerShard = 256;
     CookieConfig cookie{};
@@ -280,7 +290,7 @@ struct SessionConfig {
 };
 ```
 
-`SessionManager` 的配置结构，包含空闲超时 `ttl`、绝对最长寿命 `maxLifetime`、全局 Session 上限 `maxSessions`、Main Loop 每秒清理分片数与单分片淘汰上限、Cookie 属性以及用于判断会话过期的可选时钟 `clock`，默认使用 `steady_clock::now`。启用后台清扫时，Main Loop 也会调用该时钟。自定义时钟必须支持并发调用。如果时钟抛出异常，Main Loop 会跳过本轮清扫并按自身单调时钟继续调度。
+`SessionManager` 的配置结构，包含空闲超时 `ttl`、绝对最长寿命 `maxLifetime`、全局 Session 上限 `maxSessions`、单会话键值总字节上限 `maxSessionDataBytes`（默认 `16 KiB`，启动期校验必须 `> 0`）、Main Loop 每秒清理分片数与单分片淘汰上限、Cookie 属性以及用于判断会话过期的可选时钟 `clock`，默认使用 `steady_clock::now`。启用后台清扫时，Main Loop 也会调用该时钟。自定义时钟必须支持并发调用。如果时钟抛出异常，Main Loop 会跳过本轮清扫并按自身单调时钟继续调度。
 
 相关概念：[64 分片线程安全 Session 与严格 Cookie](../learn/05-session-and-observability.md#sharded-session-and-cookie)。
 
@@ -325,15 +335,15 @@ public:
 
 线程安全 Session 管理器，不可拷贝。
 
-传入已有存储前，调用方须等待进行中的结构变更完成。构造时，`SessionManager` 用存储的现有条目数初始化配额计数，默认空存储的初始计数为 `0`。接管期间，所有条目增删（包括 `put()`、`erase()`、惰性淘汰和分片清扫）都须经由该 `SessionManager` 实例，以保持配额计数准确。
+传入已有存储前，调用方须等待进行中的结构变更完成。构造时，`SessionManager` 用存储的现有条目数初始化配额计数，默认空存储的初始计数为 `0`。接管期间，所有条目增删（包括 `put()`、`erase()`、惰性淘汰和分片清扫）都应经由该 `SessionManager` 实例以保持计数精确；同时内部采用饱和扣减、存储条目数下界对齐与静默期校准，即使发生外部存储修改也不会导致计数下溢或永久漂移。
 
 `SessionManager::activeSessions()` 返回已占用的配额槽位数，包含尚未写入存储的预占槽位。
 
 - **`generateSessionId()`**：使用 OpenSSL 3 `RAND_priv_bytes(32)` 生成 64 字符小写十六进制 ID，熵源失败返回 `std::nullopt`。
-- **`createSession()`**：原子 CAS 预占 `maxSessions` 槽位（满时对目标分片执行一次清理重试）；失败时自动回滚预占并返回空指针。
+- **`createSession()`**：原子 CAS 预占 `maxSessions` 槽位（满时对目标分片执行一次按空闲与 `maxLifetime` 双条件淘汰的重试）；失败时自动回滚预占并返回空指针。
 - **`getSession()`**：校验格式、ABA 安全惰性淘汰过期项，并在剩余寿命不足 `ttl / 2` 且有效剩余 `>= 1s` 时经 CAS 滑动续期。
-- **`regenerateId()`**：无嵌套锁轮换 Session ID（重置 `createdAt` 与 `expiresAt`）：先校验旧会话的存储归属、销毁状态和空闲/绝对过期，再为新会话预占槽位。满额时保留旧会话并返回空指针。预占后重新校验旧会话并移除其条目，归还旧槽位，再快照数据、标毁旧会话并写入新会话。过期项经 ABA 安全淘汰。移除失败或写入失败时归还预占槽位。
-- **`sweepNextShards()`**：按轮询游标增量清理指定数量的分片，由 Main Loop 定时驱动。
+- **`regenerateId()`**：无嵌套锁轮换 Session ID（重置 `createdAt` 与 `expiresAt`，保留单会话字节上限 `maxSessionDataBytes`）：先校验旧会话的存储归属、销毁状态和空闲/绝对过期，再为新会话预占槽位。满额时保留旧会话并返回空指针。预占后重新校验旧会话并移除其条目，归还旧槽位，再快照并清空旧会话数据、标毁旧会话并写入新会话。过期项经 ABA 安全淘汰。移除失败或写入失败时归还预占槽位。
+- **`sweepNextShards()`**：按轮询游标增量清理指定数量的分片（统一按空闲 `expiresAt` 或绝对 `maxLifetime` 判定过期），由 Main Loop 定时驱动。
 
 相关概念：[64 分片线程安全 Session 与严格 Cookie](../learn/05-session-and-observability.md#sharded-session-and-cookie)。
 

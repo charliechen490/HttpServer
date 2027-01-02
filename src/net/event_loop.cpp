@@ -313,45 +313,39 @@ void EventLoop::requestFinalExit() noexcept {
     });
 }
 
-void EventLoop::postTask(Task task) noexcept {
+template <typename Queue, typename Item>
+void EventLoop::enqueueAndWake(Queue& queue, Item&& item) noexcept {
+    int wakeFd = -1;
     try {
         std::lock_guard<std::mutex> lock(pendingMutex_);
         if (!acceptingTasks_ || !wakeupFd_) {
             return;
         }
-        pendingTasks_.push_back(std::move(task));
-        socket_ops::notifyEventFd(wakeupFd_.get());
+        const bool wasEmpty = isPendingQueueEmptyLocked();
+        queue.push_back(std::forward<Item>(item));
+        if (wasEmpty) {
+            wakeFd = wakeupFd_.get();
+        }
     } catch (...) {
-        // Best-effort noexcept wakeup path.
+        // Best-effort noexcept wakeup path; unqueued items destruct as the
+        // caller unwinds, releasing any Offload Quota slot or accepted fd.
+        return;
     }
+    if (wakeFd >= 0) {
+        socket_ops::notifyEventFd(wakeFd);
+    }
+}
+
+void EventLoop::postTask(Task task) noexcept {
+    enqueueAndWake(pendingTasks_, std::move(task));
 }
 
 void EventLoop::postWorkerResult(WorkerResult&& result) noexcept {
-    try {
-        std::lock_guard<std::mutex> lock(pendingMutex_);
-        if (!acceptingTasks_ || !wakeupFd_) {
-            // result destructs here, releasing Offload Quota slot.
-            return;
-        }
-        pendingWorkerResults_.push_back(std::move(result));
-        socket_ops::notifyEventFd(wakeupFd_.get());
-    } catch (...) {
-        // result destructs here, releasing Offload Quota slot.
-    }
+    enqueueAndWake(pendingWorkerResults_, std::move(result));
 }
 
 void EventLoop::postIncomingConnection(PendingConnection&& pending) noexcept {
-    try {
-        std::lock_guard<std::mutex> lock(pendingMutex_);
-        if (!acceptingTasks_ || !wakeupFd_) {
-            // pending destructs here, closing fd and releasing activeConnections slot.
-            return;
-        }
-        pendingConnections_.push_back(std::move(pending));
-        socket_ops::notifyEventFd(wakeupFd_.get());
-    } catch (...) {
-        // pending destructs here, closing fd and releasing activeConnections slot.
-    }
+    enqueueAndWake(pendingConnections_, std::move(pending));
 }
 
 void EventLoop::eraseSlotTimer(ConnectionSlot& slot) noexcept {
@@ -441,6 +435,7 @@ void EventLoop::handleAccept() {
         const std::size_t current =
             sharedState_->activeConnections.value.load(std::memory_order_acquire);
         if (current >= config_.maxConnections) {
+            loopMetrics_.rejectedMaxConnections.inc();
             // clientFd closes automatically on scope exit.
             continue;
         }
@@ -760,7 +755,8 @@ void EventLoop::teardownControlFds() {
     pendingConnections_.clear();
     if (wakeupFd_) {
         (void)poller_.remove(wakeupFd_.get());
-        wakeupFd_.reset();
+        // Keep wakeupFd_ open until ~EventLoop() so a producer that captured the fd
+        // before unlocking pendingMutex_ cannot write to a closed or reused fd.
     }
 }
 

@@ -9,14 +9,14 @@ HTTP 本身无状态，跨请求的用户登录态需要服务端 Session 承载
 
 ### 概念：Session、64 分片无嵌套锁存储与 RFC 6265 Cookie
 
-- **Session**（[`Session`](../api/session.md#session)）：跨多个 HTTP 请求持久化的服务端用户状态，与单条网络 [Connection](01-overview-and-reactor.md#connection-and-connid) 概念独立。ID 与创建时间不可变；过期时间戳用无锁原子毫秒数存储（基于 `steady_clock`）；键值表与销毁标记由对象内部独立 `std::mutex` 保护，销毁后拒绝一切写入。
-- **[`SessionStorage`](../api/session.md#sessionstorage) 与 [`MemorySessionStorage`](../api/session.md#memorysessionstorage)**：默认内存实现采用 64 个缓存行对齐（`alignas(64)`）的读写锁分片，消除伪共享。严格遵守无嵌套锁纪律：持有分片锁期间绝不获取单个 [`Session`](../api/session.md#session) 的锁，过期检查只读无锁原子时间戳。插入采用 `try_emplace` 语义，永不覆盖已有项。
+- **Session**（[`Session`](../api/session.md#session)）：跨多个 HTTP 请求持久化的服务端用户状态，与单条网络 [Connection](01-overview-and-reactor.md#connection-and-connid) 概念独立。ID、创建时间与单会话键值字节上限不可变；过期时间戳用无锁原子毫秒数存储（基于 `steady_clock`）；键值表、字节计数与销毁标记由对象内部独立 `std::mutex` 保护，超配写入被拒绝且不破坏已有键值，销毁时立即清空内部数据且 `get()` / `snapshotData()` 均返回空。
+- **[`SessionStorage`](../api/session.md#sessionstorage) 与 [`MemorySessionStorage`](../api/session.md#memorysessionstorage)**：默认内存实现采用 64 个缓存行对齐（`alignas(64)`）的读写锁分片，消除伪共享。严格遵守无嵌套锁纪律：持有分片锁期间绝不获取单个 [`Session`](../api/session.md#session) 的锁，过期检查只读无锁原子时间戳与不可变创建时间。插入采用 `try_emplace` 语义，永不覆盖已有项。
 - **[`SessionManager`](../api/session.md#sessionmanager)**：按 [`SessionConfig`](../api/session.md#sessionconfig) 管理完整生命周期：
   - 使用 OpenSSL 3 `RAND_priv_bytes(32)` 生成 64 字符小写十六进制 Session ID（失败返回 `std::nullopt`，绝不回退弱随机数）。
-  - 通过原子 CAS 预占全局 `maxSessions` 配额（满载时对目标分片执行一次淘汰重试）。
-  - 读时结合空闲 `ttl` 与绝对 `maxLifetime` 执行 ABA 安全的惰性淘汰。
+  - 通过原子 CAS 预占全局 `maxSessions` 配额（满载时对目标分片执行一次淘汰重试），并结合饱和扣减与静默期校准防止外部存储操作导致计数下溢或漂移。
+  - 读时与后台分片巡检统一结合空闲 `ttl`（`expiresAt`）与绝对 `maxLifetime` 判定过期，执行 ABA 安全惰性淘汰或按需/定时回收。
   - 当剩余寿命不足 `ttl / 2` 且有效剩余 `>= 1s` 时，经 CAS 门控滑动续期并补发一次 `Set-Cookie`。
-  - [Main Loop](01-overview-and-reactor.md#main-loop-and-sub-loop) 低频限量调用 `sweepNextShards()` 增量回收过期内存，不引入额外后台线程。
+  - [Main Loop](01-overview-and-reactor.md#main-loop-and-sub-loop) 低频限量调用 `sweepNextShards()` 增量回收空闲或超过 `maxLifetime` 的过期会话，不引入额外后台线程。
   - 登录提权时通过 `regenerateId()` 轮换 ID：先校验旧会话存储归属与空闲/绝对过期（过期则 ABA 安全淘汰）并预占新配额（满额直接失败且保留旧会话），再重新校验并移除旧 ID、归还旧槽位，然后单独锁旧 Session 快照数据并标毁，最后插入新 Session（若写入失败则归还预占槽位），全程无嵌套锁，防御会话固定攻击。
 - **严格 Cookie 与惰性中间件**：[`CookieConfig`](../api/session.md#cookieconfig) 校验要求 `SameSite=None` 必须开启 `secure = true`；[`parseSessionCookie`](../api/session.md#parsesessioncookie) 遍历全部 `Cookie` 头并精确匹配名称、拒绝同名重复与非法十六进制值。全局 [`SessionMiddleware`](../api/session.md#sessionmiddleware) 仅在收到合法有效 Cookie 时惰性加载 Session，绝不为匿名请求创建 Session，并在洋葱回溯阶段依据 [`RequestContext`](../api/http.md#requestcontext) 的单一 [`CookieAction`](../api/http.md#cookieaction) 至多输出一条 `Set-Cookie`。
 
@@ -94,7 +94,7 @@ bool setupSession(httpserver::ServerConfig& serverCfg, httpserver::Server*& outS
 - **[`AsyncLogger`](../api/observability.md#asynclogger)**：无全局单例的显式 RAII 日志对象，由 [`AsyncLoggerConfig`](../api/observability.md#asyncloggerconfig) 配置运行模式（[`LogMode::kAsync`](../api/observability.md#logmode) 或同步测试模式 [`LogMode::kSyncStderr`](../api/observability.md#logmode)）、日志级别（[`LogLevel`](../api/observability.md#loglevel)）、缓冲块大小与最大待刷队列长度。
 - **永不阻塞生产线程**：当待刷缓冲队列达到 `maxPendingBuffers` 上限时，新日志立即丢弃而不是阻塞等待，同时递增严格单调的 `totalDroppedLogs()` 并在下一次刷盘时追加丢弃摘要行。
 - **安全清洗与最外层停机序**：[`sanitizeLogField`](../api/observability.md#sanitizelogfield) 自动转义 `\r`/`\n` 并替换控制字符以防止多行日志注入。按[三阶段停机顺序](04-concurrency-and-shutdown.md#drain-window-and-graceful-shutdown)，[`AsyncLogger`](../api/observability.md#asynclogger) 必须作为最外层对象早于 [`Server`](../api/net.md#server) 启动，并在 [`Server::wait()`](../api/net.md#server) 返回、全部事件循环与 Worker Pool 均退出后再调用 `stop()` 刷尽落盘。
-- **[`AccessLogMiddleware`](../api/router-and-middleware.md#accesslogmiddleware)**：将访问日志解耦为可选的全局[洋葱中间件](02-http-and-routing.md#onion-middleware-and-cors)，用 `steady_clock` 统计延迟并清洗字段；压测场景可零成本关闭。
+- **[`AccessLogMiddleware`](../api/router-and-middleware.md#accesslogmiddleware)**：将访问日志解耦为可选的全局[洋葱中间件](02-http-and-routing.md#onion-middleware-and-cors)，用 `steady_clock` 统计延迟、对双引号字段转义 `\` 与 `"` 防止字段注入，并在下游抛出未处理异常时确保记录 `status=500`（同时由 I/O 线程或 Worker Pool 异常隔离层向已配置的 [`AsyncLogger`](../api/observability.md#asynclogger) 输出含 HTTP 方法、脱敏路径与异常摘要的 `ERROR` 诊断日志）；压测场景可零成本关闭。
 
 ### 示例
 
@@ -151,7 +151,7 @@ bool runWithLogger() {
 
 ### 概念：单写者槽位、纯值快照与零 JSON Prometheus 处理器
 
-- **单写者计数与 [`MetricsSnapshot`](../api/observability.md#metricssnapshot)**：每个事件循环独占一个缓存行对齐的指标槽位，仅由该循环线程写入（卸载任务的统计结果回投归属 Loop 登记）。调用 [`Server::metricsSnapshot()`](../api/net.md#server) 时聚合为线程安全的纯值快照，覆盖全部计数与实时水位（完整字段列表见 [`MetricsSnapshot`](../api/observability.md#metricssnapshot)）。
+- **单写者计数与 [`MetricsSnapshot`](../api/observability.md#metricssnapshot)**：每个事件循环独占一个缓存行对齐的指标槽位，仅由该循环线程写入（含 Main Loop 达到 `maxConnections` 拒连时的 `rejectedMaxConnections`，卸载任务的统计结果回投归属 Loop 登记）。调用 [`Server::metricsSnapshot()`](../api/net.md#server) 时聚合为线程安全的纯值快照，覆盖全部计数与实时水位（完整字段列表见 [`MetricsSnapshot`](../api/observability.md#metricssnapshot)）。
 - **[`formatPrometheusMetrics`](../api/observability.md#formatprometheusmetrics) 与 [`MetricsHandler`](../api/observability.md#metricshandler)**：零 JSON 依赖地将 [`MetricsSnapshot`](../api/observability.md#metricssnapshot) 格式化为 Prometheus 0.0.4 纯文本格式（内容类型 [`kPrometheusContentType`](../api/observability.md#kprometheuscontenttype)），可直接作为路由处理器挂在 `/metrics` 上。
 - **构建元信息**：[`buildInfo`](../api/net.md#buildinfo-1) 与 [`formatBuildInfo`](../api/net.md#formatbuildinfo) 返回编译期注入的 [`BuildInfo`](../api/net.md#buildinfo)，压测预检脚本依赖其中的 `sanitizers` 标记防止误测插桩二进制。
 

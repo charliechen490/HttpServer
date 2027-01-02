@@ -535,8 +535,9 @@ bool registerRoutes(httpserver::Server& server,
     if (!server.Post(
             "/api/session/login",
             [](httpserver::RequestContext& ctx) {
+                constexpr std::size_t kMaxDemoUsernameBytes = 64;
                 std::string username = "demo";
-                std::string role = "user";
+                const std::string role = "user";
                 if (!ctx.request.body().empty()) {
                     json body = json::parse(ctx.request.body(), nullptr, false);
                     if (body.is_discarded() || !body.is_object()) {
@@ -545,11 +546,26 @@ bool registerRoutes(httpserver::Server& server,
                                   json{{"error", "expected json object"}});
                         return;
                     }
-                    if (const auto it = body.find("username"); it != body.end() && it->is_string()) {
-                        username = it->get<std::string>();
+                    if (body.contains("role")) {
+                        writeJson(ctx.response,
+                                  httpserver::HttpStatus::kBadRequest,
+                                  json{{"error", "role cannot be set by client"}});
+                        return;
                     }
-                    if (const auto it = body.find("role"); it != body.end() && it->is_string()) {
-                        role = it->get<std::string>();
+                    if (const auto it = body.find("username"); it != body.end()) {
+                        if (!it->is_string()) {
+                            writeJson(ctx.response,
+                                      httpserver::HttpStatus::kBadRequest,
+                                      json{{"error", "username must be a string"}});
+                            return;
+                        }
+                        username = it->get<std::string>();
+                        if (username.empty() || username.size() > kMaxDemoUsernameBytes) {
+                            writeJson(ctx.response,
+                                      httpserver::HttpStatus::kBadRequest,
+                                      json{{"error", "username must be 1..64 bytes"}});
+                            return;
+                        }
                     }
                 }
                 if (ctx.session()) {
@@ -562,8 +578,13 @@ bool registerRoutes(httpserver::Server& server,
                               json{{"error", "session limit reached"}});
                     return;
                 }
-                (void)session->set("username", username);
-                (void)session->set("role", role);
+                if (!session->set("username", username) || !session->set("role", role)) {
+                    (void)ctx.destroySession();
+                    writeJson(ctx.response,
+                              httpserver::HttpStatus::kInternalServerError,
+                              json{{"error", "failed to store session data"}});
+                    return;
+                }
                 writeJson(ctx.response,
                           httpserver::HttpStatus::kOk,
                           json{{"authenticated", true},

@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 namespace httpserver::detail {
 
@@ -121,21 +122,28 @@ inline std::string_view trimTrailingOws(std::string_view sv) noexcept {
     return sv;
 }
 
-template <typename HeaderRange, typename Fn>
+template <typename Fn>
+void forEachCommaToken(std::string_view header, Fn&& fn) {
+    std::size_t start = 0;
+    while (start <= header.size()) {
+        const std::size_t comma = header.find(',', start);
+        const std::string_view token = trimOws(
+            comma == std::string_view::npos ? header.substr(start)
+                                            : header.substr(start, comma - start));
+        fn(token);
+        if (comma == std::string_view::npos) {
+            break;
+        }
+        start = comma + 1;
+    }
+}
+
+template <typename HeaderRange,
+          typename Fn,
+          std::enable_if_t<!std::is_convertible_v<const HeaderRange&, std::string_view>, int> = 0>
 void forEachCommaToken(const HeaderRange& headerValues, Fn&& fn) {
     for (std::string_view header : headerValues) {
-        std::size_t start = 0;
-        while (start <= header.size()) {
-            const std::size_t comma = header.find(',', start);
-            const std::string_view token = trimOws(
-                comma == std::string_view::npos ? header.substr(start)
-                                                : header.substr(start, comma - start));
-            fn(token);
-            if (comma == std::string_view::npos) {
-                break;
-            }
-            start = comma + 1;
-        }
+        forEachCommaToken(header, fn);
     }
 }
 

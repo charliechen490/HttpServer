@@ -1,12 +1,15 @@
+#include "http/static_file_internal.h"
 #include "httpserver/http/static_file_handler.h"
 #include "httpserver/log/async_logger.h"
 #include "temp_dir_helper.h"
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
+#include <fcntl.h>
 #include <fstream>
 #include <limits>
 #include <sstream>
@@ -499,6 +502,269 @@ TEST(StaticFileHandlerTest, OversizedFileReturns500AndLogsWarningAndMultiChunkRe
     const std::string logContents = ss.str();
     EXPECT_NE(logContents.find("WARN"), std::string::npos);
     EXPECT_NE(logContents.find("too_big.bin"), std::string::npos);
+}
+
+TEST(StaticFileHandlerTest, EmitsWeakEtagFromMtimeAndSizeForGetAndHeadAndUpdatesOnChange) {
+    TempDir dir;
+    ASSERT_TRUE(dir.valid());
+    ASSERT_TRUE(dir.writeFile("hello.txt", "hello world"));
+
+    const fs::path filePath = dir.path() / "hello.txt";
+    struct timespec ts[2] = {};
+    ts[0].tv_sec = 1700000000;
+    ts[0].tv_nsec = 0;
+    ts[1].tv_sec = 1700000000;
+    ts[1].tv_nsec = 123456789;
+    ASSERT_EQ(::utimensat(AT_FDCWD, filePath.c_str(), ts, 0), 0) << std::strerror(errno);
+
+    StaticFileConfig cfg;
+    cfg.rootDir = dir.path().string();
+    auto handler = StaticFileHandler::create(cfg);
+    ASSERT_NE(handler, nullptr);
+
+    const std::string expectedEtag = "W/\"1700000000.123456789-11\"";
+
+    // GET wildcard response carries weak ETag.
+    {
+        RequestContext ctx;
+        ctx.request.setMethod(HttpMethod::kGet);
+        ctx.params.set("filepath", "hello.txt");
+        handler->handleRequest(ctx);
+        EXPECT_EQ(ctx.response.status(), HttpStatus::kOk);
+        EXPECT_EQ(ctx.response.headers().get("etag"), expectedEtag);
+        EXPECT_EQ(ctx.response.body(), "hello world");
+    }
+
+    // HEAD wildcard response carries the exact same weak ETag with empty body.
+    {
+        RequestContext ctx;
+        ctx.request.setMethod(HttpMethod::kHead);
+        ctx.params.set("filepath", "hello.txt");
+        handler->handleRequest(ctx);
+        EXPECT_EQ(ctx.response.status(), HttpStatus::kOk);
+        EXPECT_EQ(ctx.response.headers().get("etag"), expectedEtag);
+        EXPECT_EQ(ctx.response.headers().get("content-length"), "11");
+        EXPECT_TRUE(ctx.response.body().empty());
+    }
+
+    // Fixed-file GET also emits weak ETag.
+    {
+        RequestContext ctx;
+        ctx.request.setMethod(HttpMethod::kGet);
+        handler->handleFixedFile(ctx, "hello.txt");
+        EXPECT_EQ(ctx.response.status(), HttpStatus::kOk);
+        EXPECT_EQ(ctx.response.headers().get("etag"), expectedEtag);
+    }
+
+    // Updating mtime changes the weak ETag even when file size stays identical.
+    ts[1].tv_sec = 1700000000;
+    ts[1].tv_nsec = 987654321;
+    ASSERT_EQ(::utimensat(AT_FDCWD, filePath.c_str(), ts, 0), 0) << std::strerror(errno);
+    {
+        RequestContext ctx;
+        ctx.request.setMethod(HttpMethod::kGet);
+        ctx.params.set("filepath", "hello.txt");
+        handler->handleRequest(ctx);
+        EXPECT_EQ(ctx.response.status(), HttpStatus::kOk);
+        EXPECT_EQ(ctx.response.headers().get("etag"), "W/\"1700000000.987654321-11\"");
+    }
+
+    // Updating file content/size changes the weak ETag.
+    ASSERT_TRUE(dir.writeFile("hello.txt", "hello world!!!"));
+    ts[1].tv_sec = 1700000001;
+    ts[1].tv_nsec = 42;
+    ASSERT_EQ(::utimensat(AT_FDCWD, filePath.c_str(), ts, 0), 0) << std::strerror(errno);
+    {
+        RequestContext ctx;
+        ctx.request.setMethod(HttpMethod::kGet);
+        ctx.params.set("filepath", "hello.txt");
+        handler->handleRequest(ctx);
+        EXPECT_EQ(ctx.response.status(), HttpStatus::kOk);
+        EXPECT_EQ(ctx.response.headers().get("etag"), "W/\"1700000001.000000042-14\"");
+    }
+}
+
+std::atomic<int> gObservedReadCalls{0};
+std::atomic<int> gInjectedOpenAtErrno{0};
+
+ssize_t countingReadHook(int fd, char* buf, std::size_t count) noexcept {
+    gObservedReadCalls.fetch_add(1, std::memory_order_relaxed);
+    return ::read(fd, buf, count);
+}
+
+int openAtFaultHook(int dirFd, const char* name, int flags) noexcept {
+    if (name != nullptr &&
+        (std::strcmp(name, "restricted_dir") == 0 || std::strcmp(name, "restricted_file") == 0)) {
+        errno = gInjectedOpenAtErrno.load(std::memory_order_acquire);
+        return -1;
+    }
+    return ::openat(dirFd, name, flags);
+}
+
+TEST(StaticFileHandlerTest, IfNoneMatchReturns304WithoutReadingBodyAndServes200OnMismatch) {
+    TempDir dir;
+    ASSERT_TRUE(dir.valid());
+    ASSERT_TRUE(dir.writeFile("app.js", "console.log('cached');"));
+
+    const fs::path filePath = dir.path() / "app.js";
+    struct timespec ts[2] = {};
+    ts[0].tv_sec = 1700001000;
+    ts[1].tv_sec = 1700001000;
+    ts[1].tv_nsec = 500000000;
+    ASSERT_EQ(::utimensat(AT_FDCWD, filePath.c_str(), ts, 0), 0) << std::strerror(errno);
+
+    StaticFileConfig cfg;
+    cfg.rootDir = dir.path().string();
+    auto handler = StaticFileHandler::create(cfg);
+    ASSERT_NE(handler, nullptr);
+
+    const std::string expectedEtag = "W/\"1700001000.500000000-22\"";
+    const std::string strongEtag = "\"1700001000.500000000-22\"";
+
+    gObservedReadCalls.store(0, std::memory_order_relaxed);
+    httpserver::detail::ScopedStaticFileSyscallHooks hooks(nullptr, &countingReadHook);
+
+    auto runConditional = [&](HttpMethod method, const std::vector<std::string>& ifNoneMatchVals) {
+        RequestContext ctx;
+        ctx.request.setMethod(method);
+        ctx.params.set("filepath", "app.js");
+        for (const std::string& val : ifNoneMatchVals) {
+            EXPECT_TRUE(ctx.request.headers().add("If-None-Match", val));
+        }
+        handler->handleRequest(ctx);
+        return ctx;
+    };
+
+    // Matching cases: single weak, strong equivalent (weak comparison), comma list,
+    // comma inside another quoted tag, multiple headers, and wildcard '*'.
+    const std::vector<std::vector<std::string>> matchingHeaders = {
+        {expectedEtag},
+        {strongEtag},
+        {"\"other-1\", " + expectedEtag + ", W/\"other-2\""},
+        {"\"tag,with,comma\", " + expectedEtag},
+        {"\"miss-1\"", expectedEtag},
+        {"*"},
+        {"  *  "},
+    };
+    for (const auto& hdrs : matchingHeaders) {
+        for (const HttpMethod method : {HttpMethod::kGet, HttpMethod::kHead}) {
+            gObservedReadCalls.store(0, std::memory_order_relaxed);
+            const auto ctx = runConditional(method, hdrs);
+            EXPECT_EQ(ctx.response.status(), HttpStatus::kNotModified);
+            EXPECT_EQ(ctx.response.headers().get("etag"), expectedEtag);
+            EXPECT_FALSE(ctx.response.headers().has("content-length"));
+            EXPECT_TRUE(ctx.response.body().empty());
+            EXPECT_EQ(gObservedReadCalls.load(std::memory_order_relaxed), 0);
+        }
+    }
+
+    // Non-matching / malformed cases fall back to 200 OK with full body on GET.
+    const std::vector<std::vector<std::string>> nonMatchingHeaders = {
+        {"W/\"1700001000.500000000-99\""},
+        {"w/\"1700001000.500000000-22\""}, // lowercase w/ is invalid per RFC 9110
+        {"\"1700001000.500000000-22\"junk"},
+        {"\"1700001000.500000000-22"}, // unclosed quote
+        {""},
+        {"\"a, W/\"1700001000.500000000-22\"\""},
+        {"\"other\", *"},     // RFC 9110 §13.1.2: '*' is only valid as the sole value
+        {"*, \"other\""},     // RFC 9110 §13.1.2: '*' cannot appear in a comma list
+        {"*, *"},             // RFC 9110 §13.1.2: repeated '*' is not sole '*'
+        {"\"other\"", "*"},   // multiple headers combine into a list, not sole '*'
+    };
+    for (const auto& hdrs : nonMatchingHeaders) {
+        SCOPED_TRACE(hdrs.front());
+        gObservedReadCalls.store(0, std::memory_order_relaxed);
+        const auto getCtx = runConditional(HttpMethod::kGet, hdrs);
+        EXPECT_EQ(getCtx.response.status(), HttpStatus::kOk);
+        EXPECT_EQ(getCtx.response.headers().get("etag"), expectedEtag);
+        EXPECT_EQ(getCtx.response.body(), "console.log('cached');");
+        EXPECT_GT(gObservedReadCalls.load(std::memory_order_relaxed), 0);
+
+        gObservedReadCalls.store(0, std::memory_order_relaxed);
+        const auto headCtx = runConditional(HttpMethod::kHead, hdrs);
+        EXPECT_EQ(headCtx.response.status(), HttpStatus::kOk);
+        EXPECT_EQ(headCtx.response.headers().get("etag"), expectedEtag);
+        EXPECT_EQ(headCtx.response.headers().get("content-length"), "22");
+        EXPECT_TRUE(headCtx.response.body().empty());
+        EXPECT_EQ(gObservedReadCalls.load(std::memory_order_relaxed), 0);
+    }
+
+    // After file mtime changes, stale ETag yields 200 OK with the updated ETag.
+    ts[1].tv_sec = 1700002000;
+    ts[1].tv_nsec = 0;
+    ASSERT_EQ(::utimensat(AT_FDCWD, filePath.c_str(), ts, 0), 0) << std::strerror(errno);
+    {
+        const auto ctx = runConditional(HttpMethod::kGet, {expectedEtag});
+        EXPECT_EQ(ctx.response.status(), HttpStatus::kOk);
+        EXPECT_EQ(ctx.response.headers().get("etag"), "W/\"1700002000.000000000-22\"");
+        EXPECT_EQ(ctx.response.body(), "console.log('cached');");
+    }
+}
+
+TEST(StaticFileHandlerTest, MapsEpermOnDirectoryAndLeafOpenToUniform404WithoutWarnLog) {
+    TempDir dir;
+    TempDir logDir;
+    ASSERT_TRUE(dir.valid());
+    ASSERT_TRUE(logDir.valid());
+    ASSERT_TRUE(dir.writeFile("restricted_dir/file.txt", "hidden"));
+    ASSERT_TRUE(dir.writeFile("restricted_file", "hidden"));
+
+    const fs::path logPath = logDir.path() / "eperm.log";
+    AsyncLoggerConfig logCfg;
+    logCfg.mode = LogMode::kAsync;
+    logCfg.minLevel = LogLevel::kWarn;
+    logCfg.filePath = logPath.string();
+    auto logger = std::make_shared<AsyncLogger>(logCfg);
+    std::string logErr;
+    ASSERT_TRUE(logger->start(&logErr)) << logErr;
+
+    StaticFileConfig cfg;
+    cfg.rootDir = dir.path().string();
+    cfg.logger = logger;
+    auto handler = StaticFileHandler::create(cfg);
+    ASSERT_NE(handler, nullptr);
+
+    auto run = [&](HttpMethod method, std::string_view rawPath) {
+        RequestContext ctx;
+        ctx.request.setMethod(method);
+        ctx.params.set("filepath", std::string(rawPath));
+        handler->handleRequest(ctx);
+        return ctx;
+    };
+
+    const auto baseline404 = run(HttpMethod::kGet, "missing.txt");
+    ASSERT_EQ(baseline404.response.status(), HttpStatus::kNotFound);
+
+    {
+        httpserver::detail::ScopedStaticFileSyscallHooks hooks(&openAtFaultHook);
+
+        for (const int errCode : {EPERM, EACCES}) {
+            gInjectedOpenAtErrno.store(errCode, std::memory_order_release);
+            for (const std::string_view path : {"restricted_dir/file.txt", "restricted_file"}) {
+                for (const HttpMethod method : {HttpMethod::kGet, HttpMethod::kHead}) {
+                    SCOPED_TRACE(std::string(path) + " errno=" + std::to_string(errCode));
+                    const auto ctx = run(method, path);
+                    EXPECT_EQ(ctx.response.status(), HttpStatus::kNotFound);
+                    EXPECT_EQ(ctx.response.body(), baseline404.response.body());
+                }
+            }
+        }
+
+        // Unexpected I/O errors still map to 500 and emit a warning log.
+        gInjectedOpenAtErrno.store(EIO, std::memory_order_release);
+        const auto ioErrCtx = run(HttpMethod::kGet, "restricted_file");
+        EXPECT_EQ(ioErrCtx.response.status(), HttpStatus::kInternalServerError);
+    }
+
+    logger->stop();
+
+    std::ifstream ifs(logPath);
+    ASSERT_TRUE(ifs.is_open());
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    const std::string logContents = ss.str();
+    EXPECT_EQ(logContents.find("restricted_dir"), std::string::npos);
+    EXPECT_NE(logContents.find("restricted_file"), std::string::npos);
 }
 
 } // namespace

@@ -88,6 +88,20 @@ struct RawHttpResponse {
     std::string body;
 };
 
+inline std::string extractHeaderValue(const std::string& headerBlock, std::string_view lowerName) {
+    const std::string needle = std::string(lowerName) + ": ";
+    const std::size_t pos = headerBlock.find(needle);
+    if (pos == std::string::npos) {
+        return {};
+    }
+    const std::size_t start = pos + needle.size();
+    const std::size_t end = headerBlock.find("\r\n", start);
+    if (end == std::string::npos) {
+        return {};
+    }
+    return headerBlock.substr(start, end - start);
+}
+
 inline bool readHttpResponse(int fd, std::string& carry, bool expectBody, RawHttpResponse& out) {
     out = RawHttpResponse{};
     std::size_t headerEnd = std::string::npos;

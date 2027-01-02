@@ -28,6 +28,7 @@
 namespace {
 
 using httpserver::test_util::connectLoopback;
+using httpserver::test_util::extractHeaderValue;
 using httpserver::test_util::RawHttpResponse;
 using httpserver::test_util::ScopedFd;
 using httpserver::test_util::sendAll;
@@ -289,20 +290,6 @@ private:
     std::uint16_t port_ = 0;
     bool stderrEof_ = false;
 };
-
-std::string extractHeaderValue(const std::string& headerBlock, std::string_view lowerName) {
-    const std::string needle = std::string(lowerName) + ": ";
-    const std::size_t pos = headerBlock.find(needle);
-    if (pos == std::string::npos) {
-        return {};
-    }
-    const std::size_t start = pos + needle.size();
-    const std::size_t end = headerBlock.find("\r\n", start);
-    if (end == std::string::npos) {
-        return {};
-    }
-    return headerBlock.substr(start, end - start);
-}
 
 std::string extractSidValue(const std::string& setCookie) {
     const std::string needle = "SID=";
@@ -569,8 +556,47 @@ TEST(DemoServerE2ETest, HttpAllSixEndpointGroupsAndGracefulSigterm) {
             resp));
         EXPECT_NE(resp.headerBlock.find("HTTP/1.1 401 Unauthorized\r\n"), std::string::npos);
 
-        // Login => 200 + Set-Cookie without Secure
-        const std::string loginBody = R"({"username":"alice","role":"admin"})";
+        // Client-supplied role injection => 400 and no Set-Cookie
+        const std::string roleInjectionBody = R"({"username":"alice","role":"admin"})";
+        ASSERT_TRUE(sendPlainRequest(
+            port,
+            "POST /api/session/login HTTP/1.1\r\nHost: localhost\r\n"
+            "Content-Type: application/json\r\nContent-Length: " +
+                std::to_string(roleInjectionBody.size()) + "\r\nConnection: close\r\n\r\n" +
+                roleInjectionBody,
+            true,
+            resp));
+        EXPECT_NE(resp.headerBlock.find("HTTP/1.1 400 Bad Request\r\n"), std::string::npos);
+        EXPECT_TRUE(extractHeaderValue(resp.headerBlock, "set-cookie").empty());
+
+        // Oversized or empty username => 400 and no Set-Cookie
+        const std::string oversizedBody =
+            std::string(R"({"username":")") + std::string(65, 'a') + R"("})";
+        ASSERT_TRUE(sendPlainRequest(
+            port,
+            "POST /api/session/login HTTP/1.1\r\nHost: localhost\r\n"
+            "Content-Type: application/json\r\nContent-Length: " +
+                std::to_string(oversizedBody.size()) + "\r\nConnection: close\r\n\r\n" +
+                oversizedBody,
+            true,
+            resp));
+        EXPECT_NE(resp.headerBlock.find("HTTP/1.1 400 Bad Request\r\n"), std::string::npos);
+        EXPECT_TRUE(extractHeaderValue(resp.headerBlock, "set-cookie").empty());
+
+        const std::string emptyUsernameBody = R"({"username":""})";
+        ASSERT_TRUE(sendPlainRequest(
+            port,
+            "POST /api/session/login HTTP/1.1\r\nHost: localhost\r\n"
+            "Content-Type: application/json\r\nContent-Length: " +
+                std::to_string(emptyUsernameBody.size()) + "\r\nConnection: close\r\n\r\n" +
+                emptyUsernameBody,
+            true,
+            resp));
+        EXPECT_NE(resp.headerBlock.find("HTTP/1.1 400 Bad Request\r\n"), std::string::npos);
+        EXPECT_TRUE(extractHeaderValue(resp.headerBlock, "set-cookie").empty());
+
+        // Login => 200 + Set-Cookie without Secure (server assigns role="user")
+        const std::string loginBody = R"({"username":"alice"})";
         ASSERT_TRUE(sendPlainRequest(
             port,
             "POST /api/session/login HTTP/1.1\r\nHost: localhost\r\n"
@@ -593,7 +619,7 @@ TEST(DemoServerE2ETest, HttpAllSixEndpointGroupsAndGracefulSigterm) {
             resp));
         EXPECT_NE(resp.headerBlock.find("HTTP/1.1 200 OK\r\n"), std::string::npos);
         EXPECT_NE(resp.body.find("\"username\":\"alice\""), std::string::npos);
-        EXPECT_NE(resp.body.find("\"role\":\"admin\""), std::string::npos);
+        EXPECT_NE(resp.body.find("\"role\":\"user\""), std::string::npos);
 
         // Rotate => new SID, old SID invalidated
         ASSERT_TRUE(sendPlainRequest(

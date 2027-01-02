@@ -101,6 +101,7 @@ private:
     void handleWrite();
     TransportStep pumpWireInput(bool& abortedOrClosed);
     void driveOutbound(bool allowFastPath);
+    void finishDrainedOutbound(const TransportStep& step);
     std::size_t flushWireOutput(std::size_t budget);
     void processAppInput(bool peerClosed);
     bool serializeAndSend(const HttpResponse& response,
@@ -146,6 +147,7 @@ private:
     const Router& router_;
     const MiddlewareChain& middlewareChain_;
     LoopMetrics& loopMetrics_;
+    std::shared_ptr<AsyncLogger> logger_;
 
     std::size_t perRoundReadBudget_ = 65536;
     std::size_t perRoundWriteBudget_ = 65536;

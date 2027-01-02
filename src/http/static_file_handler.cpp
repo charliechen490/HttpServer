@@ -1,14 +1,17 @@
 #include "httpserver/http/static_file_handler.h"
 
+#include "common/error_utils.h"
 #include "http/ascii_utils.h"
+#include "http/static_file_internal.h"
 #include "http/url_codec_internal.h"
 #include "httpserver/log/async_logger.h"
-#include "net/socket_ops.h"
 #include "net/unique_fd.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <cstdint>
 #include <fcntl.h>
 #include <optional>
@@ -21,14 +24,9 @@ namespace httpserver {
 
 namespace {
 
-using detail::socket_ops::errnoToString;
+using detail::errnoToString;
+using detail::setError;
 using detail::UniqueFd;
-
-void setError(std::string* errorOut, const std::string& message) {
-    if (errorOut != nullptr) {
-        *errorOut = message;
-    }
-}
 
 int openRetryEintr(const char* path, int flags) noexcept {
     int fd = -1;
@@ -38,18 +36,23 @@ int openRetryEintr(const char* path, int flags) noexcept {
     return fd;
 }
 
+std::atomic<detail::StaticFileOpenAtHook> gOpenAtHook{nullptr};
+std::atomic<detail::StaticFileReadHook> gReadHook{nullptr};
+
 int openAtRetryEintr(int dirFd, const char* name, int flags) noexcept {
+    const auto hook = gOpenAtHook.load(std::memory_order_acquire);
     int fd = -1;
     do {
-        fd = ::openat(dirFd, name, flags);
+        fd = hook != nullptr ? hook(dirFd, name, flags) : ::openat(dirFd, name, flags);
     } while (fd < 0 && errno == EINTR);
     return fd;
 }
 
 ssize_t readRetryEintr(int fd, char* buf, std::size_t count) noexcept {
+    const auto hook = gReadHook.load(std::memory_order_acquire);
     ssize_t n = -1;
     do {
-        n = ::read(fd, buf, count);
+        n = hook != nullptr ? hook(fd, buf, count) : ::read(fd, buf, count);
     } while (n < 0 && errno == EINTR);
     return n;
 }
@@ -73,6 +76,7 @@ bool isUniformNotFoundErrno(int err) noexcept {
         case ENOTDIR:
         case ENAMETOOLONG:
         case EACCES:
+        case EPERM:
         case ENXIO:
         case EOPNOTSUPP:
         case EISDIR:
@@ -162,6 +166,112 @@ std::string_view detectMimeType(std::string_view filename) noexcept {
         }
     }
     return "application/octet-stream";
+}
+
+std::string_view formatWeakEtag(const struct stat& st,
+                                std::size_t fileSize,
+                                std::array<char, 64>& buf) noexcept {
+    char* cur = buf.data();
+    char* const end = buf.data() + buf.size();
+    *cur++ = 'W';
+    *cur++ = '/';
+    *cur++ = '"';
+
+    const auto sec = static_cast<std::int64_t>(st.st_mtim.tv_sec);
+    const auto secRes = std::to_chars(cur, end, sec);
+    cur = secRes.ptr;
+    *cur++ = '.';
+
+    std::uint64_t nsec = 0;
+    if (st.st_mtim.tv_nsec > 0) {
+        nsec = static_cast<std::uint64_t>(st.st_mtim.tv_nsec);
+        if (nsec > 999999999ULL) {
+            nsec = 999999999ULL;
+        }
+    }
+    std::array<char, 9> nsecDigits{};
+    for (std::size_t i = 9; i > 0; --i) {
+        nsecDigits[i - 1] = static_cast<char>('0' + (nsec % 10ULL));
+        nsec /= 10ULL;
+    }
+    std::copy(nsecDigits.begin(), nsecDigits.end(), cur);
+    cur += nsecDigits.size();
+
+    *cur++ = '-';
+    const auto sizeRes = std::to_chars(cur, end, static_cast<std::uint64_t>(fileSize));
+    cur = sizeRes.ptr;
+    *cur++ = '"';
+
+    return std::string_view(buf.data(), static_cast<std::size_t>(cur - buf.data()));
+}
+
+bool ifNoneMatchHeaderMatches(std::string_view value,
+                              std::string_view currentOpaqueTag) noexcept {
+    std::size_t pos = 0;
+    const std::size_t len = value.size();
+    while (pos < len) {
+        while (pos < len && (detail::isOws(value[pos]) || value[pos] == ',')) {
+            ++pos;
+        }
+        if (pos >= len) {
+            break;
+        }
+
+        // RFC 9110 Section 8.8.3: weak prefix is strictly case-sensitive "W/".
+        if (pos + 1 < len && value[pos] == 'W' && value[pos + 1] == '/') {
+            pos += 2;
+        }
+
+        if (pos >= len || value[pos] != '"') {
+            while (pos < len && value[pos] != ',') {
+                ++pos;
+            }
+            continue;
+        }
+
+        const std::size_t closeQuote = value.find('"', pos + 1);
+        if (closeQuote == std::string_view::npos) {
+            break;
+        }
+
+        const std::string_view opaqueTag = value.substr(pos, closeQuote - pos + 1);
+        pos = closeQuote + 1;
+        while (pos < len && detail::isOws(value[pos])) {
+            ++pos;
+        }
+
+        if (pos >= len || value[pos] == ',') {
+            if (opaqueTag == currentOpaqueTag) {
+                return true;
+            }
+            if (pos < len) {
+                ++pos;
+            }
+        } else {
+            while (pos < len && value[pos] != ',') {
+                ++pos;
+            }
+        }
+    }
+    return false;
+}
+
+bool matchesIfNoneMatch(const HeaderMap& headers, std::string_view currentWeakEtag) {
+    if (!headers.has("if-none-match")) {
+        return false;
+    }
+    const std::string_view currentOpaque = currentWeakEtag.substr(2);
+    const auto values = headers.getAll("if-none-match");
+    // RFC 9110 Section 13.1.2: If-None-Match = "*" / #entity-tag.
+    if (values.size() == 1 && detail::trimOws(values[0]) == "*") {
+        return true;
+    }
+    for (const std::string_view val : values) {
+        if (ifNoneMatchHeaderMatches(val, currentOpaque)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void logWarn(const std::shared_ptr<AsyncLogger>& logger,
@@ -279,11 +389,21 @@ struct StaticFileHandler::Impl {
 
         const std::size_t statSize = static_cast<std::size_t>(st.st_size);
         const std::string_view mimeType = detectMimeType(leafName);
+        std::array<char, 64> etagBuf{};
+        const std::string_view etag = formatWeakEtag(st, statSize, etagBuf);
+
+        if (matchesIfNoneMatch(ctx.request.headers(), etag)) {
+            ctx.response.setStatus(HttpStatus::kNotModified);
+            (void)ctx.response.setHeader("ETag", etag);
+            ctx.response.setBody(std::string{});
+            return;
+        }
 
         if (method == HttpMethod::kHead) {
             ctx.response.setStatus(HttpStatus::kOk);
             (void)ctx.response.setHeader("Content-Type", mimeType);
             (void)ctx.response.setHeader("Content-Length", std::to_string(statSize));
+            (void)ctx.response.setHeader("ETag", etag);
             ctx.response.setBody(std::string{});
             return;
         }
@@ -321,6 +441,7 @@ struct StaticFileHandler::Impl {
         ctx.response.setStatus(HttpStatus::kOk);
         (void)ctx.response.setHeader("Content-Type", mimeType);
         (void)ctx.response.setHeader("Content-Length", std::to_string(body.size()));
+        (void)ctx.response.setHeader("ETag", etag);
         ctx.response.setBody(std::move(body));
     }
 };
@@ -399,5 +520,17 @@ void StaticFileHandler::handleFixedFile(RequestContext& ctx,
 const StaticFileConfig& StaticFileHandler::config() const noexcept {
     return impl_->config;
 }
+
+namespace detail {
+
+StaticFileOpenAtHook exchangeStaticFileOpenAtHookForTest(StaticFileOpenAtHook hook) noexcept {
+    return gOpenAtHook.exchange(hook, std::memory_order_acq_rel);
+}
+
+StaticFileReadHook exchangeStaticFileReadHookForTest(StaticFileReadHook hook) noexcept {
+    return gReadHook.exchange(hook, std::memory_order_acq_rel);
+}
+
+} // namespace detail
 
 } // namespace httpserver

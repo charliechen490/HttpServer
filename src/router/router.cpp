@@ -1,5 +1,6 @@
 #include "httpserver/router/router.h"
 
+#include "common/error_utils.h"
 #include "httpserver/http/url_codec.h"
 
 #include <algorithm>
@@ -9,11 +10,7 @@
 namespace httpserver {
 namespace {
 
-void setError(std::string* errorOut, std::string message) {
-    if (errorOut != nullptr) {
-        *errorOut = std::move(message);
-    }
-}
+using detail::setError;
 
 enum class SegmentKind : std::uint8_t {
     kStatic = 0,
@@ -336,7 +333,7 @@ bool Router::freeze(std::size_t workerThreads, std::string* errorOut) {
 RouteMatch Router::finalizeTerminal(const Node& node,
                                     std::size_t methodIdx,
                                     HttpMethod method,
-                                    const std::vector<RawCapture>& captures) {
+                                    const CaptureBuffer& captures) {
     RouteMatch result;
     if (!node.hasAnyMethod()) {
         // Pure intermediate node: caller must continue backtracking.
@@ -365,7 +362,8 @@ RouteMatch Router::finalizeTerminal(const Node& node,
     }
 
     RouteParams params;
-    for (const RawCapture& cap : captures) {
+    for (std::size_t i = 0; i < captures.size(); ++i) {
+        const RawCapture& cap = captures[i];
         if (cap.isWildcard) {
             // Wildcard *filepath is passed through verbatim without decoding.
             params.set(std::string(cap.name), std::string(cap.rawValue));
@@ -393,7 +391,7 @@ RouteMatch Router::matchRecursive(const Node& node,
                                   std::size_t segOffset,
                                   std::size_t methodIdx,
                                   HttpMethod method,
-                                  std::vector<RawCapture>& captures) {
+                                  CaptureBuffer& captures) {
     if (segOffset == std::string_view::npos) {
         return finalizeTerminal(node, methodIdx, method, captures);
     }
@@ -417,25 +415,25 @@ RouteMatch Router::matchRecursive(const Node& node,
 
     // 2. Parameter segment (:name) - never matches an empty segment.
     if (node.paramChild != nullptr && !curSeg.empty()) {
-        captures.push_back(RawCapture{node.paramChild->paramName, curSeg, false});
+        captures.pushBack(RawCapture{node.paramChild->paramName, curSeg, false});
         RouteMatch sub = matchRecursive(
             *node.paramChild, rawPath, nextOffset, methodIdx, method, captures);
         if (sub.kind != MatchKind::kNotFound) {
             return sub;
         }
-        captures.pop_back();
+        captures.popBack();
     }
 
     // 3. Final wildcard segment (*filepath) - must capture >= 1 byte verbatim.
     if (node.wildcardChild != nullptr && node.wildcardChild->hasAnyMethod()) {
         const std::string_view remainder = rawPath.substr(segOffset);
         if (!remainder.empty()) {
-            captures.push_back(RawCapture{node.wildcardChild->paramName, remainder, true});
+            captures.pushBack(RawCapture{node.wildcardChild->paramName, remainder, true});
             RouteMatch sub = finalizeTerminal(*node.wildcardChild, methodIdx, method, captures);
             if (sub.kind != MatchKind::kNotFound) {
                 return sub;
             }
-            captures.pop_back();
+            captures.popBack();
         }
     }
 
@@ -459,7 +457,7 @@ RouteMatch Router::match(HttpMethod method, std::string_view rawPath) const {
     }
 
     const std::size_t initialOffset = (rawPath.size() == 1) ? std::string_view::npos : 1;
-    std::vector<RawCapture> captures;
+    CaptureBuffer captures;
     return matchRecursive(*root_, rawPath, initialOffset, *methodIdxOpt, method, captures);
 }
 

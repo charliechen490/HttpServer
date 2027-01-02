@@ -9,7 +9,7 @@
 
 ### 概念：连续 Buffer 与分层流控
 
-- **[`Buffer`](../api/net.md#buffer)**：维护读写游标的连续字节缓冲区，严格区分可写边界 `size()` 与底层分配容量 `capacity()`。写空间不足时优先将可读数据前移复用；当缓冲读空且容量超过 `kShrinkThreshold`（64 KiB）时通过 `swap` 强制归还堆内存。
+- **[`Buffer`](../api/net.md#buffer)**：维护读写游标的连续字节缓冲区，严格区分可写边界 `size()` 与底层分配容量 `capacity()`，默认构造采用惰性分配（零堆占用，首次读写到数据时按 `kInitialSize` 分配），并通过 `writableData()` / `commitWrite()` 支持零中转拷贝直写。写空间不足时优先将可读数据前移复用；当缓冲读空且容量超过 `kShrinkThreshold`（64 KiB）时通过 `swap` 强制归还堆内存。
 - **聚散读与预算守恒**：`readFd()` 借助栈上 64 KiB 临时块执行 `readv()`，严格将双 `iovec` 总长度封顶在 `maxBytes` 内。当剩余预算为 `0` 时直接返回 [`ReadFdResult`](../api/net.md#readfdresult) 且 `budgetZero == true`，不调用 `readv()`，避免把零长读取误判为对端 EOF。
 - **读写预算与高低水位**：[`ServerConfig`](../api/net.md#serverconfig) 为每条 Connection 提供 `perRoundReadBudget`、`perRoundWriteBudget`、入站软高低水位（`readHighWaterMark` / `readLowWaterMark`）以及应用输入与出站写缓冲硬上限（`maxAppInputBytes`、`maxWriteBufferBytes`）。当当前报文或 TLS 状态机仍需更多入站字节才能前进时，软高水位不会死锁式暂停读事件，而是依赖硬上限兜底。
 
@@ -111,7 +111,7 @@ TLS 在非阻塞场景下有两类经典陷阱：一是 `SSL_write` 在部分写
 
 ### 概念：不可变 TlsContext 与 Memory BIO 分层
 
-- **[`TlsContext`](../api/transport.md#tlscontext)**：由 [`TlsConfig`](../api/transport.md#tlsconfig) 创建的不可变、线程安全共享 TLS 上下文，通过不透明指针隔离 OpenSSL 头文件。最低协议版本强制锁定为 [`TlsVersion::kTls1_2`](../api/transport.md#tlsversion)，默认使用目标 Linux 系统密码套件，并校验完整证书链与私钥匹配性。任一步失败即返回空指针终止初始化。
+- **[`TlsContext`](../api/transport.md#tlscontext)**：由 [`TlsConfig`](../api/transport.md#tlsconfig) 创建的不可变、线程安全共享 TLS 上下文，通过不透明指针隔离 OpenSSL 头文件。最低协议版本强制锁定为 [`TlsVersion::kTls1_2`](../api/transport.md#tlsversion)，默认使用目标 Linux 系统密码套件，安装非交互空口令回调立即拒绝带口令加密的 PEM 私钥（绝不阻塞等待终端口令输入），并校验完整证书链与私钥匹配性。任一步失败即返回空指针终止初始化。
 - **固定在途块与出站上限记账**：每条加密连接通过 [`TlsContext::createTransport()`](../api/transport.md#tlscontext) 按 [`TlsTransportLimits`](../api/transport.md#tlstransportlimits) 创建独立传输实例。内部使用 OpenSSL 3 Memory BIO 默认写模式与懒分配的固定 16 KiB 在途分块，确保写重试地址与长度不变。出站总量完整计入待加密明文、固定在途块、`wbio` 与线缆发送缓冲，并预留 `tlsWriteHeadroom` 供 TLS 记录封装与 `close_notify` 使用。
 - **协议感知关闭语义**：收到对端 `close_notify` 后，TLS 1.2 切入 [`TransportPhase::kPeerClosedReadOnly`](../api/transport.md#transportphase)，TLS 1.3 切入 [`TransportPhase::kPeerClosedWritable`](../api/transport.md#transportphase)；本端主动优雅关闭时将 `close_notify` 排入与响应相同的有序发送队列，待全部密文交给内核后再 `shutdown(SHUT_WR)`。收到真实 TCP EOF 时保持 `SSL_OP_IGNORE_UNEXPECTED_EOF` 关闭，精确区分合法 `close_notify` 与异常截断。
 

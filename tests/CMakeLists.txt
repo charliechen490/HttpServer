@@ -37,6 +37,8 @@ set(HTTPSERVER_UNIT_TEST_SOURCES
     unit/plain_transport_test.cpp
     unit/tls_transport_test.cpp
     unit/connection_test.cpp
+    unit/event_loop_wakeup_test.cpp
+    unit/socket_ops_test.cpp
     unit/worker_pool_test.cpp
     unit/signal_bridge_test.cpp
     unit/session_and_cookie_test.cpp
@@ -83,6 +85,7 @@ add_executable(httpserver_integration_tests ${HTTPSERVER_INTEGRATION_TEST_SOURCE
 target_include_directories(httpserver_integration_tests
     PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${CMAKE_SOURCE_DIR}/src"
 )
 target_link_libraries(httpserver_integration_tests
     PRIVATE

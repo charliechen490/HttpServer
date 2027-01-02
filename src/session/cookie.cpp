@@ -97,15 +97,18 @@ bool isValidSessionIdFormat(std::string_view id) noexcept {
 
 CookieParseResult parseSessionCookie(const HeaderMap& headers, std::string_view cookieName) {
     CookieParseResult result;
-    if (cookieName.empty()) {
+    if (cookieName.empty() || !headers.has("cookie")) {
         return result;
     }
 
     bool matched = false;
     std::string_view matchedValue;
 
-    const auto cookieLines = headers.getAll("cookie");
-    for (const std::string_view line : cookieLines) {
+    for (const auto& entry : headers.entries()) {
+        if (entry.first != "cookie") {
+            continue;
+        }
+        const std::string_view line(entry.second);
         std::size_t start = 0;
         while (start <= line.size()) {
             const std::size_t semi = line.find(';', start);

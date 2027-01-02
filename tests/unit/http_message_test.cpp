@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 
+#include <functional>
 #include <string>
 #include <string_view>
 
@@ -53,6 +54,121 @@ TEST(HeaderMapTest, RejectsInvalidTcharAndControlCharactersWithoutMutating) {
 
     EXPECT_EQ(headers.size(), 1U);
     EXPECT_EQ(headers.get("x-valid"), std::optional<std::string_view>("ok\twith\ttab"));
+}
+
+TEST(HeaderMapTest, TracksKnownHeaderPresenceAcrossAllMutationsMovesAndParsing) {
+    const std::string_view kKnownNames[] = {
+        "Host",
+        "Origin",
+        "Cookie",
+        "Expect",
+        "Connection",
+        "User-Agent",
+        "If-None-Match",
+        "Content-Length",
+        "Transfer-Encoding",
+        "Access-Control-Request-Method",
+        "Access-Control-Request-Headers",
+    };
+
+    httpserver::HeaderMap headers;
+    for (std::string_view name : kKnownNames) {
+        EXPECT_FALSE(headers.has(name)) << name;
+        EXPECT_EQ(headers.get(name), std::nullopt) << name;
+        EXPECT_TRUE(headers.getAll(name).empty()) << name;
+    }
+
+    // Invalid mutations must not flip presence bits.
+    EXPECT_FALSE(headers.set("Origin", "bad\r\nvalue"));
+    EXPECT_FALSE(headers.add("Cookie", "bad\nvalue"));
+    EXPECT_FALSE(headers.has("origin"));
+    EXPECT_FALSE(headers.has("cookie"));
+
+    // Fast-path set() on absent known headers and add() on repeated known headers.
+    ASSERT_TRUE(headers.set("Origin", "https://app.example.com"));
+    ASSERT_TRUE(headers.add("Cookie", "a=1"));
+    ASSERT_TRUE(headers.add("COOKIE", "b=2"));
+    ASSERT_TRUE(headers.set("If-None-Match", "W/\"1-2\""));
+    ASSERT_TRUE(headers.set("User-Agent", "probe/1.0"));
+    ASSERT_TRUE(headers.set("X-Unrelated", "keep"));
+
+    EXPECT_TRUE(headers.has("ORIGIN"));
+    EXPECT_EQ(headers.get("origin"), std::optional<std::string_view>("https://app.example.com"));
+    EXPECT_TRUE(headers.has("cookie"));
+    EXPECT_EQ(headers.getAll("Cookie").size(), 2U);
+    EXPECT_TRUE(headers.has("if-none-match"));
+    EXPECT_TRUE(headers.has("user-agent"));
+    EXPECT_FALSE(headers.has("expect"));
+    EXPECT_FALSE(headers.has("transfer-encoding"));
+
+    // set() collapses duplicate known headers and preserves presence.
+    ASSERT_TRUE(headers.set("cookie", "c=3"));
+    ASSERT_EQ(headers.getAll("cookie").size(), 1U);
+    EXPECT_EQ(headers.get("cookie"), std::optional<std::string_view>("c=3"));
+
+    // remove() clears presence bits so lookups return absent immediately.
+    headers.remove("ORIGIN");
+    headers.remove("cookie");
+    headers.remove("expect"); // no-op remove on already absent known header
+    EXPECT_FALSE(headers.has("origin"));
+    EXPECT_EQ(headers.get("origin"), std::nullopt);
+    EXPECT_TRUE(headers.getAll("origin").empty());
+    EXPECT_FALSE(headers.has("cookie"));
+    EXPECT_EQ(headers.get("cookie"), std::nullopt);
+    EXPECT_TRUE(headers.getAll("cookie").empty());
+    EXPECT_TRUE(headers.has("if-none-match"));
+    EXPECT_TRUE(headers.has("x-unrelated"));
+
+    // Move preserves bits in destination and resets bits in moved-from map.
+    ASSERT_TRUE(headers.set("Origin", "https://moved.example.com"));
+    httpserver::HeaderMap moved(std::move(headers));
+    EXPECT_TRUE(moved.has("origin"));
+    EXPECT_TRUE(moved.has("if-none-match"));
+    EXPECT_FALSE(headers.has("origin"));
+    ASSERT_TRUE(headers.set("X-Fresh", "1"));
+    EXPECT_FALSE(headers.has("origin"));
+    EXPECT_FALSE(headers.has("if-none-match"));
+    EXPECT_TRUE(headers.has("x-fresh"));
+
+    // clear() resets all presence bits.
+    moved.clear();
+    EXPECT_FALSE(moved.has("origin"));
+    EXPECT_FALSE(moved.has("if-none-match"));
+    EXPECT_TRUE(moved.empty());
+
+    // Parser pipelining resets presence bits across requests on the same connection.
+    httpserver::Buffer wire;
+    wire.append(
+        "GET /api HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "Origin: https://app.example.com\r\n"
+        "Cookie: SID=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n"
+        "User-Agent: test-agent\r\n"
+        "\r\n"
+        "GET /ping HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "X-Probe: 1\r\n"
+        "\r\n");
+
+    httpserver::HttpParser parser;
+    ASSERT_EQ(parser.parse(wire).status, httpserver::ParseStatus::kComplete);
+    const httpserver::HttpRequest req1 = parser.takeRequest();
+    EXPECT_TRUE(req1.headers().has("host"));
+    EXPECT_TRUE(req1.headers().has("origin"));
+    EXPECT_TRUE(req1.headers().has("cookie"));
+    EXPECT_TRUE(req1.headers().has("user-agent"));
+    EXPECT_FALSE(req1.headers().has("expect"));
+
+    parser.reset();
+    ASSERT_EQ(parser.parse(wire).status, httpserver::ParseStatus::kComplete);
+    const httpserver::HttpRequest req2 = parser.takeRequest();
+    EXPECT_TRUE(req2.headers().has("host"));
+    EXPECT_TRUE(req2.headers().has("x-probe"));
+    EXPECT_FALSE(req2.headers().has("origin"));
+    EXPECT_FALSE(req2.headers().has("cookie"));
+    EXPECT_FALSE(req2.headers().has("user-agent"));
+    EXPECT_TRUE(req2.headers().getAll("cookie").empty());
+    EXPECT_EQ(req2.headers().get("origin"), std::nullopt);
 }
 
 TEST(HttpTypesTest, MapsAllSevenMethodsAndStandardReasonPhrases) {
@@ -133,6 +249,105 @@ TEST(HttpParserTest, PipelinedResetPreventsStaleBodyAndHeaderBleed) {
     EXPECT_TRUE(second.body().empty());
     EXPECT_FALSE(second.headers().has("x-first"));
     EXPECT_TRUE(input.empty());
+}
+
+TEST(HttpParserTest, ParsedTargetSharesSingleStorageAndPreservesStandaloneSetterCompatibility) {
+    auto isSubsliceOf = [](std::string_view sub, std::string_view whole) {
+        if (sub.empty()) {
+            return true;
+        }
+        return std::greater_equal<const char*>{}(sub.data(), whole.data()) &&
+               std::less_equal<const char*>{}(sub.data() + sub.size(),
+                                              whole.data() + whole.size());
+    };
+
+    // Long target (> SSO threshold) with path and query must slice from rawTarget storage.
+    {
+        const std::string target =
+            "/very/long/api/v1/resources/collection/items/1234567890"
+            "?alpha=one+two&beta=three%2Bfour&gamma=five";
+        httpserver::Buffer input;
+        input.append("GET " + target + " HTTP/1.1\r\nHost: localhost\r\n\r\n");
+
+        httpserver::HttpParser parser;
+        ASSERT_EQ(parser.parse(input).status, httpserver::ParseStatus::kComplete);
+
+        httpserver::HttpRequest req = parser.takeRequest();
+        EXPECT_EQ(req.rawTarget(), target);
+        EXPECT_EQ(req.rawPath(), "/very/long/api/v1/resources/collection/items/1234567890");
+        EXPECT_EQ(req.rawQuery(), "alpha=one+two&beta=three%2Bfour&gamma=five");
+        EXPECT_TRUE(isSubsliceOf(req.rawPath(), req.rawTarget()));
+        EXPECT_TRUE(isSubsliceOf(req.rawQuery(), req.rawTarget()));
+
+        // Move construction preserves target slices and lazy query parsing; moved-from stays safe.
+        httpserver::HttpRequest moved(std::move(req));
+        EXPECT_EQ(moved.rawTarget(), target);
+        EXPECT_EQ(moved.rawPath(), "/very/long/api/v1/resources/collection/items/1234567890");
+        EXPECT_EQ(moved.rawQuery(), "alpha=one+two&beta=three%2Bfour&gamma=five");
+        EXPECT_TRUE(isSubsliceOf(moved.rawPath(), moved.rawTarget()));
+        EXPECT_TRUE(isSubsliceOf(moved.rawQuery(), moved.rawTarget()));
+        EXPECT_EQ(moved.queryParam("alpha"), std::optional<std::string_view>("one two"));
+        EXPECT_EQ(moved.queryParam("beta"), std::optional<std::string_view>("three+four"));
+
+        // Standalone setRawPath overrides only rawPath, keeping rawTarget and rawQuery intact.
+        moved.setRawPath("/overridden/path");
+        EXPECT_EQ(moved.rawTarget(), target);
+        EXPECT_EQ(moved.rawPath(), "/overridden/path");
+        EXPECT_EQ(moved.rawQuery(), "alpha=one+two&beta=three%2Bfour&gamma=five");
+        EXPECT_EQ(moved.queryParam("gamma"), std::optional<std::string_view>("five"));
+
+        // Standalone setRawQuery overrides only rawQuery and invalidates lazy query cache.
+        moved.setRawQuery("delta=42&alpha=override");
+        EXPECT_EQ(moved.rawTarget(), target);
+        EXPECT_EQ(moved.rawPath(), "/overridden/path");
+        EXPECT_EQ(moved.rawQuery(), "delta=42&alpha=override");
+        EXPECT_FALSE(moved.hasQueryParam("gamma"));
+        EXPECT_EQ(moved.queryParam("delta"), std::optional<std::string_view>("42"));
+        EXPECT_EQ(moved.queryParam("alpha"), std::optional<std::string_view>("override"));
+    }
+
+    // Target without query and target with trailing '?' both share rawTarget storage.
+    {
+        const std::string noQuery = "/very/long/path/without/any/query/string/at/all/1234567890";
+        httpserver::Buffer input;
+        input.append("GET " + noQuery + " HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        httpserver::HttpParser parser;
+        ASSERT_EQ(parser.parse(input).status, httpserver::ParseStatus::kComplete);
+        httpserver::HttpRequest req = parser.takeRequest();
+        EXPECT_EQ(req.rawTarget(), noQuery);
+        EXPECT_EQ(req.rawPath(), noQuery);
+        EXPECT_TRUE(req.rawQuery().empty());
+        EXPECT_TRUE(isSubsliceOf(req.rawPath(), req.rawTarget()));
+
+        // Replacing rawTarget on a parsed request preserves previously parsed rawPath/rawQuery.
+        req.setRawTarget("/replaced?k=v");
+        EXPECT_EQ(req.rawTarget(), "/replaced?k=v");
+        EXPECT_EQ(req.rawPath(), noQuery);
+        EXPECT_TRUE(req.rawQuery().empty());
+    }
+
+    {
+        const std::string trailingQ = "/very/long/path/with/empty/query/marker/1234567890?";
+        httpserver::Buffer input;
+        input.append("GET " + trailingQ + " HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        httpserver::HttpParser parser;
+        ASSERT_EQ(parser.parse(input).status, httpserver::ParseStatus::kComplete);
+        const httpserver::HttpRequest req = parser.takeRequest();
+        EXPECT_EQ(req.rawTarget(), trailingQ);
+        EXPECT_EQ(req.rawPath(), "/very/long/path/with/empty/query/marker/1234567890");
+        EXPECT_TRUE(req.rawQuery().empty());
+        EXPECT_TRUE(isSubsliceOf(req.rawPath(), req.rawTarget()));
+    }
+
+    // Default-constructed HttpRequest with standalone setRawTarget keeps rawPath/rawQuery empty.
+    {
+        httpserver::HttpRequest req;
+        req.setRawTarget("/manual?a=1");
+        EXPECT_EQ(req.rawTarget(), "/manual?a=1");
+        EXPECT_TRUE(req.rawPath().empty());
+        EXPECT_TRUE(req.rawQuery().empty());
+        EXPECT_TRUE(req.queryParams().empty());
+    }
 }
 
 TEST(HttpParserTest, RejectsInvalidHeadersBareLfMissingHostAndBadMethodOrVersion) {

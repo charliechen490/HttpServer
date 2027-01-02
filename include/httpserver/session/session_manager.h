@@ -22,6 +22,7 @@ struct SessionConfig {
     std::chrono::milliseconds ttl{std::chrono::hours{1}};
     std::chrono::milliseconds maxLifetime{std::chrono::hours{24}};
     std::size_t maxSessions = 100000;
+    std::size_t maxSessionDataBytes = Session::kDefaultMaxDataBytes;
     std::size_t sweepShardsPerSecond = 4;
     std::size_t maxEvictPerShard = 256;
     CookieConfig cookie{};
@@ -95,10 +96,13 @@ public:
     std::size_t shardCount() const noexcept { return storage_->shardCount(); }
 
 private:
-    bool tryReserveSlot(std::size_t targetShard, Clock::time_point now);
+    class InFlightGuard;
+    class SlotReservation;
+
     bool tryReserveSlotCas() noexcept;
     void releaseSlot() noexcept;
     void releaseSlots(std::size_t count) noexcept;
+    void reconcileQuotaFromStorage() const noexcept;
     bool evictIfExpired(const std::string& id,
                         const std::shared_ptr<Session>& session,
                         Clock::time_point currentNow,
@@ -110,7 +114,13 @@ private:
     std::shared_ptr<SessionStorage> storage_;
     // Quota reservation counter: intentionally separate from storage's entry
     // count because it also includes in-flight pre-insert reservations.
-    std::atomic<std::size_t> activeSessions_;
+    // Guarded by saturating decrements, storage-count flooring, and quiescent
+    // reconciliation so unexpected external storage mutations never underflow
+    // or permanently drift quota.
+    mutable std::atomic<std::size_t> activeSessions_;
+    mutable std::atomic<bool> reconciling_{false};
+    std::atomic<std::size_t> inFlightOps_{0};
+    std::atomic<std::uint64_t> opSeq_{0};
     std::atomic<std::size_t> sweepCursor_{0};
 };
 

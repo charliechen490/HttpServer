@@ -1,5 +1,9 @@
 #include "httpserver/middleware/cors_middleware.h"
 #include "httpserver/middleware/middleware.h"
+#include "httpserver/session/session.h"
+#include "httpserver/session/session_manager.h"
+#include "httpserver/session/session_middleware.h"
+#include "httpserver/session/session_storage.h"
 
 #include <gtest/gtest.h>
 
@@ -371,6 +375,92 @@ TEST(CorsMiddlewareTest, NonCredentialWildcardEmitsLiteralStar) {
     EXPECT_EQ(ctx.response.headers().get("access-control-allow-origin"), "*");
     EXPECT_FALSE(ctx.response.headers().has("access-control-allow-credentials"));
     EXPECT_EQ(ctx.response.headers().get("vary"), "Origin");
+}
+
+TEST(CorsMiddlewareTest, GlobalCorsAndSessionProbePathShortCircuitsWithoutOriginOrCookie) {
+    CorsConfig corsCfg;
+    corsCfg.allowedOrigins = {"https://app.example.com"};
+    corsCfg.allowedMethods = {"GET", "POST"};
+    corsCfg.allowedHeaders = {"Content-Type"};
+    corsCfg.allowCredentials = true;
+
+    auto cors = CorsMiddleware::create(corsCfg);
+    ASSERT_NE(cors, nullptr);
+
+    httpserver::SessionConfig sessionCfg;
+    auto storage = std::make_shared<httpserver::MemorySessionStorage>();
+    auto manager = std::make_shared<httpserver::SessionManager>(sessionCfg, storage);
+    ASSERT_TRUE(manager->validateConfig());
+    auto sessionMw = std::make_shared<httpserver::SessionMiddleware>(manager);
+
+    MiddlewareChain chain;
+    ASSERT_TRUE(chain.use(cors));
+    ASSERT_TRUE(chain.use(sessionMw));
+    ASSERT_TRUE(chain.freeze());
+
+    // Probe request with many unrelated headers and no Origin/Cookie short-circuits both.
+    {
+        RequestContext ctx;
+        ctx.request.setMethod(HttpMethod::kGet);
+        ctx.request.setRawPath("/ping");
+        ASSERT_TRUE(ctx.request.headers().set("Host", "127.0.0.1:8080"));
+        for (int i = 0; i < 16; ++i) {
+            ASSERT_TRUE(ctx.request.headers().add("X-Probe-Header-" + std::to_string(i), "v"));
+        }
+
+        int handlerCalls = 0;
+        chain.execute(ctx, [&](RequestContext& c) {
+            ++handlerCalls;
+            EXPECT_EQ(c.session(), nullptr);
+            c.response.setStatus(HttpStatus::kOk);
+            c.response.setBody("pong");
+        });
+
+        EXPECT_EQ(handlerCalls, 1);
+        EXPECT_EQ(ctx.response.status(), HttpStatus::kOk);
+        EXPECT_EQ(ctx.response.body(), "pong");
+        EXPECT_FALSE(ctx.response.headers().has("access-control-allow-origin"));
+        EXPECT_FALSE(ctx.response.headers().has("vary"));
+        EXPECT_FALSE(ctx.response.headers().has("set-cookie"));
+    }
+
+    // Adding Origin + valid session Cookie activates both middlewares; removing restores bypass.
+    auto created = manager->createSession();
+    ASSERT_NE(created, nullptr);
+    ASSERT_TRUE(created->set("user", "alice"));
+
+    {
+        RequestContext ctx;
+        ctx.request.setMethod(HttpMethod::kGet);
+        ctx.request.setRawPath("/metrics");
+        ASSERT_TRUE(ctx.request.headers().set("Host", "127.0.0.1:8080"));
+        ASSERT_TRUE(ctx.request.headers().set("Origin", "https://app.example.com"));
+        ASSERT_TRUE(ctx.request.headers().set("Cookie", "SID=" + created->id()));
+
+        std::optional<std::string> seenUser;
+        chain.execute(ctx, [&](RequestContext& c) {
+            ASSERT_NE(c.session(), nullptr);
+            seenUser = c.session()->get("user");
+            c.response.setStatus(HttpStatus::kOk);
+        });
+
+        EXPECT_EQ(seenUser, std::optional<std::string>("alice"));
+        EXPECT_EQ(ctx.response.headers().get("access-control-allow-origin"),
+                  "https://app.example.com");
+        EXPECT_EQ(ctx.response.headers().get("access-control-allow-credentials"), "true");
+        EXPECT_EQ(ctx.response.headers().get("vary"), "Origin");
+
+        // Removing Origin and Cookie from the same HeaderMap restores short-circuit behavior.
+        ctx.request.headers().remove("Origin");
+        ctx.request.headers().remove("Cookie");
+        RequestContext cleanCtx(std::move(ctx.request));
+        chain.execute(cleanCtx, [](RequestContext& c) {
+            EXPECT_EQ(c.session(), nullptr);
+            c.response.setStatus(HttpStatus::kOk);
+        });
+        EXPECT_FALSE(cleanCtx.response.headers().has("access-control-allow-origin"));
+        EXPECT_FALSE(cleanCtx.response.headers().has("vary"));
+    }
 }
 
 } // namespace

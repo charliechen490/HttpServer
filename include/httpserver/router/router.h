@@ -122,17 +122,53 @@ private:
         bool isWildcard = false;
     };
 
+    // Stack-allocated small buffer for parameter captures during trie traversal
+    // and backtracking; transparently spills beyond kInlineCapacity to heap.
+    struct CaptureBuffer {
+        static constexpr std::size_t kInlineCapacity = 8;
+
+        void pushBack(RawCapture cap) {
+            if (size_ < kInlineCapacity) {
+                inlineData_[size_] = cap;
+            } else {
+                overflow_.push_back(cap);
+            }
+            ++size_;
+        }
+
+        void popBack() noexcept {
+            if (size_ == 0) {
+                return;
+            }
+            if (size_ > kInlineCapacity) {
+                overflow_.pop_back();
+            }
+            --size_;
+        }
+
+        std::size_t size() const noexcept { return size_; }
+
+        const RawCapture& operator[](std::size_t idx) const noexcept {
+            return (idx < kInlineCapacity) ? inlineData_[idx] : overflow_[idx - kInlineCapacity];
+        }
+
+    private:
+        std::array<RawCapture, kInlineCapacity> inlineData_{};
+        std::vector<RawCapture> overflow_;
+        std::size_t size_ = 0;
+    };
+
     static RouteMatch finalizeTerminal(const Node& node,
                                        std::size_t methodIdx,
                                        HttpMethod method,
-                                       const std::vector<RawCapture>& captures);
+                                       const CaptureBuffer& captures);
 
     static RouteMatch matchRecursive(const Node& node,
                                      std::string_view rawPath,
                                      std::size_t segOffset,
                                      std::size_t methodIdx,
                                      HttpMethod method,
-                                     std::vector<RawCapture>& captures);
+                                     CaptureBuffer& captures);
 
     std::unique_ptr<Node> root_;
     bool frozen_ = false;

@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -19,11 +20,13 @@ namespace httpserver {
 class Session {
 public:
     using Clock = std::chrono::steady_clock;
+    static constexpr std::size_t kDefaultMaxDataBytes = 16U * 1024U;
 
     Session(std::string id,
             Clock::time_point createdAt,
             Clock::time_point expiresAt,
-            std::unordered_map<std::string, std::string> initialData = {});
+            std::unordered_map<std::string, std::string> initialData = {},
+            std::size_t maxDataBytes = kDefaultMaxDataBytes);
 
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;
@@ -31,6 +34,8 @@ public:
     const std::string& id() const noexcept { return id_; }
     Clock::time_point createdAt() const noexcept { return createdAt_; }
     Clock::time_point expiresAt() const noexcept;
+    std::size_t maxDataBytes() const noexcept { return maxDataBytes_; }
+    std::size_t dataBytes() const noexcept;
 
     // Atomically extends expiresAtMs_ via CAS only if current value equals
     // expected (at ms granularity) and newExpiry > expected.
@@ -57,10 +62,12 @@ private:
 
     const std::string id_;
     const Clock::time_point createdAt_;
+    const std::size_t maxDataBytes_;
     std::atomic<std::int64_t> expiresAtMs_;
 
     mutable std::mutex mutex_;
     std::unordered_map<std::string, std::string> data_;
+    std::size_t dataBytes_ = 0;
     bool destroyed_ = false;
 };
 

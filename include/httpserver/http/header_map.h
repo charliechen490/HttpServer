@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -18,6 +19,23 @@ public:
     using Entry = std::pair<std::string, std::string>;
     using EntryList = std::vector<Entry>;
 
+    HeaderMap() = default;
+    HeaderMap(const HeaderMap&) = default;
+    HeaderMap& operator=(const HeaderMap&) = default;
+    HeaderMap(HeaderMap&& other) noexcept
+        : entries_(std::move(other.entries_)),
+          knownHeaderMask_(other.knownHeaderMask_) {
+        other.knownHeaderMask_ = 0;
+    }
+    HeaderMap& operator=(HeaderMap&& other) noexcept {
+        if (this != &other) {
+            entries_ = std::move(other.entries_);
+            knownHeaderMask_ = other.knownHeaderMask_;
+            other.knownHeaderMask_ = 0;
+        }
+        return *this;
+    }
+
     static bool isValidHeaderName(std::string_view name) noexcept;
     static bool isValidHeaderValue(std::string_view value) noexcept;
 
@@ -28,7 +46,10 @@ public:
     std::vector<std::string_view> getAll(std::string_view name) const;
     bool has(std::string_view name) const noexcept;
     void remove(std::string_view name) noexcept;
-    void clear() noexcept { entries_.clear(); }
+    void clear() noexcept {
+        entries_.clear();
+        knownHeaderMask_ = 0;
+    }
 
     std::size_t size() const noexcept { return entries_.size(); }
     bool empty() const noexcept { return entries_.empty(); }
@@ -40,6 +61,7 @@ private:
     void addNormalizedUnchecked(std::string lowerName, std::string value);
 
     EntryList entries_;
+    std::uint32_t knownHeaderMask_ = 0;
 };
 
 } // namespace httpserver

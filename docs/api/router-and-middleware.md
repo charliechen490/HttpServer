@@ -132,7 +132,7 @@ public:
 
 - **注册期校验**：冲突路径、同名位置不同参数名、非末段通配符或冻结后注册均返回 `false` 并写入 `errorOut`。
 - **`freeze(workerThreads, errorOut)`**：若存在 `ExecMode::kWorkerPool` 路由但 `workerThreads == 0` 则 fail-fast 返回 `false`。
-- **`match(method, rawPath)`**：冻结后严格只读、零锁、零原子操作，可由多个 Sub Loop 并发调用。
+- **`match(method, rawPath)`**：冻结后严格只读、零锁、零原子操作，可由多个 Sub Loop 并发调用；遍历与回溯阶段使用栈上固定容量小缓冲暂存路径参数捕获（超出栈容量时自动回退堆存储）。
 
 相关概念：[RequestContext 与 Segment Trie 路由](../learn/02-http-and-routing.md#request-context-and-router)。
 
@@ -288,6 +288,6 @@ public:
 };
 ```
 
-可选的全局访问日志中间件。跨 `next()` 使用 `steady_clock` 测量请求耗时，对方法、路径等不可信字段执行 `sanitizeLogField()` 清洗后写入 `AsyncLogger`。`logger` 为空时 `validate()` 返回 `false`。
+可选的全局访问日志中间件。跨 `next()` 使用 `steady_clock` 测量请求耗时，对路径等字段执行 `sanitizeLogField()` 清洗，并对双引号包裹字段（`ua="..."`）同时转义反斜杠 `\` 与双引号 `"` 以阻断引号闭合与字段注入；下游抛出未处理异常时仍会记录一条 `status=500` 的访问日志再重新抛出给异常隔离层（不漏记也不重复输出）。`logger` 为空时 `validate()` 返回 `false`。
 
 相关概念：[双缓冲异步日志 AsyncLogger](../learn/05-session-and-observability.md#async-logger)。

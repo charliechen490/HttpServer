@@ -240,7 +240,7 @@ ASCII 小写归一化、保留插入顺序、支持同名多值字段的扁平 H
 
 - **`isValidHeaderName()` / `isValidHeaderValue()`**：按 RFC 9110 `tchar` 校验字段名，并拒绝含 `\r`、`\n`、`\0` 等非法控制字符的值。
 - **`set()` / `add()`**：先校验合法性并转小写；`set()` 替换所有同名旧值，`add()` 追加新值（适用于 `Set-Cookie` 等多值头）；非法输入返回 `false` 且不修改容器。
-- **`get()` / `getAll()` / `has()` / `remove()`**：均大小写不敏感匹配。
+- **`get()` / `getAll()` / `has()` / `remove()`**：均大小写不敏感匹配。内部为常见高频头（如 `Host`、`Origin`、`Cookie`、`Connection`、`Content-Length`、`Transfer-Encoding`、`Expect`、`User-Agent`、`If-None-Match` 与 CORS 预检头）维护存在位掩码，未携带时以 O(1) 短路避免全表线性扫描。
 
 相关概念：[HTTP/1.1 增量解析与报文模型](../learn/02-http-and-routing.md#http-message-and-parser)。
 
@@ -357,7 +357,7 @@ public:
 
 完全自持有的 HTTP 请求对象，与 Connection 输入缓冲无生命周期耦合，可安全移动至 Worker Pool。
 
-- `rawTarget()` / `rawPath()` / `rawQuery()` 保留解析出的未解码原始切片。
+- `rawTarget()` / `rawPath()` / `rawQuery()` 保留解析出的未解码原始切片。常规解析路径上三者共享单一原始目标存储并通过偏移量切片零额外堆分配；调用 `setRawPath()` / `setRawQuery()` / `setRawTarget()` 单独修改时自动隔离覆盖，保持原有语义兼容。
 - `queryParams()` / `queryParam()` / `queryParamsAll()` / `hasQueryParam()` 惰性解析并缓存 Query 参数（非并发读同步，同一请求对象应单线程访问）。
 
 相关概念：[HTTP/1.1 增量解析与报文模型](../learn/02-http-and-routing.md#http-message-and-parser)。
@@ -708,6 +708,7 @@ public:
 - **`create(config, errorOut)`**：校验目录与字节预算上限，失败返回空指针并填充 `errorOut`。
 - `makeHandler()` 和 `makeFixedFileHandler(relativePath)` 生成持有内部共享状态的 `Handler`，在调用方释放 `StaticFileHandler` 句柄后仍可提供 `GET`/`HEAD` 文件服务。
 - `makeHandler()` 和 `handleRequest(ctx)` 对通配路由参数执行一次百分号解码。`makeFixedFileHandler(relativePath)` 和 `handleFixedFile(ctx, relativePath)` 接受字面相对路径，文件名中的 `%` 和空格按原样匹配。
-- 两类路径共用路径段校验，并通过逐段 `openat(O_NOFOLLOW)` 防止符号链接 TOCTOU。末段用 `O_NONBLOCK` 防 FIFO 阻塞，并用 `fstat(S_ISREG)` 校验文件类型。目录与不存在路径统一返回 `404`。服务通过 `read()` 从已打开的描述符读取文件内容。
+- 两类路径共用路径段校验，并通过逐段 `openat(O_NOFOLLOW)` 防止符号链接 TOCTOU。末段用 `O_NONBLOCK` 防 FIFO 阻塞，并用 `fstat(S_ISREG)` 校验文件类型。目录、不存在路径以及权限受限（`EACCES` / `EPERM`）统一返回 `404 Not Found`，不产生 `500` 或 `status5xx` 污染。
+- 正常 `GET`/`HEAD` 响应会基于文件修改时间与字节大小输出弱 `ETag`（`W/"<mtime>-<size>"`）。当请求携带匹配的 `If-None-Match`（支持单值弱/强标签比较、逗号分隔列表、多头及 `*`）时，`GET` 与 `HEAD` 均直接返回 `304 Not Modified`（携带 `ETag`，不读取文件正文且无响应体）；未匹配时按常规流程通过 `read()` 返回 `200 OK` 与完整正文。
 
 相关概念：[挂载于 Worker Pool 的安全静态文件服务](../learn/04-concurrency-and-shutdown.md#static-file-security)。

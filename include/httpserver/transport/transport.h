@@ -61,6 +61,9 @@ public:
     virtual TransportStep state() const noexcept = 0;
     virtual std::size_t pendingInboundBytes() const noexcept = 0;
     virtual std::size_t pendingOutboundBytes() const noexcept = 0;
+    // Returns true only when plaintext bytes may be written directly to the wire
+    // socket without transport-layer transformation (never true for TLS).
+    virtual bool supportsDirectWireWrite() const noexcept { return false; }
 };
 
 class PlainTransport final : public Transport {
@@ -80,6 +83,7 @@ public:
     TransportStep state() const noexcept override;
     std::size_t pendingInboundBytes() const noexcept override { return 0; }
     std::size_t pendingOutboundBytes() const noexcept override { return 0; }
+    bool supportsDirectWireWrite() const noexcept override { return !localShutdownQueued_; }
 
 private:
     TransportStep makeStep(TransportStatus status) const noexcept;
