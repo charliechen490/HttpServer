@@ -25,8 +25,10 @@ public:
         }
         certPath_ = (dir_.path() / "cert.pem").string();
         keyPath_ = (dir_.path() / "key.pem").string();
+        encryptedKeyPath_ = (dir_.path() / "encrypted_key.pem").string();
         otherKeyPath_ = (dir_.path() / "other_key.pem").string();
-        valid_ = generateCertAndKey(certPath_, keyPath_) && generateKeyOnly(otherKeyPath_);
+        valid_ = generateCertAndKey(certPath_, keyPath_, encryptedKeyPath_) &&
+                 generateKeyOnly(otherKeyPath_);
     }
 
     TempTlsCertFiles(const TempTlsCertFiles&) = delete;
@@ -35,6 +37,7 @@ public:
     bool valid() const noexcept { return valid_; }
     const std::string& certPath() const noexcept { return certPath_; }
     const std::string& keyPath() const noexcept { return keyPath_; }
+    const std::string& encryptedKeyPath() const noexcept { return encryptedKeyPath_; }
     const std::string& otherKeyPath() const noexcept { return otherKeyPath_; }
 
 private:
@@ -44,6 +47,25 @@ private:
             return false;
         }
         const int ok = PEM_write_PrivateKey(f, pkey, nullptr, nullptr, 0, nullptr, nullptr);
+        std::fclose(f);
+        return ok == 1;
+    }
+
+    static bool writeEncryptedKeyPem(const std::string& path,
+                                     EVP_PKEY* pkey,
+                                     std::string_view passphrase) {
+        FILE* f = std::fopen(path.c_str(), "wb");
+        if (f == nullptr) {
+            return false;
+        }
+        const int ok = PEM_write_PrivateKey(
+            f,
+            pkey,
+            EVP_aes_256_cbc(),
+            reinterpret_cast<const unsigned char*>(passphrase.data()),
+            static_cast<int>(passphrase.size()),
+            nullptr,
+            nullptr);
         std::fclose(f);
         return ok == 1;
     }
@@ -58,7 +80,9 @@ private:
         return ok;
     }
 
-    static bool generateCertAndKey(const std::string& certPath, const std::string& keyPath) {
+    static bool generateCertAndKey(const std::string& certPath,
+                                   const std::string& keyPath,
+                                   const std::string& encryptedKeyPath) {
         EVP_PKEY* pkey = EVP_EC_gen("P-256");
         if (pkey == nullptr) {
             return false;
@@ -81,7 +105,8 @@ private:
                 reinterpret_cast<const unsigned char*>("127.0.0.1"), -1, -1, 0);
             if (X509_set_issuer_name(x509, name) == 1 &&
                 X509_sign(x509, pkey, EVP_sha256()) > 0 &&
-                writeKeyPem(keyPath, pkey)) {
+                writeKeyPem(keyPath, pkey) &&
+                writeEncryptedKeyPem(encryptedKeyPath, pkey, "test-passphrase-do-not-prompt")) {
                 FILE* cf = std::fopen(certPath.c_str(), "wb");
                 if (cf != nullptr) {
                     ok = (PEM_write_X509(cf, x509) == 1);
@@ -98,6 +123,7 @@ private:
     TempDir dir_;
     std::string certPath_;
     std::string keyPath_;
+    std::string encryptedKeyPath_;
     std::string otherKeyPath_;
     bool valid_ = false;
 };
