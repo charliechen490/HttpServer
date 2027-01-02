@@ -295,6 +295,18 @@ TEST(HttpsTlsTest, FailsFastOnInvalidTlsConfigAndRecordHeadroom) {
         EXPECT_FALSE(server.start());
     }
 
+    // Encrypted PEM private key must fail immediately without prompting /dev/tty.
+    {
+        ServerConfig cfg = makeTlsServerConfig(certs, TlsVersion::kTls1_3, 1);
+        cfg.tls->privateKeyFile = certs.encryptedKeyPath();
+        Server server(cfg);
+        std::string err;
+        EXPECT_FALSE(server.start(&err));
+        EXPECT_FALSE(err.empty());
+        EXPECT_NE(err.find("SSL_CTX_use_PrivateKey_file"), std::string::npos) << err;
+        EXPECT_NE(err.find("passphrase"), std::string::npos) << err;
+    }
+
     // readHighWaterMark < maxHeaderBytes + kTlsRecordHeadroom.
     {
         ServerConfig cfg = makeTlsServerConfig(certs, TlsVersion::kTls1_3, 1);

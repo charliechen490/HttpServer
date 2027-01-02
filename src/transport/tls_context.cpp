@@ -36,6 +36,16 @@ void setMessage(std::string* errorOut, const char* msg) {
     }
 }
 
+int noPassphraseCallback(char* /*buf*/,
+                         int /*size*/,
+                         int /*rwflag*/,
+                         void* userdata) noexcept {
+    if (userdata != nullptr) {
+        *static_cast<bool*>(userdata) = true;
+    }
+    return 0;
+}
+
 bool mapMaxVersion(TlsVersion ver, int& outOpenSslVersion) noexcept {
     switch (ver) {
         case TlsVersion::kTls1_2:
@@ -114,10 +124,19 @@ std::shared_ptr<const TlsContext> TlsContext::create(const TlsConfig& config,
         return nullptr;
     }
 
-    if (SSL_CTX_use_PrivateKey_file(ctx.get(),
-                                    config.privateKeyFile.c_str(),
-                                    SSL_FILETYPE_PEM) != 1) {
-        setError(errorOut, "SSL_CTX_use_PrivateKey_file failed");
+    // Reject passphrase-protected private keys immediately instead of prompting /dev/tty.
+    bool passphraseRequested = false;
+    SSL_CTX_set_default_passwd_cb(ctx.get(), noPassphraseCallback);
+    SSL_CTX_set_default_passwd_cb_userdata(ctx.get(), &passphraseRequested);
+
+    const int keyOk = SSL_CTX_use_PrivateKey_file(
+        ctx.get(), config.privateKeyFile.c_str(), SSL_FILETYPE_PEM);
+    SSL_CTX_set_default_passwd_cb_userdata(ctx.get(), nullptr);
+    if (keyOk != 1) {
+        setError(errorOut,
+                 passphraseRequested
+                     ? "SSL_CTX_use_PrivateKey_file failed: encrypted private keys requiring a passphrase are not supported"
+                     : "SSL_CTX_use_PrivateKey_file failed");
         return nullptr;
     }
 
