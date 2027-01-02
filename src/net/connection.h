@@ -146,6 +146,7 @@ private:
     const Router& router_;
     const MiddlewareChain& middlewareChain_;
     LoopMetrics& loopMetrics_;
+    std::shared_ptr<AsyncLogger> logger_;
 
     std::size_t perRoundReadBudget_ = 65536;
     std::size_t perRoundWriteBudget_ = 65536;

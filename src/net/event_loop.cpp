@@ -441,6 +441,7 @@ void EventLoop::handleAccept() {
         const std::size_t current =
             sharedState_->activeConnections.value.load(std::memory_order_acquire);
         if (current >= config_.maxConnections) {
+            loopMetrics_.rejectedMaxConnections.inc();
             // clientFd closes automatically on scope exit.
             continue;
         }

@@ -41,6 +41,7 @@ Connection::Connection(ConnId id,
       router_(router),
       middlewareChain_(middlewareChain),
       loopMetrics_(loopMetrics),
+      logger_(config.logger),
       perRoundReadBudget_(config.perRoundReadBudget),
       perRoundWriteBudget_(config.perRoundWriteBudget),
       roundWriteBudgetRemaining_(config.perRoundWriteBudget),
@@ -463,6 +464,7 @@ void Connection::processAppInput(bool peerClosed) {
             task.requestSeq = requestSeq;
             task.middlewareChain = &middlewareChain_;
             task.handler = &match.endpoint->handler;
+            task.logger = logger_;
             task.ctx = std::move(ctx);
             task.cancelToken = cancelToken;
 
@@ -536,7 +538,7 @@ void Connection::processAppInput(bool peerClosed) {
         }
 
         // Isolate handler/middleware exceptions from the EventLoop thread.
-        executeChainIsolated(middlewareChain_, ctx, *terminalHandler);
+        executeChainIsolated(middlewareChain_, ctx, *terminalHandler, logger_.get());
         if (finalizeAndSendResponse(ctx.response, reqMethod, reqKeepAlive, peerClosed)) {
             return;
         }

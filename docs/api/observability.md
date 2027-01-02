@@ -164,6 +164,7 @@ struct MetricsSnapshot {
     std::uint64_t writeStallTimeouts = 0;
     std::uint64_t workerTimeouts = 0;
     std::uint64_t rejected503 = 0;
+    std::uint64_t rejectedMaxConnections = 0;
     std::uint64_t emfileBackoffs = 0;
     std::uint64_t activeConnections = 0;
     std::uint64_t outstandingWorkerTasks = 0;
@@ -173,7 +174,7 @@ struct MetricsSnapshot {
 };
 ```
 
-由 `Server::metricsSnapshot()` 聚合产出的纯值运行期指标快照，可自由跨线程拷贝。包含按循环聚合的单调计数器、实时水位 gauge（`activeConnections`、`outstandingWorkerTasks`、`activeSessions`）、丢弃日志总数与运行时长 `uptimeMs`。
+由 `Server::metricsSnapshot()` 聚合产出的纯值运行期指标快照，可自由跨线程拷贝。包含按循环聚合的单调计数器（含 Main Loop 满载拒连计数 `rejectedMaxConnections`）、实时水位 gauge（`activeConnections`、`outstandingWorkerTasks`、`activeSessions`）、丢弃日志总数与运行时长 `uptimeMs`。
 
 相关概念：[单写者运行期指标与 Prometheus 输出](../learn/05-session-and-observability.md#single-writer-metrics)。
 
@@ -187,7 +188,7 @@ struct MetricsSnapshot {
 std::string formatPrometheusMetrics(const MetricsSnapshot& snapshot);
 ```
 
-将 `MetricsSnapshot` 序列化为标准 Prometheus 0.0.4 纯文本暴露格式，零 JSON 依赖。
+将 `MetricsSnapshot` 序列化为标准 Prometheus 0.0.4 纯文本暴露格式（含 `httpserver_rejected_max_connections_total` 等全部计数器与 gauge），零 JSON 依赖。
 
 相关概念：[单写者运行期指标与 Prometheus 输出](../learn/05-session-and-observability.md#single-writer-metrics)。
 

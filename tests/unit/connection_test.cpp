@@ -1,4 +1,6 @@
 #include "httpserver/http/request_context.h"
+#include "httpserver/log/async_logger.h"
+#include "httpserver/middleware/access_log_middleware.h"
 #include "httpserver/middleware/middleware.h"
 #include "httpserver/router/router.h"
 #include "httpserver/transport/tls_config.h"
@@ -2238,6 +2240,107 @@ TEST(ConnectionUnitTest, SharedLoopScratchBufferStaysIsolatedAcrossConnectionsAn
               "content-length: 2\r\n"
               "\r\n"
               "ok");
+}
+
+TEST(ConnectionUnitTest, IoLoopUnhandledExceptionLogsErrorAndAccess500AndClosesConnection) {
+    httpserver::AsyncLoggerConfig logCfg;
+    logCfg.mode = httpserver::LogMode::kSyncStderr;
+    logCfg.minLevel = httpserver::LogLevel::kInfo;
+    auto logger = std::make_shared<httpserver::AsyncLogger>(logCfg);
+    ASSERT_TRUE(logger->start());
+
+    // 1. Handler throws std::runtime_error with control chars in message.
+    {
+        ServerConfig cfg;
+        cfg.logger = logger;
+        cfg.shutdownTimeout = std::chrono::milliseconds(0);
+        PlainConnectionHarness h(cfg);
+        ASSERT_TRUE(h.middleware.use(
+            std::make_shared<httpserver::AccessLogMiddleware>(logger, httpserver::LogLevel::kInfo)));
+        ASSERT_TRUE(h.router.addRoute(HttpMethod::kPost, "/boom/std", [](RequestContext& ctx) {
+            ctx.response.setStatus(HttpStatus::kOk);
+            ctx.response.setBody("secret");
+            throw std::runtime_error("db failure\r\nforged");
+        }));
+        h.init();
+        h.conn->start();
+
+        testing::internal::CaptureStderr();
+        h.host->pushInbound("POST /boom/std HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        h.conn->handleEvent(kEventRead);
+        const std::string output = testing::internal::GetCapturedStderr();
+
+        const std::string out = h.host->takeOutbound();
+        EXPECT_NE(out.find("HTTP/1.1 500 Internal Server Error\r\n"), std::string::npos) << out;
+        EXPECT_NE(out.find("connection: close\r\n"), std::string::npos) << out;
+        EXPECT_EQ(out.find("secret"), std::string::npos) << out;
+        EXPECT_EQ(out.find("db failure"), std::string::npos) << out;
+        EXPECT_TRUE(h.conn->isClosed());
+
+        EXPECT_NE(output.find("[ERROR]"), std::string::npos) << output;
+        EXPECT_NE(output.find("method=POST"), std::string::npos) << output;
+        EXPECT_NE(output.find("path=/boom/std"), std::string::npos) << output;
+        EXPECT_NE(output.find("db failure\\r\\nforged"), std::string::npos) << output;
+        EXPECT_EQ(output.find('\r'), std::string::npos) << output;
+        EXPECT_NE(output.find("access method=POST path=/boom/std status=500 "), std::string::npos)
+            << output;
+    }
+
+    // 2. Middleware throws unknown non-std::exception.
+    {
+        ServerConfig cfg;
+        cfg.logger = logger;
+        cfg.shutdownTimeout = std::chrono::milliseconds(0);
+        PlainConnectionHarness h(cfg);
+        ASSERT_TRUE(h.middleware.use(
+            std::make_shared<httpserver::AccessLogMiddleware>(logger, httpserver::LogLevel::kInfo)));
+        ASSERT_TRUE(h.middleware.use([](RequestContext&, httpserver::Next&) { throw 42; }));
+        ASSERT_TRUE(h.router.addRoute(HttpMethod::kGet, "/boom/unknown", [](RequestContext& ctx) {
+            ctx.response.setStatus(HttpStatus::kOk);
+        }));
+        h.init();
+        h.conn->start();
+
+        testing::internal::CaptureStderr();
+        h.host->pushInbound("GET /boom/unknown HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        h.conn->handleEvent(kEventRead);
+        const std::string output = testing::internal::GetCapturedStderr();
+
+        const std::string out = h.host->takeOutbound();
+        EXPECT_NE(out.find("HTTP/1.1 500 Internal Server Error\r\n"), std::string::npos) << out;
+        EXPECT_NE(out.find("connection: close\r\n"), std::string::npos) << out;
+        EXPECT_TRUE(h.conn->isClosed());
+
+        EXPECT_NE(output.find("[ERROR]"), std::string::npos) << output;
+        EXPECT_NE(output.find("method=GET"), std::string::npos) << output;
+        EXPECT_NE(output.find("path=/boom/unknown"), std::string::npos) << output;
+        EXPECT_NE(output.find("unknown exception"), std::string::npos) << output;
+        EXPECT_NE(output.find("access method=GET path=/boom/unknown status=500 "),
+                  std::string::npos)
+            << output;
+    }
+
+    // 3. Unconfigured logger still isolates exceptions cleanly without crashing.
+    {
+        ServerConfig cfg;
+        cfg.shutdownTimeout = std::chrono::milliseconds(0);
+        PlainConnectionHarness h(cfg);
+        ASSERT_TRUE(h.router.addRoute(HttpMethod::kGet, "/boom/nolog", [](RequestContext&) {
+            throw std::runtime_error("no logger attached");
+        }));
+        h.init();
+        h.conn->start();
+
+        h.host->pushInbound("GET /boom/nolog HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        h.conn->handleEvent(kEventRead);
+
+        const std::string out = h.host->takeOutbound();
+        EXPECT_NE(out.find("HTTP/1.1 500 Internal Server Error\r\n"), std::string::npos) << out;
+        EXPECT_NE(out.find("connection: close\r\n"), std::string::npos) << out;
+        EXPECT_TRUE(h.conn->isClosed());
+    }
+
+    logger->stop();
 }
 
 } // namespace

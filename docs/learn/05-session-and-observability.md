@@ -94,7 +94,7 @@ bool setupSession(httpserver::ServerConfig& serverCfg, httpserver::Server*& outS
 - **[`AsyncLogger`](../api/observability.md#asynclogger)**：无全局单例的显式 RAII 日志对象，由 [`AsyncLoggerConfig`](../api/observability.md#asyncloggerconfig) 配置运行模式（[`LogMode::kAsync`](../api/observability.md#logmode) 或同步测试模式 [`LogMode::kSyncStderr`](../api/observability.md#logmode)）、日志级别（[`LogLevel`](../api/observability.md#loglevel)）、缓冲块大小与最大待刷队列长度。
 - **永不阻塞生产线程**：当待刷缓冲队列达到 `maxPendingBuffers` 上限时，新日志立即丢弃而不是阻塞等待，同时递增严格单调的 `totalDroppedLogs()` 并在下一次刷盘时追加丢弃摘要行。
 - **安全清洗与最外层停机序**：[`sanitizeLogField`](../api/observability.md#sanitizelogfield) 自动转义 `\r`/`\n` 并替换控制字符以防止多行日志注入。按[三阶段停机顺序](04-concurrency-and-shutdown.md#drain-window-and-graceful-shutdown)，[`AsyncLogger`](../api/observability.md#asynclogger) 必须作为最外层对象早于 [`Server`](../api/net.md#server) 启动，并在 [`Server::wait()`](../api/net.md#server) 返回、全部事件循环与 Worker Pool 均退出后再调用 `stop()` 刷尽落盘。
-- **[`AccessLogMiddleware`](../api/router-and-middleware.md#accesslogmiddleware)**：将访问日志解耦为可选的全局[洋葱中间件](02-http-and-routing.md#onion-middleware-and-cors)，用 `steady_clock` 统计延迟并清洗字段；压测场景可零成本关闭。
+- **[`AccessLogMiddleware`](../api/router-and-middleware.md#accesslogmiddleware)**：将访问日志解耦为可选的全局[洋葱中间件](02-http-and-routing.md#onion-middleware-and-cors)，用 `steady_clock` 统计延迟、对双引号字段转义 `\` 与 `"` 防止字段注入，并在下游抛出未处理异常时确保记录 `status=500`（同时由 I/O 线程或 Worker Pool 异常隔离层向已配置的 [`AsyncLogger`](../api/observability.md#asynclogger) 输出含 HTTP 方法、脱敏路径与异常摘要的 `ERROR` 诊断日志）；压测场景可零成本关闭。
 
 ### 示例
 
@@ -151,7 +151,7 @@ bool runWithLogger() {
 
 ### 概念：单写者槽位、纯值快照与零 JSON Prometheus 处理器
 
-- **单写者计数与 [`MetricsSnapshot`](../api/observability.md#metricssnapshot)**：每个事件循环独占一个缓存行对齐的指标槽位，仅由该循环线程写入（卸载任务的统计结果回投归属 Loop 登记）。调用 [`Server::metricsSnapshot()`](../api/net.md#server) 时聚合为线程安全的纯值快照，覆盖全部计数与实时水位（完整字段列表见 [`MetricsSnapshot`](../api/observability.md#metricssnapshot)）。
+- **单写者计数与 [`MetricsSnapshot`](../api/observability.md#metricssnapshot)**：每个事件循环独占一个缓存行对齐的指标槽位，仅由该循环线程写入（含 Main Loop 达到 `maxConnections` 拒连时的 `rejectedMaxConnections`，卸载任务的统计结果回投归属 Loop 登记）。调用 [`Server::metricsSnapshot()`](../api/net.md#server) 时聚合为线程安全的纯值快照，覆盖全部计数与实时水位（完整字段列表见 [`MetricsSnapshot`](../api/observability.md#metricssnapshot)）。
 - **[`formatPrometheusMetrics`](../api/observability.md#formatprometheusmetrics) 与 [`MetricsHandler`](../api/observability.md#metricshandler)**：零 JSON 依赖地将 [`MetricsSnapshot`](../api/observability.md#metricssnapshot) 格式化为 Prometheus 0.0.4 纯文本格式（内容类型 [`kPrometheusContentType`](../api/observability.md#kprometheuscontenttype)），可直接作为路由处理器挂在 `/metrics` 上。
 - **构建元信息**：[`buildInfo`](../api/net.md#buildinfo-1) 与 [`formatBuildInfo`](../api/net.md#formatbuildinfo) 返回编译期注入的 [`BuildInfo`](../api/net.md#buildinfo)，压测预检脚本依赖其中的 `sanitizers` 标记防止误测插桩二进制。
 

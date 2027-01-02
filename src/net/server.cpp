@@ -389,6 +389,7 @@ MetricsSnapshot Server::metricsSnapshot() const noexcept {
         snap.writeStallTimeouts += lm.writeStallTimeouts.load();
         snap.workerTimeouts += lm.workerTimeouts.load();
         snap.rejected503 += lm.rejected503.load();
+        snap.rejectedMaxConnections += lm.rejectedMaxConnections.load();
         snap.emfileBackoffs += lm.emfileBackoffs.load();
     }
 
