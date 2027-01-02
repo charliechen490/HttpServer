@@ -37,6 +37,7 @@ set(HTTPSERVER_UNIT_TEST_SOURCES
     unit/plain_transport_test.cpp
     unit/tls_transport_test.cpp
     unit/connection_test.cpp
+    unit/socket_ops_test.cpp
     unit/worker_pool_test.cpp
     unit/signal_bridge_test.cpp
     unit/session_and_cookie_test.cpp

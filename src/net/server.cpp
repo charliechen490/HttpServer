@@ -123,6 +123,31 @@ bool Server::validateConfig(std::string* errorOut) const {
         return false;
     }
 
+    if (config_.listenBacklog <= 0) {
+        setError("listenBacklog must be > 0");
+        return false;
+    }
+
+    struct NonNegativeTimeout {
+        const char* name;
+        std::chrono::milliseconds value;
+    };
+    const NonNegativeTimeout nonNegativeTimeouts[] = {
+        {"drainTimeout", config_.drainTimeout},
+        {"handshakeTimeout", config_.handshakeTimeout},
+        {"headerTimeout", config_.headerTimeout},
+        {"bodyTimeout", config_.bodyTimeout},
+        {"idleTimeout", config_.idleTimeout},
+        {"shutdownTimeout", config_.shutdownTimeout},
+        {"writeStallTimeout", config_.writeStallTimeout},
+    };
+    for (const auto& timeout : nonNegativeTimeouts) {
+        if (timeout.value.count() < 0) {
+            setError(std::string(timeout.name) + " must be >= 0");
+            return false;
+        }
+    }
+
     if (config_.maxConnections == 0 || config_.perRoundAcceptBudget == 0 ||
         config_.perRoundReadBudget == 0 || config_.perRoundWriteBudget == 0 ||
         config_.maxWriteBufferBytes == 0 || config_.acceptBackoff.count() <= 0) {
