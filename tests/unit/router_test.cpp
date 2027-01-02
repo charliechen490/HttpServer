@@ -366,4 +366,59 @@ TEST(RouterTest, PathCursorPreservesEmptySegmentsDoubleSlashesAndDeepBacktrackin
     EXPECT_EQ(terminal405.allowHeader, "GET, HEAD");
 }
 
+TEST(RouterTest, CapturesBeyondInlineStackCapacityAndBacktracksAcrossBoundary) {
+    Router router;
+    // 10 parameters exceed the inline stack buffer capacity (8) and exercise heap overflow.
+    ASSERT_TRUE(router.Get("/ov/:p1/:p2/:p3/:p4/:p5/:p6/:p7/:p8/:p9/:p10/leaf",
+                           tagHandler("ov-10-leaf")));
+    ASSERT_TRUE(router.Get("/ov/:p1/:p2/:p3/:p4/:p5/:p6/:p7/*rest",
+                           tagHandler("ov-7-wild")));
+    // 9 parameters + wildcard = 10 captures with wildcard stored in overflow.
+    ASSERT_TRUE(router.Get("/ovw/:p1/:p2/:p3/:p4/:p5/:p6/:p7/:p8/:p9/*tail",
+                           tagHandler("ovw-9-tail")));
+    router.freeze();
+
+    // Direct match across all 10 parameters, including percent decoding in overflow slots.
+    const RouteMatch hit10 =
+        router.match(HttpMethod::kGet, "/ov/1/2/3/4/5/6/7/8/9/a+b%20c/leaf");
+    EXPECT_EQ(invokeMatched(hit10), "ov-10-leaf");
+    ASSERT_EQ(hit10.params.size(), 10U);
+    EXPECT_EQ(hit10.params.get("p1"), "1");
+    EXPECT_EQ(hit10.params.get("p8"), "8");
+    EXPECT_EQ(hit10.params.get("p9"), "9");
+    EXPECT_EQ(hit10.params.get("p10"), "a+b c");
+
+    // Backtrack from 10 captures (overflow) back down to 7 + wildcard (inline).
+    const RouteMatch backToInline =
+        router.match(HttpMethod::kGet, "/ov/1/2/3/4/5/6/7/8/9/10/miss");
+    EXPECT_EQ(invokeMatched(backToInline), "ov-7-wild");
+    ASSERT_EQ(backToInline.params.size(), 8U);
+    EXPECT_EQ(backToInline.params.get("p1"), "1");
+    EXPECT_EQ(backToInline.params.get("p7"), "7");
+    EXPECT_FALSE(backToInline.params.has("p8"));
+    EXPECT_FALSE(backToInline.params.has("p9"));
+    EXPECT_FALSE(backToInline.params.has("p10"));
+    EXPECT_EQ(backToInline.params.get("rest"), "8/9/10/miss");
+
+    // Wildcard capture stored in overflow stays verbatim without percent decoding.
+    const RouteMatch wildOverflow =
+        router.match(HttpMethod::kGet, "/ovw/1/2/3/4/5/6/7/8/9/x+y%20z/end");
+    EXPECT_EQ(invokeMatched(wildOverflow), "ovw-9-tail");
+    ASSERT_EQ(wildOverflow.params.size(), 10U);
+    EXPECT_EQ(wildOverflow.params.get("p9"), "9");
+    EXPECT_EQ(wildOverflow.params.get("tail"), "x+y%20z/end");
+
+    // Invalid percent-encoding in an overflow parameter returns 400 Bad Request.
+    const RouteMatch badOverflow =
+        router.match(HttpMethod::kGet, "/ov/1/2/3/4/5/6/7/8/9/%ZZ/leaf");
+    EXPECT_EQ(badOverflow.kind, MatchKind::kBadRequest);
+    EXPECT_EQ(badOverflow.endpoint, nullptr);
+
+    // Terminal method mismatch at overflow depth stops at 405 without backtracking.
+    const RouteMatch method405 =
+        router.match(HttpMethod::kPost, "/ov/1/2/3/4/5/6/7/8/9/10/leaf");
+    EXPECT_EQ(method405.kind, MatchKind::kMethodNotAllowed);
+    EXPECT_EQ(method405.allowHeader, "GET, HEAD");
+}
+
 } // namespace

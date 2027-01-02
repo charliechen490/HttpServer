@@ -4,6 +4,7 @@
 #include "httpserver/net/buffer.h"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <string>
 #include <string_view>
@@ -275,23 +276,29 @@ ParseOutcome HttpParser::parseRequestLine(Buffer& input) {
         return fail(HttpStatus::kNotImplemented);
     }
 
-    std::string_view rawPath;
-    std::string_view rawQuery;
+    std::size_t pathLen = 0;
+    std::size_t queryOffset = 0;
+    std::size_t queryLen = 0;
     if (targetStr == "*") {
         if (method != HttpMethod::kOptions) {
             return fail(HttpStatus::kBadRequest);
         }
-        rawPath = "*";
+        pathLen = 1;
+        queryOffset = 1;
+        queryLen = 0;
     } else {
         if (!isValidOriginFormTarget(targetStr)) {
             return fail(HttpStatus::kBadRequest);
         }
         const std::size_t qPos = targetStr.find('?');
         if (qPos == std::string_view::npos) {
-            rawPath = targetStr;
+            pathLen = targetStr.size();
+            queryOffset = targetStr.size();
+            queryLen = 0;
         } else {
-            rawPath = targetStr.substr(0, qPos);
-            rawQuery = targetStr.substr(qPos + 1);
+            pathLen = qPos;
+            queryOffset = qPos + 1;
+            queryLen = targetStr.size() - queryOffset;
         }
     }
 
@@ -308,9 +315,7 @@ ParseOutcome HttpParser::parseRequestLine(Buffer& input) {
 
     request_.setMethod(method);
     request_.setVersion(version);
-    request_.setRawTarget(std::string(targetStr));
-    request_.setRawPath(std::string(rawPath));
-    request_.setRawQuery(std::string(rawQuery));
+    request_.setParsedTarget(std::string(targetStr), pathLen, queryOffset, queryLen);
 
     state_.headerBytes += lineWithCrlf;
     state_.phase = Phase::kHeaders;
@@ -365,8 +370,18 @@ ParseOutcome HttpParser::finalizeHeaders(const Buffer& input) {
     const HeaderMap& headers = request_.headers();
 
     if (request_.version() == HttpVersion::kHttp11) {
-        const auto hosts = headers.getAll("host");
-        if (hosts.size() != 1 || hosts[0].empty()) {
+        if (!headers.has("host")) {
+            return fail(HttpStatus::kBadRequest);
+        }
+        std::size_t hostCount = 0;
+        bool hostNonEmpty = false;
+        for (const auto& entry : headers.entries()) {
+            if (entry.first == "host") {
+                ++hostCount;
+                hostNonEmpty = !entry.second.empty();
+            }
+        }
+        if (hostCount != 1 || !hostNonEmpty) {
             return fail(HttpStatus::kBadRequest);
         }
     }
@@ -374,34 +389,48 @@ ParseOutcome HttpParser::finalizeHeaders(const Buffer& input) {
     // Parse Connection tokens case-insensitively; "close" overrides "keep-alive".
     bool sawClose = false;
     bool sawKeepAlive = false;
-    forEachCommaToken(headers.getAll("connection"), [&](std::string_view token) {
-        if (detail::equalsAsciiIgnoreCase(token, "close")) {
-            sawClose = true;
-        } else if (detail::equalsAsciiIgnoreCase(token, "keep-alive")) {
-            sawKeepAlive = true;
+    if (headers.has("connection")) {
+        for (const auto& entry : headers.entries()) {
+            if (entry.first != "connection") {
+                continue;
+            }
+            const std::array<std::string_view, 1> single{entry.second};
+            forEachCommaToken(single, [&](std::string_view token) {
+                if (detail::equalsAsciiIgnoreCase(token, "close")) {
+                    sawClose = true;
+                } else if (detail::equalsAsciiIgnoreCase(token, "keep-alive")) {
+                    sawKeepAlive = true;
+                }
+            });
         }
-    });
+    }
     const bool keepAlive =
         sawClose ? false : (sawKeepAlive ? true : (request_.version() == HttpVersion::kHttp11));
     request_.setKeepAlive(keepAlive);
 
-    const auto teValues = headers.getAll("transfer-encoding");
-    const auto clValues = headers.getAll("content-length");
-    if (!teValues.empty() && !clValues.empty()) {
+    const bool hasTe = headers.has("transfer-encoding");
+    const bool hasCl = headers.has("content-length");
+    if (hasTe && hasCl) {
         return fail(HttpStatus::kBadRequest);
     }
 
     bool isChunked = false;
-    if (!teValues.empty()) {
+    if (hasTe) {
         std::size_t tokenCount = 0;
         bool singleTokenIsChunked = false;
-        forEachCommaToken(teValues, [&](std::string_view token) {
-            if (!token.empty()) {
-                ++tokenCount;
-                singleTokenIsChunked =
-                    (tokenCount == 1) && detail::equalsAsciiIgnoreCase(token, "chunked");
+        for (const auto& entry : headers.entries()) {
+            if (entry.first != "transfer-encoding") {
+                continue;
             }
-        });
+            const std::array<std::string_view, 1> single{entry.second};
+            forEachCommaToken(single, [&](std::string_view token) {
+                if (!token.empty()) {
+                    ++tokenCount;
+                    singleTokenIsChunked =
+                        (tokenCount == 1) && detail::equalsAsciiIgnoreCase(token, "chunked");
+                }
+            });
+        }
         if (tokenCount != 1 || !singleTokenIsChunked) {
             return fail(HttpStatus::kNotImplemented);
         }
@@ -409,11 +438,19 @@ ParseOutcome HttpParser::finalizeHeaders(const Buffer& input) {
     }
 
     std::size_t contentLength = 0;
-    if (!clValues.empty()) {
-        if (clValues.size() > 1) {
+    if (hasCl) {
+        std::size_t clCount = 0;
+        std::string_view clValue;
+        for (const auto& entry : headers.entries()) {
+            if (entry.first == "content-length") {
+                ++clCount;
+                clValue = entry.second;
+            }
+        }
+        if (clCount > 1) {
             return fail(HttpStatus::kBadRequest);
         }
-        if (!parseUnsignedSize(clValues[0], 10, detail::isAsciiDigit, contentLength)) {
+        if (!parseUnsignedSize(clValue, 10, detail::isAsciiDigit, contentLength)) {
             return fail(HttpStatus::kBadRequest);
         }
         if (contentLength > limits_.maxBodyBytes) {
@@ -424,15 +461,19 @@ ParseOutcome HttpParser::finalizeHeaders(const Buffer& input) {
 
     // Expect: 100-continue (HTTP/1.1 single-value case-insensitive match; HTTP/1.0 ignored).
     bool hasExpect100Continue = false;
-    if (request_.version() == HttpVersion::kHttp11) {
-        const auto expectValues = headers.getAll("expect");
-        if (!expectValues.empty()) {
-            if (expectValues.size() != 1 ||
-                !detail::equalsAsciiIgnoreCase(expectValues[0], "100-continue")) {
-                return fail(HttpStatus::kExpectationFailed);
+    if (request_.version() == HttpVersion::kHttp11 && headers.has("expect")) {
+        std::size_t expectCount = 0;
+        std::string_view expectValue;
+        for (const auto& entry : headers.entries()) {
+            if (entry.first == "expect") {
+                ++expectCount;
+                expectValue = entry.second;
             }
-            hasExpect100Continue = true;
         }
+        if (expectCount != 1 || !detail::equalsAsciiIgnoreCase(expectValue, "100-continue")) {
+            return fail(HttpStatus::kExpectationFailed);
+        }
+        hasExpect100Continue = true;
     }
 
     if (isChunked) {
