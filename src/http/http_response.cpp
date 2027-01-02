@@ -2,9 +2,25 @@
 
 #include "httpserver/net/buffer.h"
 
-#include <string>
+#include <array>
+#include <charconv>
+#include <cstddef>
+#include <cstdint>
 
 namespace httpserver {
+namespace {
+
+template <typename UnsignedInt>
+void appendUnsigned(Buffer& out, UnsignedInt value) {
+    // 24 bytes holds any 64-bit unsigned integer (max 20 decimal digits) with margin.
+    std::array<char, 24> digits{};
+    const auto [ptr, ec] = std::to_chars(digits.data(), digits.data() + digits.size(), value);
+    if (ec == std::errc{}) {
+        out.append(digits.data(), static_cast<std::size_t>(ptr - digits.data()));
+    }
+}
+
+} // namespace
 
 bool HttpResponse::setHeader(std::string_view name, std::string_view value) {
     return headers_.set(name, value);
@@ -24,10 +40,9 @@ void HttpResponse::serializeTo(Buffer& out, HttpMethod requestMethod, bool keepA
     const bool isHead = (requestMethod == HttpMethod::kHead);
     const bool suppressBody = forbidBodyAndLength || isNotModified || isHead;
 
-    const std::string statusCode = std::to_string(static_cast<std::uint16_t>(status_));
     out.append(httpVersionToString(effectiveVersion));
     out.append(" ");
-    out.append(statusCode);
+    appendUnsigned(out, static_cast<std::uint16_t>(status_));
     out.append(" ");
     out.append(defaultReasonPhrase(status_));
     out.append("\r\n");
@@ -61,9 +76,8 @@ void HttpResponse::serializeTo(Buffer& out, HttpMethod requestMethod, bool keepA
     }
 
     if (!forbidBodyAndLength && !isNotModified && !(isHead && hasExplicitContentLength)) {
-        const std::string contentLength = std::to_string(body_.size());
         out.append("content-length: ");
-        out.append(contentLength);
+        appendUnsigned(out, body_.size());
         out.append("\r\n");
     }
 

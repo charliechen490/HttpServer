@@ -304,4 +304,44 @@ TEST(HttpResponseTest, DefaultsToHttp11AndAppliesContentLengthRules) {
     }
 }
 
+TEST(HttpResponseTest, SerializesStatusCodesAndContentLengthsAcrossSizes) {
+    // 100 Continue omits connection and content-length headers.
+    {
+        httpserver::HttpResponse resp;
+        resp.setStatus(httpserver::HttpStatus::kContinue);
+        httpserver::Buffer out;
+        resp.serializeTo(out, httpserver::HttpMethod::kPost, true);
+        EXPECT_EQ(out.readableView(), "HTTP/1.1 100 Continue\r\n\r\n");
+    }
+
+    // Empty body emits content-length: 0.
+    {
+        httpserver::HttpResponse resp;
+        resp.setStatus(httpserver::HttpStatus::kServiceUnavailable);
+        httpserver::Buffer out;
+        resp.serializeTo(out, httpserver::HttpMethod::kGet, false);
+        EXPECT_EQ(out.readableView(),
+                  "HTTP/1.1 503 Service Unavailable\r\n"
+                  "connection: close\r\n"
+                  "content-length: 0\r\n"
+                  "\r\n");
+    }
+
+    // Multi-digit body size serializes exact decimal length.
+    {
+        httpserver::HttpResponse resp;
+        resp.setStatus(httpserver::HttpStatus::kOk);
+        const std::string payload(100000, 'x');
+        resp.setBody(payload);
+        httpserver::Buffer out;
+        resp.serializeTo(out, httpserver::HttpMethod::kGet, true);
+        EXPECT_EQ(out.readableView(),
+                  "HTTP/1.1 200 OK\r\n"
+                  "connection: keep-alive\r\n"
+                  "content-length: 100000\r\n"
+                  "\r\n" +
+                      payload);
+    }
+}
+
 } // namespace
