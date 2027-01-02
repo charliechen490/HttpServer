@@ -659,25 +659,29 @@ TEST(StaticFileHandlerTest, IfNoneMatchReturns304WithoutReadingBodyAndServes200O
     }
 
     // Non-matching / malformed cases fall back to 200 OK with full body on GET.
-    const std::vector<std::string> nonMatchingValues = {
-        "W/\"1700001000.500000000-99\"",
-        "w/\"1700001000.500000000-22\"", // lowercase w/ is invalid per RFC 9110
-        "\"1700001000.500000000-22\"junk",
-        "\"1700001000.500000000-22", // unclosed quote
-        "",
-        "\"a, W/\"1700001000.500000000-22\"\"",
+    const std::vector<std::vector<std::string>> nonMatchingHeaders = {
+        {"W/\"1700001000.500000000-99\""},
+        {"w/\"1700001000.500000000-22\""}, // lowercase w/ is invalid per RFC 9110
+        {"\"1700001000.500000000-22\"junk"},
+        {"\"1700001000.500000000-22"}, // unclosed quote
+        {""},
+        {"\"a, W/\"1700001000.500000000-22\"\""},
+        {"\"other\", *"},     // RFC 9110 §13.1.2: '*' is only valid as the sole value
+        {"*, \"other\""},     // RFC 9110 §13.1.2: '*' cannot appear in a comma list
+        {"*, *"},             // RFC 9110 §13.1.2: repeated '*' is not sole '*'
+        {"\"other\"", "*"},   // multiple headers combine into a list, not sole '*'
     };
-    for (const std::string& val : nonMatchingValues) {
-        SCOPED_TRACE(val);
+    for (const auto& hdrs : nonMatchingHeaders) {
+        SCOPED_TRACE(hdrs.front());
         gObservedReadCalls.store(0, std::memory_order_relaxed);
-        const auto getCtx = runConditional(HttpMethod::kGet, {val});
+        const auto getCtx = runConditional(HttpMethod::kGet, hdrs);
         EXPECT_EQ(getCtx.response.status(), HttpStatus::kOk);
         EXPECT_EQ(getCtx.response.headers().get("etag"), expectedEtag);
         EXPECT_EQ(getCtx.response.body(), "console.log('cached');");
         EXPECT_GT(gObservedReadCalls.load(std::memory_order_relaxed), 0);
 
         gObservedReadCalls.store(0, std::memory_order_relaxed);
-        const auto headCtx = runConditional(HttpMethod::kHead, {val});
+        const auto headCtx = runConditional(HttpMethod::kHead, hdrs);
         EXPECT_EQ(headCtx.response.status(), HttpStatus::kOk);
         EXPECT_EQ(headCtx.response.headers().get("etag"), expectedEtag);
         EXPECT_EQ(headCtx.response.headers().get("content-length"), "22");

@@ -1,5 +1,6 @@
 #include "httpserver/net/server.h"
 
+#include "common/error_utils.h"
 #include "httpserver/build_info.h"
 #include "httpserver/log/async_logger.h"
 #include "httpserver/session/session_manager.h"
@@ -30,9 +31,7 @@ bool Server::addRoute(HttpMethod method,
                       std::string* errorOut) {
     std::lock_guard<std::mutex> lock(lifecycleMutex_);
     if (started_.load(std::memory_order_acquire)) {
-        if (errorOut != nullptr) {
-            *errorOut = "cannot register route after server has started";
-        }
+        detail::setError(errorOut, "cannot register route after server has started");
         return false;
     }
     return router_.addRoute(method, pattern, std::move(handler), execMode, errorOut);
@@ -104,27 +103,21 @@ bool Server::use(MiddlewareFn fn) {
 }
 
 bool Server::validateConfig(std::string* errorOut) const {
-    auto setError = [errorOut](std::string msg) {
-        if (errorOut != nullptr) {
-            *errorOut = std::move(msg);
-        }
-    };
-
     if (router_.hasWorkerPoolRoutes() && config_.workerThreads == 0) {
-        setError("worker pool routes require workerThreads > 0");
+        detail::setError(errorOut, "worker pool routes require workerThreads > 0");
         return false;
     }
     if (config_.workerThreads > 0 && config_.maxOutstandingTasks == 0) {
-        setError("maxOutstandingTasks must be > 0 when workerThreads > 0");
+        detail::setError(errorOut, "maxOutstandingTasks must be > 0 when workerThreads > 0");
         return false;
     }
     if (config_.workerTimeout.count() < 0) {
-        setError("workerTimeout must be >= 0");
+        detail::setError(errorOut, "workerTimeout must be >= 0");
         return false;
     }
 
     if (config_.listenBacklog <= 0) {
-        setError("listenBacklog must be > 0");
+        detail::setError(errorOut, "listenBacklog must be > 0");
         return false;
     }
 
@@ -143,7 +136,7 @@ bool Server::validateConfig(std::string* errorOut) const {
     };
     for (const auto& timeout : nonNegativeTimeouts) {
         if (timeout.value.count() < 0) {
-            setError(std::string(timeout.name) + " must be >= 0");
+            detail::setError(errorOut, std::string(timeout.name) + " must be >= 0");
             return false;
         }
     }
@@ -151,14 +144,18 @@ bool Server::validateConfig(std::string* errorOut) const {
     if (config_.maxConnections == 0 || config_.perRoundAcceptBudget == 0 ||
         config_.perRoundReadBudget == 0 || config_.perRoundWriteBudget == 0 ||
         config_.maxWriteBufferBytes == 0 || config_.acceptBackoff.count() <= 0) {
-        setError("connection/buffer limits, per-round budgets, and acceptBackoff must be positive");
+        detail::setError(
+            errorOut,
+            "connection/buffer limits, per-round budgets, and acceptBackoff must be positive");
         return false;
     }
 
     const HttpParserLimits& limits = config_.parserLimits;
     if (limits.maxRequestLineBytes == 0 || limits.maxHeaderCount == 0 ||
         limits.maxRequestLineBytes >= limits.maxHeaderBytes) {
-        setError("invalid parserLimits: require maxRequestLineBytes > 0, maxHeaderCount > 0, and maxRequestLineBytes < maxHeaderBytes");
+        detail::setError(
+            errorOut,
+            "invalid parserLimits: require maxRequestLineBytes > 0, maxHeaderCount > 0, and maxRequestLineBytes < maxHeaderBytes");
         return false;
     }
 
@@ -168,12 +165,14 @@ bool Server::validateConfig(std::string* errorOut) const {
         if (tls.certChainFile.empty() || tls.privateKeyFile.empty() ||
             tls.maxTlsInputBytes == 0 || tls.tlsWriteHeadroom == 0 ||
             tls.ciphertextPacingWaterMark == 0) {
-            setError("invalid tls config: cert/key paths and TLS buffer thresholds must be non-empty/positive");
+            detail::setError(
+                errorOut,
+                "invalid tls config: cert/key paths and TLS buffer thresholds must be non-empty/positive");
             return false;
         }
         if (config_.maxWriteBufferBytes >
             std::numeric_limits<std::size_t>::max() - tls.tlsWriteHeadroom) {
-            setError("maxWriteBufferBytes + tlsWriteHeadroom overflows size_t");
+            detail::setError(errorOut, "maxWriteBufferBytes + tlsWriteHeadroom overflows size_t");
             return false;
         }
         tlsHeaderReserve = kTlsRecordHeadroom;
@@ -183,7 +182,9 @@ bool Server::validateConfig(std::string* errorOut) const {
         limits.maxHeaderBytes + tlsHeaderReserve > config_.readHighWaterMark ||
         config_.readLowWaterMark > config_.readHighWaterMark ||
         config_.readHighWaterMark > config_.maxAppInputBytes) {
-        setError("invalid read buffer watermarks: require maxHeaderBytes (+ TLS headroom) <= readHighWaterMark <= maxAppInputBytes and readLowWaterMark <= readHighWaterMark");
+        detail::setError(
+            errorOut,
+            "invalid read buffer watermarks: require maxHeaderBytes (+ TLS headroom) <= readHighWaterMark <= maxAppInputBytes and readLowWaterMark <= readHighWaterMark");
         return false;
     }
 
@@ -196,18 +197,21 @@ bool Server::validateConfig(std::string* errorOut) const {
     if (!detail::socket_ops::checkNofileLimit(
             config_.maxConnections, config_.reservedFds, &softLimit, &nofileErr)) {
         if (nofileErr != 0) {
-            setError("failed to query RLIMIT_NOFILE: " +
-                     detail::socket_ops::errnoToString(nofileErr));
+            detail::setError(errorOut,
+                             "failed to query RLIMIT_NOFILE: " +
+                                 detail::socket_ops::errnoToString(nofileErr));
         } else if (config_.maxConnections <=
                    std::numeric_limits<std::size_t>::max() - config_.reservedFds) {
             const std::size_t required = config_.maxConnections + config_.reservedFds;
-            setError("RLIMIT_NOFILE soft limit (" + std::to_string(softLimit) +
-                     ") is too low for maxConnections (" + std::to_string(config_.maxConnections) +
-                     ") + reservedFds (" + std::to_string(config_.reservedFds) +
-                     "); need >= " + std::to_string(required) +
-                     " (try: ulimit -n " + std::to_string(required) + ")");
+            detail::setError(
+                errorOut,
+                "RLIMIT_NOFILE soft limit (" + std::to_string(softLimit) +
+                    ") is too low for maxConnections (" + std::to_string(config_.maxConnections) +
+                    ") + reservedFds (" + std::to_string(config_.reservedFds) +
+                    "); need >= " + std::to_string(required) +
+                    " (try: ulimit -n " + std::to_string(required) + ")");
         } else {
-            setError("maxConnections + reservedFds overflows size_t");
+            detail::setError(errorOut, "maxConnections + reservedFds overflows size_t");
         }
         return false;
     }
@@ -218,9 +222,7 @@ bool Server::validateConfig(std::string* errorOut) const {
 bool Server::start(std::string* errorOut) {
     std::lock_guard<std::mutex> lock(lifecycleMutex_);
     if (started_.load(std::memory_order_acquire)) {
-        if (errorOut != nullptr) {
-            *errorOut = "server is already started";
-        }
+        detail::setError(errorOut, "server is already started");
         return false;
     }
     if (!validateConfig(errorOut)) {
@@ -235,10 +237,9 @@ bool Server::start(std::string* errorOut) {
         std::string tlsError;
         tlsContext = TlsContext::create(*config_.tls, &tlsError);
         if (!tlsContext) {
-            if (errorOut != nullptr) {
-                *errorOut = tlsError.empty() ? "failed to initialize TLS context"
-                                             : "failed to initialize TLS context: " + tlsError;
-            }
+            detail::setError(errorOut,
+                             tlsError.empty() ? std::string("failed to initialize TLS context")
+                                              : "failed to initialize TLS context: " + tlsError);
             return false;
         }
     }

@@ -4,7 +4,6 @@
 #include "httpserver/net/buffer.h"
 
 #include <algorithm>
-#include <array>
 #include <charconv>
 #include <string>
 #include <string_view>
@@ -394,8 +393,7 @@ ParseOutcome HttpParser::finalizeHeaders(const Buffer& input) {
             if (entry.first != "connection") {
                 continue;
             }
-            const std::array<std::string_view, 1> single{entry.second};
-            forEachCommaToken(single, [&](std::string_view token) {
+            forEachCommaToken(entry.second, [&](std::string_view token) {
                 if (detail::equalsAsciiIgnoreCase(token, "close")) {
                     sawClose = true;
                 } else if (detail::equalsAsciiIgnoreCase(token, "keep-alive")) {
@@ -422,8 +420,7 @@ ParseOutcome HttpParser::finalizeHeaders(const Buffer& input) {
             if (entry.first != "transfer-encoding") {
                 continue;
             }
-            const std::array<std::string_view, 1> single{entry.second};
-            forEachCommaToken(single, [&](std::string_view token) {
+            forEachCommaToken(entry.second, [&](std::string_view token) {
                 if (!token.empty()) {
                     ++tokenCount;
                     singleTokenIsChunked =

@@ -502,7 +502,8 @@ TlsTransport::IoResult TlsTransport::readAppData(Buffer& appInput,
                                                  Buffer& wireOutput,
                                                  bool fromEof) {
     for (;;) {
-        if (!fromEof && pendingRbioBytes() == 0 && SSL_has_pending(ssl_.get()) == 0) {
+        if (!fromEof && pendingRbioBytes() == 0 && SSL_has_pending(ssl_.get()) == 0 &&
+            (SSL_get_shutdown(ssl_.get()) & SSL_RECEIVED_SHUTDOWN) == 0) {
             if (!drainWbio(wireOutput)) {
                 return IoResult::kError;
             }

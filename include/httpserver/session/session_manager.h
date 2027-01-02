@@ -100,8 +100,8 @@ private:
     class SlotReservation;
 
     bool tryReserveSlotCas() noexcept;
-    void releaseSlot() const noexcept;
-    void releaseSlots(std::size_t count) const noexcept;
+    void releaseSlot() noexcept;
+    void releaseSlots(std::size_t count) noexcept;
     void reconcileQuotaFromStorage() const noexcept;
     bool evictIfExpired(const std::string& id,
                         const std::shared_ptr<Session>& session,

@@ -17,6 +17,7 @@
 
 #include <cerrno>
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -2344,6 +2345,11 @@ TEST(ConnectionUnitTest, IoLoopUnhandledExceptionLogsErrorAndAccess500AndClosesC
 }
 
 TEST(ConnectionUnitTest, PlaintextDirectWriteZeroCopyAndTailQueueingPreservesContract) {
+    auto isPointerInRange = [](const char* ptr, const char* begin, const char* end) noexcept {
+        return std::greater_equal<const char*>{}(ptr, begin) &&
+               std::less<const char*>{}(ptr, end);
+    };
+
     // 1. Queue-empty plaintext response writes directly from responseScratchBuffer
     //    without copying through wireOutputBuffer_.
     {
@@ -2368,8 +2374,7 @@ TEST(ConnectionUnitTest, PlaintextDirectWriteZeroCopyAndTailQueueingPreservesCon
 
         EXPECT_EQ(h.host->writeWireCalls(), 1U);
         ASSERT_NE(h.host->lastWriteDataPtr(), nullptr);
-        EXPECT_GE(h.host->lastWriteDataPtr(), scratchBegin);
-        EXPECT_LT(h.host->lastWriteDataPtr(), scratchEnd);
+        EXPECT_TRUE(isPointerInRange(h.host->lastWriteDataPtr(), scratchBegin, scratchEnd));
         EXPECT_EQ(h.conn->totalOutboundPending(), 0U);
         EXPECT_EQ(h.host->interestEvents() & kEventWrite, 0U);
         const std::string out = h.host->takeOutbound();
@@ -2404,8 +2409,7 @@ TEST(ConnectionUnitTest, PlaintextDirectWriteZeroCopyAndTailQueueingPreservesCon
 
         // First write came directly from scratch and stopped at 32-byte budget.
         ASSERT_NE(h.host->lastWriteDataPtr(), nullptr);
-        EXPECT_GE(h.host->lastWriteDataPtr(), scratchBegin);
-        EXPECT_LT(h.host->lastWriteDataPtr(), scratchEnd);
+        EXPECT_TRUE(isPointerInRange(h.host->lastWriteDataPtr(), scratchBegin, scratchEnd));
         EXPECT_EQ(h.host->outboundView().size(), 32U);
         EXPECT_GT(h.conn->totalOutboundPending(), 0U);
         EXPECT_NE(h.host->interestEvents() & kEventWrite, 0U);
@@ -2418,8 +2422,7 @@ TEST(ConnectionUnitTest, PlaintextDirectWriteZeroCopyAndTailQueueingPreservesCon
             h.conn->handleEvent(kEventWrite);
         }
         ASSERT_NE(h.host->lastWriteDataPtr(), nullptr);
-        EXPECT_TRUE(h.host->lastWriteDataPtr() < scratchBegin ||
-                    h.host->lastWriteDataPtr() >= scratchEnd);
+        EXPECT_FALSE(isPointerInRange(h.host->lastWriteDataPtr(), scratchBegin, scratchEnd));
         EXPECT_EQ(h.host->interestEvents() & kEventWrite, 0U);
         const std::string out = h.host->takeOutbound();
         EXPECT_NE(out.find("\r\n\r\n" + body), std::string::npos);
@@ -2481,8 +2484,7 @@ TEST(ConnectionUnitTest, PlaintextDirectWriteZeroCopyAndTailQueueingPreservesCon
         const std::string reply = h.exchangeAndRead(client);
         EXPECT_NE(reply.find("\r\n\r\nsecret-pong"), std::string::npos);
         ASSERT_NE(h.host->lastWriteDataPtr(), nullptr);
-        EXPECT_TRUE(h.host->lastWriteDataPtr() < scratchBegin ||
-                    h.host->lastWriteDataPtr() >= scratchEnd);
+        EXPECT_FALSE(isPointerInRange(h.host->lastWriteDataPtr(), scratchBegin, scratchEnd));
     }
 }
 

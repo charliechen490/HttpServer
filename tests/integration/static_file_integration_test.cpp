@@ -27,6 +27,7 @@ using httpserver::ServerConfig;
 using httpserver::StaticFileConfig;
 using httpserver::StaticFileHandler;
 using httpserver::test_util::connectLoopback;
+using httpserver::test_util::extractHeaderValue;
 using httpserver::test_util::RawHttpResponse;
 using httpserver::test_util::readHttpResponse;
 using httpserver::test_util::ScopedFd;
@@ -198,20 +199,6 @@ int integrationEpermOpenAtHook(int dirFd, const char* name, int flags) noexcept 
         return -1;
     }
     return ::openat(dirFd, name, flags);
-}
-
-std::string extractHeaderValue(const std::string& headerBlock, std::string_view lowerName) {
-    const std::string needle = std::string(lowerName) + ": ";
-    const std::size_t pos = headerBlock.find(needle);
-    if (pos == std::string::npos) {
-        return {};
-    }
-    const std::size_t valStart = pos + needle.size();
-    const std::size_t valEnd = headerBlock.find("\r\n", valStart);
-    if (valEnd == std::string::npos) {
-        return {};
-    }
-    return headerBlock.substr(valStart, valEnd - valStart);
 }
 
 TEST(StaticFileIntegrationTest, SupportsWeakEtag304ConditionalCachingAndEpermUniform404) {

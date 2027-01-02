@@ -53,7 +53,8 @@ struct ServerConfig {
     std::chrono::milliseconds workerTimeout{30000};
     HttpParserLimits parserLimits{};
     std::optional<TlsConfig> tls;
-    // Optional outermost RAII logger; metricsSnapshot().totalDroppedLogs reads from it.
+    // Optional outermost RAII logger; metricsSnapshot().totalDroppedLogs reads from it,
+    // and unhandled middleware/route exceptions returning 500 emit ERROR diagnostics to it.
     std::shared_ptr<AsyncLogger> logger;
     // Optional thread-safe session manager; Main Loop drives periodic incremental sweeps
     // and Server holds it alive until after all loops and WorkerPool have joined.

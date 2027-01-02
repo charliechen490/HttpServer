@@ -100,7 +100,7 @@ struct ServerConfig {
 - **线程与接入**：`ioThreads == 0` 运行单循环模式，`> 0` 启动对应数量的 Sub Loop；`workerThreads > 0` 启用 Worker Pool 并受 `maxOutstandingTasks`（Offload Quota）约束；`port == 0` 由内核分配临时端口。Main Loop 对新接入的客户端 Connection 套接字默认启用 `TCP_NODELAY`，避免短连接、TLS 握手/关闭告警及 `100 Continue` 等小包写出触发 Nagle 延迟合并。
 - **流控与阈值校验**：`Server::start()` 在启动期 Fail-Fast 校验 `listenBacklog > 0`、`acceptBackoff > 0`、全部超时配置均非负（`>= 0`）、`maxRequestLineBytes < maxHeaderBytes`、`readLowWaterMark <= readHighWaterMark`、`RLIMIT_NOFILE >= maxConnections + reservedFds`，并在明文模式下校验 `maxHeaderBytes <= readHighWaterMark <= maxAppInputBytes`（启用 `tls` 时额外计入 `kTlsRecordHeadroom`：`maxHeaderBytes + kTlsRecordHeadroom <= readHighWaterMark <= maxAppInputBytes`）。
 - **超时**：涵盖握手（`handshakeTimeout`）、请求头（`headerTimeout`）、请求体（`bodyTimeout`）、空闲（`idleTimeout`）、关闭（`shutdownTimeout`）、写停滞（`writeStallTimeout`）、Drain Window（`drainTimeout`）与端到端卸载（`workerTimeout`）；均要求 `>= 0`，传 `0` 表示禁用对应阶段超时或立即截止（负数在启动期直接拒绝）。
-- **可选组件**：`tls` 启用 HTTPS；`logger` 关联最外层 `AsyncLogger` 以统计丢弃日志数；`sessionManager` 挂入 Main Loop 定时增量清理。
+- **可选组件**：`tls` 启用 HTTPS；`logger` 关联最外层 `AsyncLogger`，既用于统计 `totalDroppedLogs`，也用于在中间件或路由抛出未捕获异常返回 `500` 时记录 `ERROR` 诊断日志；`sessionManager` 挂入 Main Loop 定时增量清理。
 
 相关概念：[Main Loop 与 Sub Loop](../learn/01-overview-and-reactor.md#main-loop-and-sub-loop)、[用户态 Buffer、单轮预算与背压](../learn/03-transport-and-tls.md#user-space-buffer)。
 

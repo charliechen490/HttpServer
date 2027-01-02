@@ -28,6 +28,7 @@
 namespace {
 
 using httpserver::test_util::connectLoopback;
+using httpserver::test_util::extractHeaderValue;
 using httpserver::test_util::RawHttpResponse;
 using httpserver::test_util::ScopedFd;
 using httpserver::test_util::sendAll;
@@ -289,20 +290,6 @@ private:
     std::uint16_t port_ = 0;
     bool stderrEof_ = false;
 };
-
-std::string extractHeaderValue(const std::string& headerBlock, std::string_view lowerName) {
-    const std::string needle = std::string(lowerName) + ": ";
-    const std::size_t pos = headerBlock.find(needle);
-    if (pos == std::string::npos) {
-        return {};
-    }
-    const std::size_t start = pos + needle.size();
-    const std::size_t end = headerBlock.find("\r\n", start);
-    if (end == std::string::npos) {
-        return {};
-    }
-    return headerBlock.substr(start, end - start);
-}
 
 std::string extractSidValue(const std::string& setCookie) {
     const std::string needle = "SID=";

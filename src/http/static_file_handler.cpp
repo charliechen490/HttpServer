@@ -217,20 +217,6 @@ bool ifNoneMatchHeaderMatches(std::string_view value,
             break;
         }
 
-        if (value[pos] == '*') {
-            ++pos;
-            while (pos < len && detail::isOws(value[pos])) {
-                ++pos;
-            }
-            if (pos >= len || value[pos] == ',') {
-                return true;
-            }
-            while (pos < len && value[pos] != ',') {
-                ++pos;
-            }
-            continue;
-        }
-
         // RFC 9110 Section 8.8.3: weak prefix is strictly case-sensitive "W/".
         if (pos + 1 < len && value[pos] == 'W' && value[pos + 1] == '/') {
             pos += 2;
@@ -276,6 +262,10 @@ bool matchesIfNoneMatch(const HeaderMap& headers, std::string_view currentWeakEt
     }
     const std::string_view currentOpaque = currentWeakEtag.substr(2);
     const auto values = headers.getAll("if-none-match");
+    // RFC 9110 Section 13.1.2: If-None-Match = "*" / #entity-tag.
+    if (values.size() == 1 && detail::trimOws(values[0]) == "*") {
+        return true;
+    }
     for (const std::string_view val : values) {
         if (ifNoneMatchHeaderMatches(val, currentOpaque)) {
             return true;

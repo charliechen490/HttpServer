@@ -720,28 +720,7 @@ bool Connection::send(std::string_view data) {
         }
 
         if (totalSent == data.size()) {
-            writeStallDeadline_.reset();
-            disableWriting();
-            if (closed_) {
-                return true;
-            }
-            if (state_ == State::kDrainingOutput) {
-                const TransportStep step = transport_->state();
-                if (step.phase == TransportPhase::kLocalShutdownQueued) {
-                    enterClosingAfterOutputDrained();
-                } else if (step.needsOutboundFlush) {
-                    scheduleContinuation();
-                } else if (step.wireReadNeed == WireReadNeed::kForWrite && !peerHalfClosed_) {
-                    updateEpollEvents(epollEvents_ | kEventRead | kEventRdHup);
-                    if (!closed_) {
-                        syncTimer();
-                    }
-                } else {
-                    closeNow();
-                }
-                return true;
-            }
-            updateProtocolTimers(host_->now());
+            finishDrainedOutbound(transport_->state());
             return true;
         }
 
@@ -749,10 +728,10 @@ bool Connection::send(std::string_view data) {
             transport_->writePlaintext(data.substr(totalSent), wireOutputBuffer_);
         if (step.status == TransportStatus::kError) {
             closeNow();
-            return true;
+            return totalSent > 0;
         }
         if (step.status == TransportStatus::kClosed) {
-            return false;
+            return totalSent > 0;
         }
 
         idleDeadline_.reset();
@@ -841,27 +820,7 @@ void Connection::driveOutbound(bool allowFastPath) {
 
     const std::size_t remainingTotal = totalOutboundPending();
     if (remainingTotal == 0) {
-        writeStallDeadline_.reset();
-        disableWriting();
-        if (closed_) {
-            return;
-        }
-        if (state_ == State::kDrainingOutput) {
-            if (step.phase == TransportPhase::kLocalShutdownQueued) {
-                enterClosingAfterOutputDrained();
-            } else if (step.needsOutboundFlush) {
-                scheduleContinuation();
-            } else if (step.wireReadNeed == WireReadNeed::kForWrite && !peerHalfClosed_) {
-                updateEpollEvents(epollEvents_ | kEventRead | kEventRdHup);
-                if (!closed_) {
-                    syncTimer();
-                }
-            } else {
-                closeNow();
-            }
-            return;
-        }
-        updateProtocolTimers(host_->now());
+        finishDrainedOutbound(step);
         return;
     }
 
@@ -892,6 +851,30 @@ void Connection::driveOutbound(bool allowFastPath) {
     if (!closed_) {
         syncTimer();
     }
+}
+
+void Connection::finishDrainedOutbound(const TransportStep& step) {
+    writeStallDeadline_.reset();
+    disableWriting();
+    if (closed_) {
+        return;
+    }
+    if (state_ == State::kDrainingOutput) {
+        if (step.phase == TransportPhase::kLocalShutdownQueued) {
+            enterClosingAfterOutputDrained();
+        } else if (step.needsOutboundFlush) {
+            scheduleContinuation();
+        } else if (step.wireReadNeed == WireReadNeed::kForWrite && !peerHalfClosed_) {
+            updateEpollEvents(epollEvents_ | kEventRead | kEventRdHup);
+            if (!closed_) {
+                syncTimer();
+            }
+        } else {
+            closeNow();
+        }
+        return;
+    }
+    updateProtocolTimers(host_->now());
 }
 
 std::size_t Connection::flushWireOutput(std::size_t budget) {

@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
@@ -841,7 +842,8 @@ long observeWbioReadCallback(BIO* /*bio*/,
                              std::size_t* /*processed*/) {
     if (oper == BIO_CB_READ && gWbioReadObserver != nullptr) {
         ++gWbioReadObserver->readCalls;
-        if (argp < gWbioReadObserver->rangeBegin || argp >= gWbioReadObserver->rangeEnd) {
+        if (std::less<const char*>{}(argp, gWbioReadObserver->rangeBegin) ||
+            std::greater_equal<const char*>{}(argp, gWbioReadObserver->rangeEnd)) {
             ++gWbioReadObserver->outsideRangeCalls;
         }
     }

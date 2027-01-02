@@ -1,5 +1,6 @@
 #include "httpserver/middleware/access_log_middleware.h"
 
+#include "common/error_utils.h"
 #include "httpserver/http/http_types.h"
 
 #include <chrono>
@@ -91,9 +92,7 @@ AccessLogMiddleware::AccessLogMiddleware(std::shared_ptr<AsyncLogger> logger,
 
 bool AccessLogMiddleware::validate(std::string* errorOut) const {
     if (!logger_) {
-        if (errorOut != nullptr) {
-            *errorOut = "AccessLogMiddleware requires a non-null AsyncLogger";
-        }
+        detail::setError(errorOut, "AccessLogMiddleware requires a non-null AsyncLogger");
         return false;
     }
     return true;

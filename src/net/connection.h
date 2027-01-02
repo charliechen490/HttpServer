@@ -101,6 +101,7 @@ private:
     void handleWrite();
     TransportStep pumpWireInput(bool& abortedOrClosed);
     void driveOutbound(bool allowFastPath);
+    void finishDrainedOutbound(const TransportStep& step);
     std::size_t flushWireOutput(std::size_t budget);
     void processAppInput(bool peerClosed);
     bool serializeAndSend(const HttpResponse& response,

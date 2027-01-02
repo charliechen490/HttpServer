@@ -96,6 +96,8 @@ private:
         return pendingTasks_.empty() && pendingWorkerResults_.empty() &&
                pendingConnections_.empty();
     }
+    template <typename Queue, typename Item>
+    void enqueueAndWake(Queue& queue, Item&& item) noexcept;
     void eraseSlotTimer(ConnectionSlot& slot) noexcept;
     void updateConnectionTimer(ConnId id, Clock::time_point deadline);
     void cancelConnectionTimer(ConnId id) noexcept;

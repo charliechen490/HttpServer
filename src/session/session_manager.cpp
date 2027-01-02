@@ -1,5 +1,6 @@
 #include "httpserver/session/session_manager.h"
 
+#include "common/error_utils.h"
 #include "session/session_time.h"
 
 #include <openssl/rand.h>
@@ -18,33 +19,23 @@ constexpr char kHexDigits[] = "0123456789abcdef";
 
 bool SessionManager::validateConfig(const SessionConfig& config, std::string* errorOut) {
     if (config.ttl.count() <= 0) {
-        if (errorOut != nullptr) {
-            *errorOut = "session ttl must be positive";
-        }
+        detail::setError(errorOut, "session ttl must be positive");
         return false;
     }
     if (config.maxLifetime < config.ttl) {
-        if (errorOut != nullptr) {
-            *errorOut = "session maxLifetime must be >= ttl";
-        }
+        detail::setError(errorOut, "session maxLifetime must be >= ttl");
         return false;
     }
     if (config.maxSessions == 0) {
-        if (errorOut != nullptr) {
-            *errorOut = "session maxSessions must be positive";
-        }
+        detail::setError(errorOut, "session maxSessions must be positive");
         return false;
     }
     if (config.maxSessionDataBytes == 0) {
-        if (errorOut != nullptr) {
-            *errorOut = "session maxSessionDataBytes must be positive";
-        }
+        detail::setError(errorOut, "session maxSessionDataBytes must be positive");
         return false;
     }
     if (config.maxEvictPerShard == 0) {
-        if (errorOut != nullptr) {
-            *errorOut = "session maxEvictPerShard must be positive";
-        }
+        detail::setError(errorOut, "session maxEvictPerShard must be positive");
         return false;
     }
     if (!validateCookieConfig(config.cookie, errorOut)) {
@@ -187,11 +178,11 @@ bool SessionManager::tryReserveSlotCas() noexcept {
     }
 }
 
-void SessionManager::releaseSlot() const noexcept {
+void SessionManager::releaseSlot() noexcept {
     releaseSlots(1);
 }
 
-void SessionManager::releaseSlots(std::size_t count) const noexcept {
+void SessionManager::releaseSlots(std::size_t count) noexcept {
     if (count == 0) {
         return;
     }
@@ -230,12 +221,8 @@ void SessionManager::reconcileQuotaFromStorage() const noexcept {
         opSeq_.load(std::memory_order_acquire) != seqBefore) {
         return;
     }
-    if (current > stored) {
-        releaseSlots(current - stored);
-    } else {
-        (void)activeSessions_.compare_exchange_strong(
-            current, stored, std::memory_order_acq_rel, std::memory_order_acquire);
-    }
+    (void)activeSessions_.compare_exchange_strong(
+        current, stored, std::memory_order_acq_rel, std::memory_order_acquire);
 }
 
 bool SessionManager::evictIfExpired(const std::string& id,

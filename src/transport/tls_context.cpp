@@ -1,4 +1,6 @@
 #include "httpserver/transport/tls_context.h"
+
+#include "common/error_utils.h"
 #include "transport/tls_transport.h"
 
 #include <openssl/bio.h>
@@ -22,17 +24,11 @@ std::string drainOpenSslErrors(const char* prefix) {
     return out;
 }
 
-void setError(std::string* errorOut, const char* prefix) {
+void setOpenSslError(std::string* errorOut, const char* prefix) {
     if (errorOut != nullptr) {
-        *errorOut = drainOpenSslErrors(prefix);
+        detail::setError(errorOut, drainOpenSslErrors(prefix));
     } else {
         ERR_clear_error();
-    }
-}
-
-void setMessage(std::string* errorOut, const char* msg) {
-    if (errorOut != nullptr) {
-        *errorOut = msg;
     }
 }
 
@@ -79,34 +75,34 @@ std::shared_ptr<const TlsContext> TlsContext::create(const TlsConfig& config,
     ERR_clear_error();
 
     if (config.certChainFile.empty() || config.privateKeyFile.empty()) {
-        setMessage(errorOut, "TLS certificate chain and private key paths must be non-empty");
+        detail::setError(errorOut, "TLS certificate chain and private key paths must be non-empty");
         return nullptr;
     }
     if (config.maxTlsInputBytes == 0 || config.tlsWriteHeadroom == 0 ||
         config.ciphertextPacingWaterMark == 0) {
-        setMessage(errorOut, "TLS buffer limits must be greater than zero");
+        detail::setError(errorOut, "TLS buffer limits must be greater than zero");
         return nullptr;
     }
 
     detail::UniqueSslCtx ctx(SSL_CTX_new(TLS_server_method()));
     if (!ctx) {
-        setError(errorOut, "SSL_CTX_new failed");
+        setOpenSslError(errorOut, "SSL_CTX_new failed");
         return nullptr;
     }
 
     if (SSL_CTX_set_min_proto_version(ctx.get(), TLS1_2_VERSION) != 1) {
-        setError(errorOut, "SSL_CTX_set_min_proto_version(TLS1_2_VERSION) failed");
+        setOpenSslError(errorOut, "SSL_CTX_set_min_proto_version(TLS1_2_VERSION) failed");
         return nullptr;
     }
 
     if (config.maxProtocolVersion.has_value()) {
         int maxVer = 0;
         if (!mapMaxVersion(*config.maxProtocolVersion, maxVer)) {
-            setMessage(errorOut, "Unsupported TLS maxProtocolVersion");
+            detail::setError(errorOut, "Unsupported TLS maxProtocolVersion");
             return nullptr;
         }
         if (SSL_CTX_set_max_proto_version(ctx.get(), maxVer) != 1) {
-            setError(errorOut, "SSL_CTX_set_max_proto_version failed");
+            setOpenSslError(errorOut, "SSL_CTX_set_max_proto_version failed");
             return nullptr;
         }
     }
@@ -120,7 +116,7 @@ std::shared_ptr<const TlsContext> TlsContext::create(const TlsConfig& config,
     // or SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER) and system default cipher suites.
 
     if (SSL_CTX_use_certificate_chain_file(ctx.get(), config.certChainFile.c_str()) != 1) {
-        setError(errorOut, "SSL_CTX_use_certificate_chain_file failed");
+        setOpenSslError(errorOut, "SSL_CTX_use_certificate_chain_file failed");
         return nullptr;
     }
 
@@ -133,7 +129,7 @@ std::shared_ptr<const TlsContext> TlsContext::create(const TlsConfig& config,
         ctx.get(), config.privateKeyFile.c_str(), SSL_FILETYPE_PEM);
     SSL_CTX_set_default_passwd_cb_userdata(ctx.get(), nullptr);
     if (keyOk != 1) {
-        setError(errorOut,
+        setOpenSslError(errorOut,
                  passphraseRequested
                      ? "SSL_CTX_use_PrivateKey_file failed: encrypted private keys requiring a passphrase are not supported"
                      : "SSL_CTX_use_PrivateKey_file failed");
@@ -141,7 +137,7 @@ std::shared_ptr<const TlsContext> TlsContext::create(const TlsConfig& config,
     }
 
     if (SSL_CTX_check_private_key(ctx.get()) != 1) {
-        setError(errorOut, "SSL_CTX_check_private_key failed");
+        setOpenSslError(errorOut, "SSL_CTX_check_private_key failed");
         return nullptr;
     }
 

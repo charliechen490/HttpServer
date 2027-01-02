@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 
+#include <functional>
 #include <string>
 #include <string_view>
 
@@ -255,8 +256,9 @@ TEST(HttpParserTest, ParsedTargetSharesSingleStorageAndPreservesStandaloneSetter
         if (sub.empty()) {
             return true;
         }
-        return sub.data() >= whole.data() &&
-               (sub.data() + sub.size()) <= (whole.data() + whole.size());
+        return std::greater_equal<const char*>{}(sub.data(), whole.data()) &&
+               std::less_equal<const char*>{}(sub.data() + sub.size(),
+                                              whole.data() + whole.size());
     };
 
     // Long target (> SSO threshold) with path and query must slice from rawTarget storage.
