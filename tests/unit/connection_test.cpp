@@ -2152,6 +2152,9 @@ TEST(ConnectionUnitTest, SharedLoopScratchBufferStaysIsolatedAcrossConnectionsAn
     cfg.perRoundWriteBudget = 256 * 1024;
     const std::string largeBody(80 * 1024, 'L');
 
+    // Declare sharedScratch before harnesses to mirror EventLoop destruction order.
+    httpserver::Buffer sharedScratch;
+
     PlainConnectionHarness h1(cfg);
     ASSERT_TRUE(h1.router.Get("/large", [&largeBody](RequestContext& ctx) {
         ctx.response.setStatus(HttpStatus::kOk);
@@ -2171,7 +2174,6 @@ TEST(ConnectionUnitTest, SharedLoopScratchBufferStaysIsolatedAcrossConnectionsAn
     h2.init();
 
     // Both connections share one per-loop scratch buffer, matching EventLoop ownership.
-    httpserver::Buffer sharedScratch;
     h1.host->setSharedResponseScratchBuffer(&sharedScratch);
     h2.host->setSharedResponseScratchBuffer(&sharedScratch);
     h1.conn->start();

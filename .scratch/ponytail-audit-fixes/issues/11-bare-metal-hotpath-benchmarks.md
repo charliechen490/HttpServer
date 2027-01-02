@@ -65,8 +65,8 @@
 
 1. **合入 `router-cursor`**：两场景 8/8 全胜（+3.90% / +4.28%），尾延迟全面改善，零额外内存，源码净删 23 行。
 2. **合入 `to-chars`**：两场景 7/8 胜（+3.69% / +0.94%），P99/P999 均下降，零额外内存。
-3. **升级并合入每 `EventLoop` 共享序列化缓冲**：原每连接方案虽有 +2.98% / +3.32%（7/8 胜）收益，但实测带来 +4.05 KiB/conn 驻留内存。改由 `EventLoop` 持有单一 `responseScratchBuffer_` 并通过 `ConnectionHost::responseScratchBuffer()` 提供给归属连接（单线程同步不可重入 + RAII `retrieveAll()` 守卫，且声明在 `connections_` 之前保障析构顺序），在保留零分配吞吐与更热 L1 缓存的同时，将每连接额外驻留内存降至 0 KiB/conn（4 Sub Loop 总计 16 KiB）。
-4. **合入 `benchmarks/compare-hotpath.sh`**：保留可复现的 ABBA 交错热路径同机对照脚本并同步登记至 `docs/INDEX.md`。
+3. **升级并合入每 `EventLoop` 共享序列化缓冲**：原每连接方案虽有 +2.98% / +3.32%（7/8 胜）收益，但实测带来 +4.05 KiB/conn 驻留内存。改由 `EventLoop` 持有单一 `responseScratchBuffer_` 并通过 `ConnectionHost::responseScratchBuffer()` 提供给归属连接（单线程同步不可重入 + RAII `retrieveAll()` 守卫，且声明在 `connections_` 之前保障析构顺序），在保留零分配吞吐与更热 L1 缓存的同时，将每连接额外驻留内存降至 0 KiB/conn（每 `EventLoop` 固定 4 KiB，如 1 Main + 4 Sub 总计 20 KiB）。
+4. **合入 `benchmarks/compare-hotpath.sh`**：保留可复现的 ABBA 交错热路径同机对照脚本并同步登记至 `docs/INDEX.md`。注：本次 UTM 对照数据对应独立原型与 512 连接 VmRSS 实测（未额外采集用户态分配计数）；后续若在裸机 Linux 复核合入后的组合版（含每 Loop 共享缓冲），可执行 `./benchmarks/compare-hotpath.sh --refs=baseline=67acaf4,merged=HEAD`。
 
 ### 5. 收尾验证记录
 

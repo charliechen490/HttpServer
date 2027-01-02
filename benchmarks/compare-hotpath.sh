@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Same-machine before/after comparison harness for Issue 11 hotpath candidates.
+# Same-machine before/after comparison harness for hotpath candidates.
 #
-# Builds Release binaries from isolated temporary git worktrees for the baseline
-# and each candidate ref (without switching the caller's working tree), runs
-# identical Scenario 1 Keep-Alive series via benchmarks/run-benchmarks.sh in
-# either ABBA interleaved rounds (default, canceling thermal/scheduling drift)
+# Builds Release binaries from isolated temporary git worktrees for a baseline
+# and one or more candidate refs (without switching the caller's working tree),
+# runs identical Scenario 1 Keep-Alive series via benchmarks/run-benchmarks.sh
+# in either ABBA interleaved rounds (default, canceling thermal/scheduling drift)
 # or sequential mode, optionally measures high-concurrency steady-state VmRSS,
 # and generates a Markdown comparison report.
 #
 # Usage:
-#   ./benchmarks/compare-hotpath.sh --help
+#   ./benchmarks/compare-hotpath.sh --refs=baseline=67acaf4,candidate=HEAD [OPTIONS]
 
 set -euo pipefail
 
@@ -17,7 +17,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 PRESET="release"
-REFS_SPEC="baseline=main,buffer-reuse=perf/issue11-response-buffer-reuse,to-chars=perf/issue11-response-to-chars,router-cursor=perf/issue11-router-path-cursor"
+REFS_SPEC=""
 IO_THREADS=1
 THREADS=2
 CONNECTIONS=32
@@ -38,22 +38,22 @@ ALLOW_WARNINGS=0
 
 usage() {
     cat <<'EOF'
-Usage: benchmarks/compare-hotpath.sh [OPTIONS]
+Usage: benchmarks/compare-hotpath.sh --refs=SPEC [OPTIONS]
 
-Build and benchmark Issue 11 baseline vs independent hotpath candidate refs on
-the same machine with identical Release preset, client settings, and CPU pinning.
+Build and benchmark a baseline git ref vs one or more candidate refs on the
+same machine with identical Release preset, client settings, and CPU pinning.
 
 By default runs in ABBA interleaved mode (--interleave): odd rounds execute
 A->B->C->D and even rounds execute D->C->B->A with a cooldown pause between
 runs, canceling thermal throttling and time-order drift via same-round pairing.
 
+Required:
+  --refs=SPEC              Comma-separated label=git_ref list (at least 2 unique
+                           labels). The first entry is treated as the baseline.
+                           Example: --refs=baseline=67acaf4,merged=HEAD
+
 Options:
   --preset=NAME            CMake build preset (default: release; e.g. gcc-release)
-  --refs=SPEC              Comma-separated label=git_ref list. The first entry is
-                           treated as the baseline.
-                           (default: baseline=main,buffer-reuse=perf/issue11-response-buffer-reuse,
-                                     to-chars=perf/issue11-response-to-chars,
-                                     router-cursor=perf/issue11-router-path-cursor)
   --io-threads=N           Server Sub Loop threads (default: 1)
   --threads=N              wrk client threads (default: 2)
   --connections=N          wrk concurrent connections for throughput runs (default: 32)
@@ -73,7 +73,7 @@ Options:
   --server-cpus=LIST       Optional taskset -c CPU list for local server
   --client-cpus=LIST       Optional taskset -c CPU list for wrk clients
   --output-dir=DIR         Output directory
-                           (default: benchmarks/results/issue11-compare-<UTC timestamp>)
+                           (default: benchmarks/results/hotpath-compare-<UTC timestamp>)
   --allow-warnings         Pass --allow-warnings to run-benchmarks.sh (for VMs/containers;
                            omit on bare-metal Linux for strict preflight)
   --help, -h               Show this help message and exit
@@ -141,6 +141,16 @@ while [[ "$#" -gt 0 ]]; do
     esac
 done
 
+if [[ -z "${PRESET}" ]]; then
+    echo "Error: --preset must not be empty." >&2
+    exit 2
+fi
+if [[ -z "${REFS_SPEC}" ]]; then
+    echo "Error: --refs is required (example: --refs=baseline=67acaf4,merged=HEAD)." >&2
+    usage >&2
+    exit 2
+fi
+
 require_uint "--io-threads" "${IO_THREADS}"
 require_uint "--threads" "${THREADS}"
 require_uint "--connections" "${CONNECTIONS}"
@@ -176,8 +186,9 @@ done
 LABELS=()
 REFS=()
 COMMITS=()
+RAW_ENTRIES=()
 IFS=',' read -r -a RAW_ENTRIES <<< "${REFS_SPEC}"
-for entry in "${RAW_ENTRIES[@]}"; do
+for entry in ${RAW_ENTRIES[@]+"${RAW_ENTRIES[@]}"}; do
     if [[ "${entry}" != *=* ]]; then
         echo "Error: invalid --refs entry '${entry}' (expected label=git_ref)." >&2
         exit 2
@@ -188,6 +199,12 @@ for entry in "${RAW_ENTRIES[@]}"; do
         echo "Error: invalid label '${label}' in --refs." >&2
         exit 2
     fi
+    for seen in ${LABELS[@]+"${LABELS[@]}"}; do
+        if [[ "${seen}" == "${label}" ]]; then
+            echo "Error: duplicate label '${label}' in --refs." >&2
+            exit 2
+        fi
+    done
     if ! commit_sha="$(git -C "${REPO_ROOT}" rev-parse --verify "${ref}^{commit}" 2>&1)"; then
         echo "Error: git ref '${ref}' could not be resolved: ${commit_sha}" >&2
         exit 2
@@ -204,11 +221,11 @@ fi
 
 TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 if [[ -z "${OUTPUT_DIR}" ]]; then
-    OUTPUT_DIR="${REPO_ROOT}/benchmarks/results/issue11-compare-${TIMESTAMP}"
+    OUTPUT_DIR="${REPO_ROOT}/benchmarks/results/hotpath-compare-${TIMESTAMP}"
 fi
 mkdir -p "${OUTPUT_DIR}/bin" "${OUTPUT_DIR}/runs"
 
-WORKTREE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/httpserver-issue11-XXXXXX")"
+WORKTREE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/httpserver-compare-XXXXXX")"
 ACTIVE_WORKTREES=()
 
 cleanup() {
@@ -268,7 +285,11 @@ for i in "${!LABELS[@]}"; do
     build_log="${OUTPUT_DIR}/bin/build_${label}.log"
 
     echo "  Building '${label}' (${ref} @ ${commit:0:7}, preset=${PRESET}) ..."
-    git -C "${REPO_ROOT}" worktree add --detach "${wt_dir}" "${commit}" > "${build_log}" 2>&1
+    if ! git -C "${REPO_ROOT}" worktree add --detach "${wt_dir}" "${commit}" > "${build_log}" 2>&1; then
+        echo "Error: git worktree add failed for '${label}' (${ref}). Log (${build_log}):" >&2
+        tail -n 40 "${build_log}" >&2
+        exit 1
+    fi
     ACTIVE_WORKTREES+=("${wt_dir}")
 
     if ! (
@@ -327,6 +348,25 @@ cooldown_pause() {
     fi
 }
 
+run_bench_pass() {
+    local bin_path="$1"
+    local conns="$2"
+    local warmup="$3"
+    local duration="$4"
+    local rounds_n="$5"
+    local out_dir="$6"
+
+    BENCH_PATH="${TEST_PATH}" "${SCRIPT_DIR}/run-benchmarks.sh" \
+        "${COMMON_BENCH_ARGS[@]}" \
+        "--binary=${bin_path}" \
+        "--connections=${conns}" \
+        "--warmup=${warmup}" \
+        "--duration=${duration}" \
+        "--rounds=${rounds_n}" \
+        "--output-dir=${out_dir}"
+    cooldown_pause
+}
+
 echo "=== [Phase 2/3] Running same-machine benchmark series (mode=${MODE_NAME}) ==="
 if (( INTERLEAVE == 1 )); then
     num_labels="${#LABELS[@]}"
@@ -346,37 +386,21 @@ if (( INTERLEAVE == 1 )); then
         echo "=== Interleaved Round ${r}/${ROUNDS} (${dir_tag}) ==="
         for idx in "${order[@]}"; do
             label="${LABELS[$idx]}"
-            bin_path="${OUTPUT_DIR}/bin/httpserver_demo.${label}"
-            tp_dir="${OUTPUT_DIR}/runs/${label}/throughput/round_${r}"
-
             echo "--- [Round ${r}/${ROUNDS} ${dir_tag}] ${label} (path=${TEST_PATH}, io=${IO_THREADS}, t=${THREADS}, c=${CONNECTIONS}, ${DURATION_S}s) ---"
-            BENCH_PATH="${TEST_PATH}" "${SCRIPT_DIR}/run-benchmarks.sh" \
-                "${COMMON_BENCH_ARGS[@]}" \
-                "--binary=${bin_path}" \
-                "--connections=${CONNECTIONS}" \
-                "--warmup=${WARMUP_S}" \
-                "--duration=${DURATION_S}" \
-                "--rounds=1" \
-                "--output-dir=${tp_dir}"
-            cooldown_pause
+            run_bench_pass \
+                "${OUTPUT_DIR}/bin/httpserver_demo.${label}" \
+                "${CONNECTIONS}" "${WARMUP_S}" "${DURATION_S}" 1 \
+                "${OUTPUT_DIR}/runs/${label}/throughput/round_${r}"
         done
     done
 else
     for i in "${!LABELS[@]}"; do
         label="${LABELS[$i]}"
-        bin_path="${OUTPUT_DIR}/bin/httpserver_demo.${label}"
-        tp_dir="${OUTPUT_DIR}/runs/${label}/throughput"
-
         echo "--- Throughput run: ${label} (path=${TEST_PATH}, io=${IO_THREADS}, t=${THREADS}, c=${CONNECTIONS}, ${DURATION_S}s x ${ROUNDS}) ---"
-        BENCH_PATH="${TEST_PATH}" "${SCRIPT_DIR}/run-benchmarks.sh" \
-            "${COMMON_BENCH_ARGS[@]}" \
-            "--binary=${bin_path}" \
-            "--connections=${CONNECTIONS}" \
-            "--warmup=${WARMUP_S}" \
-            "--duration=${DURATION_S}" \
-            "--rounds=${ROUNDS}" \
-            "--output-dir=${tp_dir}"
-        cooldown_pause
+        run_bench_pass \
+            "${OUTPUT_DIR}/bin/httpserver_demo.${label}" \
+            "${CONNECTIONS}" "${WARMUP_S}" "${DURATION_S}" "${ROUNDS}" \
+            "${OUTPUT_DIR}/runs/${label}/throughput"
     done
 fi
 
@@ -384,18 +408,11 @@ if (( RUN_RSS == 1 )); then
     echo "=== Running high-concurrency VmRSS series (connections=${RSS_CONNECTIONS}) ==="
     for i in "${!LABELS[@]}"; do
         label="${LABELS[$i]}"
-        bin_path="${OUTPUT_DIR}/bin/httpserver_demo.${label}"
-        rss_dir="${OUTPUT_DIR}/runs/${label}/rss"
         echo "--- High-concurrency VmRSS run: ${label} (path=${TEST_PATH}, io=${IO_THREADS}, t=${THREADS}, c=${RSS_CONNECTIONS}, ${RSS_DURATION_S}s x ${RSS_ROUNDS}) ---"
-        BENCH_PATH="${TEST_PATH}" "${SCRIPT_DIR}/run-benchmarks.sh" \
-            "${COMMON_BENCH_ARGS[@]}" \
-            "--binary=${bin_path}" \
-            "--connections=${RSS_CONNECTIONS}" \
-            "--warmup=${RSS_WARMUP_S}" \
-            "--duration=${RSS_DURATION_S}" \
-            "--rounds=${RSS_ROUNDS}" \
-            "--output-dir=${rss_dir}"
-        cooldown_pause
+        run_bench_pass \
+            "${OUTPUT_DIR}/bin/httpserver_demo.${label}" \
+            "${RSS_CONNECTIONS}" "${RSS_WARMUP_S}" "${RSS_DURATION_S}" "${RSS_ROUNDS}" \
+            "${OUTPUT_DIR}/runs/${label}/rss"
     done
 fi
 
@@ -443,72 +460,59 @@ def parse_resources_file(res_path):
                     rss_rounds_kb.append(int(m_r.group(1)))
     return rss_warmup, rss_rounds_kb
 
-def summarize_samples(qps_list, p50_list, p99_list, p999_list, err_total, rss_warmup, rss_rounds_kb):
+def parse_series_files(raw_files, resource_files):
+    qps_list, p50_list, p99_list, p999_list = [], [], [], []
+    err_total = 0
+    for path in raw_files:
+        kv = parse_kv(path)
+        if "QPS" in kv:
+            qps_list.append(float(kv["QPS"]))
+        if "LATENCY_P50_US" in kv:
+            p50_list.append(float(kv["LATENCY_P50_US"]))
+        if "LATENCY_P99_US" in kv:
+            p99_list.append(float(kv["LATENCY_P99_US"]))
+        if "LATENCY_P999_US" in kv:
+            p999_list.append(float(kv["LATENCY_P999_US"]))
+        if "ERR_TOTAL" in kv:
+            err_total += int(float(kv["ERR_TOTAL"]))
+
+    rss_warmup = None
+    rss_rounds_kb = []
+    for res_path in resource_files:
+        w_kb, r_kbs = parse_resources_file(res_path)
+        if rss_warmup is None and w_kb is not None:
+            rss_warmup = w_kb
+        rss_rounds_kb.extend(r_kbs)
+
     med_qps = statistics.median(qps_list) if qps_list else math.nan
     spread_pct = (
         ((max(qps_list) - min(qps_list)) / med_qps * 100.0)
         if qps_list and med_qps > 0
         else math.nan
     )
-    med_p50 = statistics.median(p50_list) if p50_list else math.nan
-    med_p99 = statistics.median(p99_list) if p99_list else math.nan
-    med_p999 = statistics.median(p999_list) if p999_list else math.nan
-    peak_rss = max(rss_rounds_kb) if rss_rounds_kb else (rss_warmup if rss_warmup is not None else -1)
-    last_rss = rss_rounds_kb[-1] if rss_rounds_kb else (rss_warmup if rss_warmup is not None else -1)
     return {
         "qps_list": qps_list,
         "med_qps": med_qps,
         "spread_pct": spread_pct,
-        "med_p50": med_p50,
-        "med_p99": med_p99,
-        "med_p999": med_p999,
+        "med_p50": statistics.median(p50_list) if p50_list else math.nan,
+        "med_p99": statistics.median(p99_list) if p99_list else math.nan,
+        "med_p999": statistics.median(p999_list) if p999_list else math.nan,
         "err_total": err_total,
         "rss_warmup": rss_warmup,
-        "peak_rss": peak_rss,
-        "last_rss": last_rss,
+        "peak_rss": max(rss_rounds_kb) if rss_rounds_kb else (rss_warmup if rss_warmup is not None else -1),
+        "last_rss": rss_rounds_kb[-1] if rss_rounds_kb else (rss_warmup if rss_warmup is not None else -1),
     }
 
-def parse_sequential_series(case_dir, num_rounds):
-    qps_list, p50_list, p99_list, p999_list = [], [], [], []
-    err_total = 0
-    for r in range(1, num_rounds + 1):
-        kv = parse_kv(os.path.join(case_dir, f"raw_round_{r}.txt"))
-        if "QPS" in kv:
-            qps_list.append(float(kv["QPS"]))
-        if "LATENCY_P50_US" in kv:
-            p50_list.append(float(kv["LATENCY_P50_US"]))
-        if "LATENCY_P99_US" in kv:
-            p99_list.append(float(kv["LATENCY_P99_US"]))
-        if "LATENCY_P999_US" in kv:
-            p999_list.append(float(kv["LATENCY_P999_US"]))
-        if "ERR_TOTAL" in kv:
-            err_total += int(float(kv["ERR_TOTAL"]))
-    rss_warmup, rss_rounds_kb = parse_resources_file(os.path.join(case_dir, "resources.txt"))
-    return summarize_samples(qps_list, p50_list, p99_list, p999_list, err_total, rss_warmup, rss_rounds_kb)
-
-def parse_interleaved_series(tp_root, io_n, num_rounds):
-    qps_list, p50_list, p99_list, p999_list = [], [], [], []
-    err_total = 0
-    rss_warmup = None
-    rss_rounds_kb = []
-    for r in range(1, num_rounds + 1):
-        case_dir = os.path.join(tp_root, f"round_{r}", f"scenario_1_keepalive_io{io_n}")
-        kv = parse_kv(os.path.join(case_dir, "raw_round_1.txt"))
-        if "QPS" in kv:
-            qps_list.append(float(kv["QPS"]))
-        if "LATENCY_P50_US" in kv:
-            p50_list.append(float(kv["LATENCY_P50_US"]))
-        if "LATENCY_P99_US" in kv:
-            p99_list.append(float(kv["LATENCY_P99_US"]))
-        if "LATENCY_P999_US" in kv:
-            p999_list.append(float(kv["LATENCY_P999_US"]))
-        if "ERR_TOTAL" in kv:
-            err_total += int(float(kv["ERR_TOTAL"]))
-        w_kb, r_kbs = parse_resources_file(os.path.join(case_dir, "resources.txt"))
-        if rss_warmup is None and w_kb is not None:
-            rss_warmup = w_kb
-        rss_rounds_kb.extend(r_kbs)
-    return summarize_samples(qps_list, p50_list, p99_list, p999_list, err_total, rss_warmup, rss_rounds_kb)
+def format_common_metrics(r):
+    return {
+        "qps_str": ", ".join(f"{x:,.2f}" for x in r["qps_list"]) if r["qps_list"] else "N/A",
+        "med_str": f"{r['med_qps']:,.2f}" if not math.isnan(r["med_qps"]) else "N/A",
+        "spr_str": f"{r['spread_pct']:.2f}%" if not math.isnan(r["spread_pct"]) else "N/A",
+        "p50_str": f"{r['med_p50']:.1f}" if not math.isnan(r["med_p50"]) else "N/A",
+        "p99_str": f"{r['med_p99']:.1f}" if not math.isnan(r["med_p99"]) else "N/A",
+        "p999_str": f"{r['med_p999']:.1f}" if not math.isnan(r["med_p999"]) else "N/A",
+        "rss_str": str(r["peak_rss"]) if r["peak_rss"] >= 0 else "N/A",
+    }
 
 meta = parse_kv(os.path.join(output_dir, "compare_meta.env"))
 entries = []
@@ -519,42 +523,54 @@ with open(os.path.join(output_dir, "manifest.tsv"), "r", encoding="utf-8") as f:
         entries.append((label, ref, commit))
 
 base_label = entries[0][0]
-if interleave:
-    env0 = parse_kv(os.path.join(output_dir, "runs", base_label, "throughput", "round_1", "env.txt"))
-else:
-    env0 = parse_kv(os.path.join(output_dir, "runs", base_label, "throughput", "env.txt"))
+env_path = (
+    os.path.join(output_dir, "runs", base_label, "throughput", "round_1", "env.txt")
+    if interleave
+    else os.path.join(output_dir, "runs", base_label, "throughput", "env.txt")
+)
+env0 = parse_kv(env_path)
 
 tp_results = {}
 for label, _, _ in entries:
     if interleave:
-        tp_root = os.path.join(output_dir, "runs", label, "throughput")
-        tp_results[label] = parse_interleaved_series(tp_root, io_threads, rounds)
+        case_dirs = [
+            os.path.join(output_dir, "runs", label, "throughput", f"round_{r}", f"scenario_1_keepalive_io{io_threads}")
+            for r in range(1, rounds + 1)
+        ]
+        tp_results[label] = parse_series_files(
+            [os.path.join(d, "raw_round_1.txt") for d in case_dirs],
+            [os.path.join(d, "resources.txt") for d in case_dirs],
+        )
     else:
         cdir = os.path.join(output_dir, "runs", label, "throughput", f"scenario_1_keepalive_io{io_threads}")
-        tp_results[label] = parse_sequential_series(cdir, rounds)
+        tp_results[label] = parse_series_files(
+            [os.path.join(cdir, f"raw_round_{r}.txt") for r in range(1, rounds + 1)],
+            [os.path.join(cdir, "resources.txt")],
+        )
 
 base_tp = tp_results[base_label]
 base_qps = base_tp["med_qps"]
 base_spread = base_tp["spread_pct"] if not math.isnan(base_tp["spread_pct"]) else 0.0
 
-lines = []
-lines.append("# Issue 11 热路径同机对照压测汇总")
-lines.append("")
-lines.append("## 环境与参数")
-lines.append("")
-lines.append(f"- 时间（UTC）：`{meta.get('TIMESTAMP_UTC', 'unknown')}`")
-lines.append(f"- Preset：`{meta.get('PRESET', 'unknown')}` | 模式：`{meta.get('MODE', 'unknown')}`（冷却 `{meta.get('COOLDOWN_S', '0')}s`）")
-lines.append(f"- 内核：`{meta.get('KERNEL', 'unknown')}`")
-lines.append(f"- 虚拟化标记：`VIRTUALIZED={env0.get('VIRTUALIZED', 'unknown')}` ({env0.get('VIRT_NOTE', 'none') or 'bare-metal'})")
-lines.append(
-    f"- 吞吐口径：`GET {meta.get('TEST_PATH', '/ping')}` | "
-    f"`io-threads={meta.get('IO_THREADS')}` | `wrk -t{meta.get('THREADS')} -c{meta.get('CONNECTIONS')}` | "
-    f"warmup `{meta.get('WARMUP_S')}s` + `{meta.get('DURATION_S')}s x {meta.get('ROUNDS')}`"
-)
-lines.append(f"- CPU 亲和性：`server={meta.get('SERVER_CPUS')}` / `client={meta.get('CLIENT_CPUS')}`")
-lines.append("")
-lines.append("## 1. 主吞吐与尾延迟对照")
-lines.append("")
+lines = [
+    "# 热路径同机对照压测汇总",
+    "",
+    "## 环境与参数",
+    "",
+    f"- 时间（UTC）：`{meta.get('TIMESTAMP_UTC', 'unknown')}`",
+    f"- Preset：`{meta.get('PRESET', 'unknown')}` | 模式：`{meta.get('MODE', 'unknown')}`（冷却 `{meta.get('COOLDOWN_S', '0')}s`）",
+    f"- 内核：`{meta.get('KERNEL', 'unknown')}`",
+    f"- 虚拟化标记：`VIRTUALIZED={env0.get('VIRTUALIZED', 'unknown')}` ({env0.get('VIRT_NOTE', 'none') or 'bare-metal'})",
+    (
+        f"- 吞吐口径：`GET {meta.get('TEST_PATH', '/ping')}` | "
+        f"`io-threads={meta.get('IO_THREADS')}` | `wrk -t{meta.get('THREADS')} -c{meta.get('CONNECTIONS')}` | "
+        f"warmup `{meta.get('WARMUP_S')}s` + `{meta.get('DURATION_S')}s x {meta.get('ROUNDS')}`"
+    ),
+    f"- CPU 亲和性：`server={meta.get('SERVER_CPUS')}` / `client={meta.get('CLIENT_CPUS')}`",
+    "",
+    "## 1. 主吞吐与尾延迟对照",
+    "",
+]
 
 if interleave:
     lines.append("| 候选项 | Commit | 各轮 QPS | 中位数 QPS | 同轮配对 Δ% | 配对中位 Δ% | 胜率 | P50 (µs) | P99 (µs) | P999 (µs) | VmRSS 峰值 (KiB) | `ERR_TOTAL` | 判据 |")
@@ -562,64 +578,47 @@ if interleave:
     base_list = base_tp["qps_list"]
     for idx, (label, _, commit) in enumerate(entries):
         r = tp_results[label]
-        qps_str = ", ".join(f"{x:,.2f}" for x in r["qps_list"]) if r["qps_list"] else "N/A"
-        med_str = f"{r['med_qps']:,.2f}" if not math.isnan(r["med_qps"]) else "N/A"
-        p50_str = f"{r['med_p50']:.1f}" if not math.isnan(r["med_p50"]) else "N/A"
-        p99_str = f"{r['med_p99']:.1f}" if not math.isnan(r["med_p99"]) else "N/A"
-        p999_str = f"{r['med_p999']:.1f}" if not math.isnan(r["med_p999"]) else "N/A"
-        rss_str = str(r["peak_rss"]) if r["peak_rss"] >= 0 else "N/A"
-
+        fm = format_common_metrics(r)
         if idx == 0:
-            paired_str = "—"
-            med_paired_str = "0.00%"
-            win_str = "—"
+            paired_str, med_paired_str, win_str = "—", "0.00%", "—"
             verdict = f"基线（自身极差 {base_spread:.2f}%）"
         elif len(r["qps_list"]) == len(base_list) and len(base_list) > 0:
-            paired = [
-                (c - b) / b * 100.0 for c, b in zip(r["qps_list"], base_list) if b > 0
-            ]
-            paired_str = ", ".join(f"{d:+.2f}%" for d in paired)
-            med_paired = statistics.median(paired)
-            med_paired_str = f"{med_paired:+.2f}%"
-            wins = sum(1 for d in paired if d > 0)
-            win_str = f"{wins}/{len(paired)}"
-            if r["err_total"] > 0:
-                verdict = "有错误（不合入）"
-            elif rounds < 2:
-                verdict = "单轮采样（需 >=2 轮配对）"
-            elif min(paired) > 0 and med_paired >= 1.0:
-                verdict = "全轮正向且 >=1%（建议评估合入）"
-            elif max(paired) < 0 and med_paired <= -1.0:
-                verdict = "全轮低于基线（不合入）"
-            elif med_paired > 0 and wins > len(paired) / 2:
-                verdict = "弱正向/存在跨零波动（建议裸机复核）"
+            paired = [(c - b) / b * 100.0 for c, b in zip(r["qps_list"], base_list) if b > 0]
+            if not paired:
+                paired_str, med_paired_str, win_str, verdict = "N/A", "N/A", "N/A", "基线 QPS 无效"
             else:
-                verdict = "与基线无显著差异（波动内）"
+                paired_str = ", ".join(f"{d:+.2f}%" for d in paired)
+                med_paired = statistics.median(paired)
+                med_paired_str = f"{med_paired:+.2f}%"
+                wins = sum(1 for d in paired if d > 0)
+                win_str = f"{wins}/{len(paired)}"
+                if r["err_total"] > 0:
+                    verdict = "有错误（不合入）"
+                elif rounds < 2:
+                    verdict = "单轮采样（需 >=2 轮配对）"
+                elif min(paired) > 0 and med_paired >= 1.0:
+                    verdict = "全轮正向且 >=1%（建议评估合入）"
+                elif max(paired) < 0 and med_paired <= -1.0:
+                    verdict = "全轮低于基线（不合入）"
+                elif med_paired > 0 and wins > len(paired) / 2:
+                    verdict = "弱正向/存在跨零波动（建议裸机复核）"
+                else:
+                    verdict = "与基线无显著差异（波动内）"
         else:
-            paired_str = "N/A"
-            med_paired_str = "N/A"
-            win_str = "N/A"
-            verdict = "数据不完整"
+            paired_str, med_paired_str, win_str, verdict = "N/A", "N/A", "N/A", "数据不完整"
 
         lines.append(
-            f"| `{label}` | `{commit[:7]}` | {qps_str} | {med_str} | {paired_str} | {med_paired_str} | "
-            f"{win_str} | {p50_str} | {p99_str} | {p999_str} | {rss_str} | {r['err_total']} | {verdict} |"
+            f"| `{label}` | `{commit[:7]}` | {fm['qps_str']} | {fm['med_str']} | {paired_str} | {med_paired_str} | "
+            f"{win_str} | {fm['p50_str']} | {fm['p99_str']} | {fm['p999_str']} | {fm['rss_str']} | {r['err_total']} | {verdict} |"
         )
 else:
     lines.append("| 候选项 | Commit | 各轮 QPS | 中位数 QPS | 极差% | Δ vs 基线 | P50 (µs) | P99 (µs) | P999 (µs) | VmRSS 峰值 (KiB) | `ERR_TOTAL` | 判据 |")
     lines.append("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
     for idx, (label, _, commit) in enumerate(entries):
         r = tp_results[label]
-        qps_str = ", ".join(f"{x:,.2f}" for x in r["qps_list"]) if r["qps_list"] else "N/A"
-        med_str = f"{r['med_qps']:,.2f}" if not math.isnan(r["med_qps"]) else "N/A"
-        spr_str = f"{r['spread_pct']:.2f}%" if not math.isnan(r["spread_pct"]) else "N/A"
-        p50_str = f"{r['med_p50']:.1f}" if not math.isnan(r["med_p50"]) else "N/A"
-        p99_str = f"{r['med_p99']:.1f}" if not math.isnan(r["med_p99"]) else "N/A"
-        p999_str = f"{r['med_p999']:.1f}" if not math.isnan(r["med_p999"]) else "N/A"
-        rss_str = str(r["peak_rss"]) if r["peak_rss"] >= 0 else "N/A"
+        fm = format_common_metrics(r)
         if idx == 0:
-            delta_str = "0.00%"
-            verdict = "基线"
+            delta_str, verdict = "0.00%", "基线"
         elif not math.isnan(base_qps) and base_qps > 0 and not math.isnan(r["med_qps"]):
             delta = (r["med_qps"] - base_qps) / base_qps * 100.0
             delta_str = f"{delta:+.2f}%"
@@ -634,40 +633,42 @@ else:
             else:
                 verdict = f"在基线波动(±{base_spread:.2f}%)内"
         else:
-            delta_str = "N/A"
-            verdict = "数据不完整"
+            delta_str, verdict = "N/A", "数据不完整"
         lines.append(
-            f"| `{label}` | `{commit[:7]}` | {qps_str} | {med_str} | {spr_str} | {delta_str} | "
-            f"{p50_str} | {p99_str} | {p999_str} | {rss_str} | {r['err_total']} | {verdict} |"
+            f"| `{label}` | `{commit[:7]}` | {fm['qps_str']} | {fm['med_str']} | {fm['spr_str']} | {delta_str} | "
+            f"{fm['p50_str']} | {fm['p99_str']} | {fm['p999_str']} | {fm['rss_str']} | {r['err_total']} | {verdict} |"
         )
 
 if run_rss:
     rss_results = {}
     for label, _, _ in entries:
         cdir = os.path.join(output_dir, "runs", label, "rss", f"scenario_1_keepalive_io{io_threads}")
-        rss_results[label] = parse_sequential_series(cdir, rss_rounds)
+        rss_results[label] = parse_series_files(
+            [os.path.join(cdir, f"raw_round_{r}.txt") for r in range(1, rss_rounds + 1)],
+            [os.path.join(cdir, "resources.txt")],
+        )
     base_last_rss = rss_results[base_label]["last_rss"]
 
-    lines.append("")
-    lines.append(f"## 2. 高并发驻留内存对照（`connections={rss_conns}`）")
-    lines.append("")
-    lines.append("| 候选项 | 预热后 RSS (KiB) | 末轮稳态 RSS (KiB) | Δ RSS vs 基线 (KiB) | 折合每连接 (KiB/conn) | 中位数 QPS | `ERR_TOTAL` |")
-    lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+    lines.extend([
+        "",
+        f"## 2. 高并发驻留内存对照（`connections={rss_conns}`）",
+        "",
+        "| 候选项 | 预热后 RSS (KiB) | 末轮稳态 RSS (KiB) | Δ RSS vs 基线 (KiB) | 折合每连接 (KiB/conn) | 中位数 QPS | `ERR_TOTAL` |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ])
     for idx, (label, _, _) in enumerate(entries):
         r = rss_results[label]
         w_str = str(r["rss_warmup"]) if r["rss_warmup"] is not None else "N/A"
         l_str = str(r["last_rss"]) if r["last_rss"] >= 0 else "N/A"
         q_str = f"{r['med_qps']:,.2f}" if not math.isnan(r["med_qps"]) else "N/A"
         if idx == 0:
-            dr_str = "0"
-            per_conn_str = "0.00"
+            dr_str, per_conn_str = "0", "0.00"
         elif base_last_rss >= 0 and r["last_rss"] >= 0:
             dr = r["last_rss"] - base_last_rss
             dr_str = f"{dr:+d}"
             per_conn_str = f"{(dr / float(rss_conns)):+.2f}"
         else:
-            dr_str = "N/A"
-            per_conn_str = "N/A"
+            dr_str, per_conn_str = "N/A", "N/A"
         lines.append(
             f"| `{label}` | {w_str} | {l_str} | {dr_str} | {per_conn_str} | {q_str} | {r['err_total']} |"
         )

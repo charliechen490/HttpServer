@@ -10,8 +10,7 @@
 namespace httpserver {
 namespace {
 
-template <typename UnsignedInt>
-void appendUnsigned(Buffer& out, UnsignedInt value) {
+void appendUnsigned(Buffer& out, std::uint64_t value) {
     // 24 bytes holds any 64-bit unsigned integer (max 20 decimal digits) with margin.
     std::array<char, 24> digits{};
     const auto [ptr, ec] = std::to_chars(digits.data(), digits.data() + digits.size(), value);
