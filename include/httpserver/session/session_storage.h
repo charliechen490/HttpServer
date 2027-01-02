@@ -39,11 +39,14 @@ public:
         Session::Clock::time_point now,
         std::optional<std::chrono::milliseconds> maxLifetime = std::nullopt) = 0;
 
-    // Evicts up to maxEvict expired entries from the specified shard.
+    // Evicts up to maxEvict expired entries from the specified shard
+    // (idle expiresAt, or optional absolute maxLifetime measured from createdAt).
     // Returns the exact number of evicted entries.
-    virtual std::size_t sweepShard(std::size_t shardIdx,
-                                   Session::Clock::time_point now,
-                                   std::size_t maxEvict) = 0;
+    virtual std::size_t sweepShard(
+        std::size_t shardIdx,
+        Session::Clock::time_point now,
+        std::size_t maxEvict,
+        std::optional<std::chrono::milliseconds> maxLifetime = std::nullopt) = 0;
 
     virtual std::size_t shardIndexFor(const std::string& id) const noexcept = 0;
     virtual std::size_t shardCount() const noexcept = 0;
@@ -74,9 +77,11 @@ public:
         const std::shared_ptr<Session>& expected,
         Session::Clock::time_point now,
         std::optional<std::chrono::milliseconds> maxLifetime = std::nullopt) override;
-    std::size_t sweepShard(std::size_t shardIdx,
-                           Session::Clock::time_point now,
-                           std::size_t maxEvict) override;
+    std::size_t sweepShard(
+        std::size_t shardIdx,
+        Session::Clock::time_point now,
+        std::size_t maxEvict,
+        std::optional<std::chrono::milliseconds> maxLifetime = std::nullopt) override;
 
     std::size_t shardIndexFor(const std::string& id) const noexcept override;
     std::size_t shardCount() const noexcept override { return kShardCount; }

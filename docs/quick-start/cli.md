@@ -49,7 +49,7 @@ curl -sS 'http://127.0.0.1:8080/api/items/42?tag=cpp&tag=http'
 # 3. Session 登录、读取、轮换与登出
 curl -sS -c /tmp/cookies.txt -X POST http://127.0.0.1:8080/api/session/login \
   -H 'Content-Type: application/json' \
-  -d '{"username":"alice","role":"admin"}'
+  -d '{"username":"alice"}'
 curl -sS -b /tmp/cookies.txt http://127.0.0.1:8080/api/session/me
 curl -sS -b /tmp/cookies.txt -c /tmp/cookies.txt -X POST http://127.0.0.1:8080/api/session/rotate
 curl -sS -b /tmp/cookies.txt -X POST http://127.0.0.1:8080/api/session/logout

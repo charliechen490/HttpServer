@@ -35,6 +35,12 @@ bool SessionManager::validateConfig(const SessionConfig& config, std::string* er
         }
         return false;
     }
+    if (config.maxSessionDataBytes == 0) {
+        if (errorOut != nullptr) {
+            *errorOut = "session maxSessionDataBytes must be positive";
+        }
+        return false;
+    }
     if (config.maxEvictPerShard == 0) {
         if (errorOut != nullptr) {
             *errorOut = "session maxEvictPerShard must be positive";
@@ -85,33 +91,150 @@ std::int64_t SessionManager::initialMaxAgeSeconds() const noexcept {
     return effective.count() > 0 ? std::max<std::int64_t>(1, maxAgeSeconds) : maxAgeSeconds;
 }
 
+class SessionManager::InFlightGuard {
+public:
+    explicit InFlightGuard(SessionManager& self) noexcept : self_(self) {
+        self_.inFlightOps_.fetch_add(1, std::memory_order_acq_rel);
+        self_.opSeq_.fetch_add(1, std::memory_order_acq_rel);
+    }
+
+    InFlightGuard(const InFlightGuard&) = delete;
+    InFlightGuard& operator=(const InFlightGuard&) = delete;
+
+    ~InFlightGuard() {
+        self_.opSeq_.fetch_add(1, std::memory_order_acq_rel);
+        self_.inFlightOps_.fetch_sub(1, std::memory_order_acq_rel);
+    }
+
+private:
+    SessionManager& self_;
+};
+
+class SessionManager::SlotReservation {
+public:
+    explicit SlotReservation(SessionManager& self) noexcept : self_(self) {}
+
+    SlotReservation(const SlotReservation&) = delete;
+    SlotReservation& operator=(const SlotReservation&) = delete;
+
+    bool tryAcquire(std::size_t targetShard, Clock::time_point currentNow) {
+        enterInFlight();
+        if (self_.tryReserveSlotCas()) {
+            reserved_ = true;
+            return true;
+        }
+        exitInFlight();
+
+        // Cap reached: sweep target shard once and reconcile any stale quota
+        // drift from external storage mutations before retrying once.
+        (void)self_.sweepShard(targetShard, currentNow, self_.config_.maxEvictPerShard);
+        self_.reconcileQuotaFromStorage();
+
+        enterInFlight();
+        if (self_.tryReserveSlotCas()) {
+            reserved_ = true;
+            return true;
+        }
+        exitInFlight();
+        return false;
+    }
+
+    void commit() noexcept { reserved_ = false; }
+
+    ~SlotReservation() {
+        if (reserved_) {
+            self_.releaseSlot();
+        }
+        if (inFlight_) {
+            exitInFlight();
+        }
+    }
+
+private:
+    void enterInFlight() noexcept {
+        self_.inFlightOps_.fetch_add(1, std::memory_order_acq_rel);
+        self_.opSeq_.fetch_add(1, std::memory_order_acq_rel);
+        inFlight_ = true;
+    }
+
+    void exitInFlight() noexcept {
+        inFlight_ = false;
+        self_.opSeq_.fetch_add(1, std::memory_order_acq_rel);
+        self_.inFlightOps_.fetch_sub(1, std::memory_order_acq_rel);
+    }
+
+    SessionManager& self_;
+    bool inFlight_ = false;
+    bool reserved_ = false;
+};
+
 bool SessionManager::tryReserveSlotCas() noexcept {
     std::size_t current = activeSessions_.load(std::memory_order_acquire);
-    while (current < config_.maxSessions) {
+    while (true) {
+        const std::size_t stored = storage_->activeSessions();
+        const std::size_t effective = std::max(current, stored);
+        if (effective >= config_.maxSessions) {
+            if (effective > current) {
+                (void)activeSessions_.compare_exchange_weak(
+                    current, effective, std::memory_order_acq_rel, std::memory_order_acquire);
+            }
+            return false;
+        }
         if (activeSessions_.compare_exchange_weak(
-                current, current + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                current, effective + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
             return true;
         }
     }
-    return false;
 }
 
-bool SessionManager::tryReserveSlot(std::size_t targetShard, Clock::time_point currentNow) {
-    if (tryReserveSlotCas()) {
-        return true;
+void SessionManager::releaseSlot() const noexcept {
+    releaseSlots(1);
+}
+
+void SessionManager::releaseSlots(std::size_t count) const noexcept {
+    if (count == 0) {
+        return;
     }
-    // Cap reached: sweep target shard once and retry CAS once.
-    (void)sweepShard(targetShard, currentNow, config_.maxEvictPerShard);
-    return tryReserveSlotCas();
+    std::size_t current = activeSessions_.load(std::memory_order_acquire);
+    while (current > 0) {
+        const std::size_t next = (current > count) ? (current - count) : 0;
+        if (activeSessions_.compare_exchange_weak(
+                current, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return;
+        }
+    }
 }
 
-void SessionManager::releaseSlot() noexcept {
-    activeSessions_.fetch_sub(1, std::memory_order_acq_rel);
-}
+void SessionManager::reconcileQuotaFromStorage() const noexcept {
+    if (inFlightOps_.load(std::memory_order_acquire) != 0) {
+        return;
+    }
+    if (reconciling_.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    struct ReconcileFlagGuard {
+        std::atomic<bool>& flag;
+        ~ReconcileFlagGuard() { flag.store(false, std::memory_order_release); }
+    } flagGuard{reconciling_};
 
-void SessionManager::releaseSlots(std::size_t count) noexcept {
-    if (count > 0) {
-        activeSessions_.fetch_sub(count, std::memory_order_acq_rel);
+    const std::uint64_t seqBefore = opSeq_.load(std::memory_order_acquire);
+    if (inFlightOps_.load(std::memory_order_acquire) != 0) {
+        return;
+    }
+    std::size_t current = activeSessions_.load(std::memory_order_acquire);
+    const std::size_t stored = storage_->activeSessions();
+    if (current == stored) {
+        return;
+    }
+    if (inFlightOps_.load(std::memory_order_acquire) != 0 ||
+        opSeq_.load(std::memory_order_acquire) != seqBefore) {
+        return;
+    }
+    if (current > stored) {
+        releaseSlots(current - stored);
+    } else {
+        (void)activeSessions_.compare_exchange_strong(
+            current, stored, std::memory_order_acq_rel, std::memory_order_acquire);
     }
 }
 
@@ -123,6 +246,7 @@ bool SessionManager::evictIfExpired(const std::string& id,
     if (currentNow < expiresAt && currentNow < absDeadline) {
         return false;
     }
+    InFlightGuard guard(*this);
     if (storage_->removeIfSameAndExpired(id, session, currentNow, config_.maxLifetime)) {
         releaseSlot();
     }
@@ -136,25 +260,23 @@ std::shared_ptr<Session> SessionManager::createSession(std::int64_t* outMaxAgeSe
     }
     const Clock::time_point currentNow = now();
     const std::size_t targetShard = storage_->shardIndexFor(*idOpt);
-    if (!tryReserveSlot(targetShard, currentNow)) {
+    SlotReservation reservation(*this);
+    if (!reservation.tryAcquire(targetShard, currentNow)) {
         return nullptr;
     }
 
     const auto expiresAt =
         detail::addSessionDuration(currentNow, std::min(config_.ttl, config_.maxLifetime));
-    std::shared_ptr<Session> session;
-    bool inserted = false;
-    try {
-        session = std::make_shared<Session>(std::move(*idOpt), currentNow, expiresAt);
-        inserted = storage_->put(session);
-    } catch (...) {
-        releaseSlot();
-        throw;
-    }
-    if (!inserted) {
-        releaseSlot();
+    auto session = std::make_shared<Session>(
+        std::move(*idOpt),
+        currentNow,
+        expiresAt,
+        std::unordered_map<std::string, std::string>{},
+        config_.maxSessionDataBytes);
+    if (!storage_->put(session)) {
         return nullptr;
     }
+    reservation.commit();
 
     if (outMaxAgeSeconds != nullptr) {
         *outMaxAgeSeconds = initialMaxAgeSeconds();
@@ -241,21 +363,10 @@ std::shared_ptr<Session> SessionManager::regenerateId(const std::shared_ptr<Sess
         return nullptr;
     }
     const std::size_t targetShard = storage_->shardIndexFor(*newIdOpt);
-    if (!tryReserveSlot(targetShard, currentNow)) {
+    SlotReservation reservation(*this);
+    if (!reservation.tryAcquire(targetShard, currentNow)) {
         return nullptr;
     }
-
-    // The new reservation belongs to this operation until storage accepts the replacement.
-    struct SlotGuard {
-        SessionManager* self;
-        bool active = true;
-        void dismiss() noexcept { active = false; }
-        ~SlotGuard() {
-            if (active) {
-                self->releaseSlot();
-            }
-        }
-    } newSlotGuard{this};
 
     if (storage_->get(oldId) != oldSession || oldSession->isDestroyed()) {
         return nullptr;
@@ -288,11 +399,15 @@ std::shared_ptr<Session> SessionManager::regenerateId(const std::shared_ptr<Sess
     const auto newExpiresAt =
         detail::addSessionDuration(rotatedAt, std::min(config_.ttl, config_.maxLifetime));
     auto newSession = std::make_shared<Session>(
-        std::move(*newIdOpt), rotatedAt, newExpiresAt, std::move(*copiedData));
+        std::move(*newIdOpt),
+        rotatedAt,
+        newExpiresAt,
+        std::move(*copiedData),
+        config_.maxSessionDataBytes);
     if (!storage_->put(newSession)) {
         return nullptr;
     }
-    newSlotGuard.dismiss();
+    reservation.commit();
 
     if (outNewMaxAgeSeconds != nullptr) {
         *outNewMaxAgeSeconds = initialMaxAgeSeconds();
@@ -305,9 +420,13 @@ bool SessionManager::destroySession(const std::shared_ptr<Session>& session) {
         return false;
     }
     const bool markedNow = session->markDestroyed();
-    const bool erased = storage_->erase(session->id());
-    if (erased) {
-        releaseSlot();
+    bool erased = false;
+    {
+        InFlightGuard guard(*this);
+        erased = storage_->erase(session->id());
+        if (erased) {
+            releaseSlot();
+        }
     }
     return markedNow || erased;
 }
@@ -315,7 +434,9 @@ bool SessionManager::destroySession(const std::shared_ptr<Session>& session) {
 std::size_t SessionManager::sweepShard(std::size_t shardIdx,
                                        Clock::time_point currentNow,
                                        std::size_t maxEvict) {
-    const std::size_t evicted = storage_->sweepShard(shardIdx, currentNow, maxEvict);
+    InFlightGuard guard(*this);
+    const std::size_t evicted =
+        storage_->sweepShard(shardIdx, currentNow, maxEvict, config_.maxLifetime);
     releaseSlots(evicted);
     return evicted;
 }
@@ -337,7 +458,9 @@ std::size_t SessionManager::sweepNextShards(Clock::time_point currentNow, std::s
 }
 
 std::size_t SessionManager::activeSessions() const noexcept {
-    return activeSessions_.load(std::memory_order_acquire);
+    reconcileQuotaFromStorage();
+    return std::max(activeSessions_.load(std::memory_order_acquire),
+                    storage_->activeSessions());
 }
 
 } // namespace httpserver

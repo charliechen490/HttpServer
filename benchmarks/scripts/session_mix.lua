@@ -73,7 +73,7 @@ local json_headers = {
     ["Content-Type"] = "application/json",
     ["Connection"] = "keep-alive",
 }
-local login_body = '{"username":"bench","role":"user"}'
+local login_body = '{"username":"bench"}'
 
 local function make_cookie_headers(sid, with_json)
     if with_json then
