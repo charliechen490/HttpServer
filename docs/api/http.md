@@ -240,7 +240,7 @@ ASCII 小写归一化、保留插入顺序、支持同名多值字段的扁平 H
 
 - **`isValidHeaderName()` / `isValidHeaderValue()`**：按 RFC 9110 `tchar` 校验字段名，并拒绝含 `\r`、`\n`、`\0` 等非法控制字符的值。
 - **`set()` / `add()`**：先校验合法性并转小写；`set()` 替换所有同名旧值，`add()` 追加新值（适用于 `Set-Cookie` 等多值头）；非法输入返回 `false` 且不修改容器。
-- **`get()` / `getAll()` / `has()` / `remove()`**：均大小写不敏感匹配。
+- **`get()` / `getAll()` / `has()` / `remove()`**：均大小写不敏感匹配。内部为常见高频头（如 `Host`、`Origin`、`Cookie`、`Connection`、`Content-Length`、`Transfer-Encoding`、`Expect`、`User-Agent`、`If-None-Match` 与 CORS 预检头）维护存在位掩码，未携带时以 O(1) 短路避免全表线性扫描。
 
 相关概念：[HTTP/1.1 增量解析与报文模型](../learn/02-http-and-routing.md#http-message-and-parser)。
 
@@ -357,7 +357,7 @@ public:
 
 完全自持有的 HTTP 请求对象，与 Connection 输入缓冲无生命周期耦合，可安全移动至 Worker Pool。
 
-- `rawTarget()` / `rawPath()` / `rawQuery()` 保留解析出的未解码原始切片。
+- `rawTarget()` / `rawPath()` / `rawQuery()` 保留解析出的未解码原始切片。常规解析路径上三者共享单一原始目标存储并通过偏移量切片零额外堆分配；调用 `setRawPath()` / `setRawQuery()` / `setRawTarget()` 单独修改时自动隔离覆盖，保持原有语义兼容。
 - `queryParams()` / `queryParam()` / `queryParamsAll()` / `hasQueryParam()` 惰性解析并缓存 Query 参数（非并发读同步，同一请求对象应单线程访问）。
 
 相关概念：[HTTP/1.1 增量解析与报文模型](../learn/02-http-and-routing.md#http-message-and-parser)。

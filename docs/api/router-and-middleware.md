@@ -132,7 +132,7 @@ public:
 
 - **注册期校验**：冲突路径、同名位置不同参数名、非末段通配符或冻结后注册均返回 `false` 并写入 `errorOut`。
 - **`freeze(workerThreads, errorOut)`**：若存在 `ExecMode::kWorkerPool` 路由但 `workerThreads == 0` 则 fail-fast 返回 `false`。
-- **`match(method, rawPath)`**：冻结后严格只读、零锁、零原子操作，可由多个 Sub Loop 并发调用。
+- **`match(method, rawPath)`**：冻结后严格只读、零锁、零原子操作，可由多个 Sub Loop 并发调用；遍历与回溯阶段使用栈上固定容量小缓冲暂存路径参数捕获（超出栈容量时自动回退堆存储）。
 
 相关概念：[RequestContext 与 Segment Trie 路由](../learn/02-http-and-routing.md#request-context-and-router)。
 
