@@ -7,6 +7,19 @@
 #include <string_view>
 
 namespace httpserver {
+namespace {
+
+bool isSessionExpired(const Session& session,
+                      Session::Clock::time_point now,
+                      std::optional<std::chrono::milliseconds> maxLifetime) noexcept {
+    if (now >= session.expiresAt()) {
+        return true;
+    }
+    return maxLifetime.has_value() &&
+           now >= detail::addSessionDuration(session.createdAt(), *maxLifetime);
+}
+
+} // namespace
 
 std::size_t MemorySessionStorage::shardIndexFor(const std::string& id) const noexcept {
     return std::hash<std::string_view>{}(id) & (kShardCount - 1);
@@ -68,11 +81,7 @@ bool MemorySessionStorage::removeIfSameAndExpired(
         std::unique_lock<std::shared_mutex> lock(shard.mutex);
         const auto it = shard.sessions.find(id);
         if (it != shard.sessions.end() && it->second == expected) {
-            const bool idleExpired = now >= it->second->expiresAt();
-            const bool absExpired =
-                maxLifetime.has_value() &&
-                now >= detail::addSessionDuration(it->second->createdAt(), *maxLifetime);
-            if (idleExpired || absExpired) {
+            if (isSessionExpired(*it->second, now, maxLifetime)) {
                 shard.sessions.erase(it);
                 evicted = true;
             }
@@ -84,9 +93,11 @@ bool MemorySessionStorage::removeIfSameAndExpired(
     return evicted;
 }
 
-std::size_t MemorySessionStorage::sweepShard(std::size_t shardIdx,
-                                             Session::Clock::time_point now,
-                                             std::size_t maxEvict) {
+std::size_t MemorySessionStorage::sweepShard(
+    std::size_t shardIdx,
+    Session::Clock::time_point now,
+    std::size_t maxEvict,
+    std::optional<std::chrono::milliseconds> maxLifetime) {
     if (shardIdx >= kShardCount || maxEvict == 0) {
         return 0;
     }
@@ -95,7 +106,7 @@ std::size_t MemorySessionStorage::sweepShard(std::size_t shardIdx,
     {
         std::unique_lock<std::shared_mutex> lock(shard.mutex);
         for (auto it = shard.sessions.begin(); it != shard.sessions.end() && evicted < maxEvict;) {
-            if (now >= it->second->expiresAt()) {
+            if (isSessionExpired(*it->second, now, maxLifetime)) {
                 it = shard.sessions.erase(it);
                 ++evicted;
             } else {

@@ -180,10 +180,12 @@ public:
         return inner_->removeIfSameAndExpired(id, expected, now, maxLifetime);
     }
 
-    std::size_t sweepShard(std::size_t shardIdx,
-                           httpserver::Session::Clock::time_point now,
-                           std::size_t maxEvict) override {
-        return inner_->sweepShard(shardIdx, now, maxEvict);
+    std::size_t sweepShard(
+        std::size_t shardIdx,
+        httpserver::Session::Clock::time_point now,
+        std::size_t maxEvict,
+        std::optional<std::chrono::milliseconds> maxLifetime = std::nullopt) override {
+        return inner_->sweepShard(shardIdx, now, maxEvict, maxLifetime);
     }
 
     std::size_t shardIndexFor(const std::string& id) const noexcept override {
@@ -244,8 +246,82 @@ TEST(SessionManagerTest, SessionRejectsWritesAfterDestroy) {
     EXPECT_FALSE(s->remove("user"));
     EXPECT_FALSE(s->clear());
     EXPECT_FALSE(s->get("user").has_value());
+    EXPECT_TRUE(s->snapshotData().empty());
+    EXPECT_EQ(s->dataBytes(), 0U);
     EXPECT_EQ(manager.activeSessions(), 0U);
     EXPECT_EQ(manager.getSession(s->id()), nullptr);
+}
+
+TEST(SessionManagerTest, ValidatesMaxSessionDataBytesConfig) {
+    httpserver::SessionConfig cfg;
+    std::string err;
+    EXPECT_GT(cfg.maxSessionDataBytes, 0U);
+    EXPECT_EQ(cfg.maxSessionDataBytes, httpserver::Session::kDefaultMaxDataBytes);
+    EXPECT_TRUE(httpserver::SessionManager::validateConfig(cfg, &err)) << err;
+
+    cfg.maxSessionDataBytes = 0;
+    EXPECT_FALSE(httpserver::SessionManager::validateConfig(cfg, &err));
+    EXPECT_FALSE(err.empty());
+}
+
+TEST(SessionManagerTest, SessionEnforcesPerSessionDataByteQuota) {
+    auto clock = std::make_shared<FakeClock>();
+    httpserver::SessionConfig cfg;
+    cfg.maxSessionDataBytes = 16;
+    cfg.clock = [clock]() { return clock->operator()(); };
+    httpserver::SessionManager manager(cfg);
+    ASSERT_TRUE(manager.validateConfig());
+
+    auto s = manager.createSession();
+    ASSERT_NE(s, nullptr);
+    EXPECT_EQ(s->maxDataBytes(), 16U);
+    EXPECT_EQ(s->dataBytes(), 0U);
+
+    // 2 + 6 = 8 bytes
+    EXPECT_TRUE(s->set("k1", "123456"));
+    EXPECT_EQ(s->dataBytes(), 8U);
+
+    // Inserting 2 + 7 = 9 bytes would reach 17 > 16: rejected without corrupting k1.
+    EXPECT_FALSE(s->set("k2", "1234567"));
+    EXPECT_FALSE(s->get("k2").has_value());
+    EXPECT_EQ(s->get("k1"), "123456");
+    EXPECT_EQ(s->dataBytes(), 8U);
+
+    // Exact boundary: 8 + 8 = 16 bytes succeeds.
+    EXPECT_TRUE(s->set("k2", "123456"));
+    EXPECT_EQ(s->dataBytes(), 16U);
+
+    // Updating existing key beyond cap is rejected and keeps previous value intact.
+    EXPECT_FALSE(s->set("k1", "1234567"));
+    EXPECT_EQ(s->get("k1"), "123456");
+    EXPECT_EQ(s->dataBytes(), 16U);
+
+    // Shrinking existing key frees bytes.
+    EXPECT_TRUE(s->set("k1", "12"));
+    EXPECT_EQ(s->get("k1"), "12");
+    EXPECT_EQ(s->dataBytes(), 12U);
+
+    // Removing a key frees both key and value bytes.
+    EXPECT_TRUE(s->remove("k2"));
+    EXPECT_EQ(s->dataBytes(), 4U);
+    EXPECT_TRUE(s->set("k3", "0123456789"));
+    EXPECT_EQ(s->dataBytes(), 16U);
+
+    // Rotation preserves the configured quota and resets the old session's byte count.
+    auto rotated = manager.regenerateId(s);
+    ASSERT_NE(rotated, nullptr);
+    EXPECT_EQ(s->dataBytes(), 0U);
+    EXPECT_EQ(rotated->maxDataBytes(), 16U);
+    EXPECT_EQ(rotated->dataBytes(), 16U);
+    EXPECT_FALSE(rotated->set("x", "y"));
+    EXPECT_EQ(rotated->get("k1"), "12");
+    EXPECT_EQ(rotated->get("k3"), "0123456789");
+
+    // clear() releases all accounted bytes.
+    EXPECT_TRUE(rotated->clear());
+    EXPECT_EQ(rotated->dataBytes(), 0U);
+    EXPECT_TRUE(rotated->set("fresh", "0123456789a"));
+    EXPECT_EQ(rotated->dataBytes(), 16U);
 }
 
 TEST(SessionManagerTest, MemoryStoragePutIsInsertOnlyAndRemoveIfSameGuardsAba) {
@@ -376,6 +452,8 @@ TEST(SessionManagerTest, RegenerateIdResetsTimestampsCopiesDataAndDestroysOld) {
 
     EXPECT_TRUE(oldSess->isDestroyed());
     EXPECT_FALSE(oldSess->set("role", "guest"));
+    EXPECT_FALSE(oldSess->get("role").has_value());
+    EXPECT_TRUE(oldSess->snapshotData().empty());
     EXPECT_EQ(manager.getSession(oldId), nullptr);
     EXPECT_EQ(manager.getSession(newSess->id()), newSess);
     EXPECT_EQ(manager.activeSessions(), 1U);
@@ -698,6 +776,122 @@ TEST(SessionManagerTest, CreateRetriesOnceAfterSweepingExpiredTargetShard) {
     EXPECT_EQ(inner->shardIndexFor(replacement->id()), shard);
     EXPECT_EQ(manager.activeSessions(), 1U);
     EXPECT_EQ(inner->activeSessions(), 1U);
+}
+
+TEST(SessionManagerTest, SweepShardEvictsMaxLifetimeExpiredSessionBeforeIdleExpiry) {
+    auto clock = std::make_shared<FakeClock>();
+    auto storage = std::make_shared<httpserver::MemorySessionStorage>();
+    httpserver::SessionConfig cfg;
+    cfg.ttl = std::chrono::seconds{10};
+    cfg.maxLifetime = std::chrono::seconds{15};
+    cfg.maxSessions = 1;
+    cfg.maxEvictPerShard = 8;
+    cfg.clock = [clock]() { return clock->operator()(); };
+
+    // Pre-populated session with an idle expiresAt far beyond maxLifetime.
+    auto longIdle = std::make_shared<httpserver::Session>(
+        kValidIdA, clock->current, clock->current + std::chrono::seconds{60});
+    ASSERT_TRUE(storage->put(longIdle));
+    const std::size_t shard = storage->shardIndexFor(kValidIdA);
+
+    httpserver::SessionManager manager(cfg, storage);
+    EXPECT_EQ(manager.activeSessions(), 1U);
+
+    // Just before maxLifetime: must NOT be swept.
+    clock->advance(std::chrono::seconds{14});
+    EXPECT_EQ(manager.sweepShard(shard, clock->current, 8), 0U);
+    EXPECT_EQ(manager.activeSessions(), 1U);
+    EXPECT_EQ(storage->activeSessions(), 1U);
+
+    // At maxLifetime boundary (still < idle expiresAt): sweepShard must evict it.
+    clock->advance(std::chrono::seconds{1});
+    ASSERT_LT(clock->current, longIdle->expiresAt());
+    EXPECT_EQ(manager.sweepShard(shard, clock->current, 8), 1U);
+    EXPECT_EQ(manager.activeSessions(), 0U);
+    EXPECT_EQ(storage->activeSessions(), 0U);
+    EXPECT_EQ(storage->get(kValidIdA), nullptr);
+}
+
+TEST(SessionManagerTest, CreateOnDemandSweepEvictsMaxLifetimeExpiredSession) {
+    auto clock = std::make_shared<FakeClock>();
+    auto storage = std::make_shared<httpserver::MemorySessionStorage>();
+    httpserver::SessionConfig cfg;
+    cfg.ttl = std::chrono::seconds{10};
+    cfg.maxLifetime = std::chrono::seconds{15};
+    cfg.maxSessions = 1;
+    cfg.maxEvictPerShard = 8;
+    cfg.clock = [clock]() { return clock->operator()(); };
+
+    auto longIdle = std::make_shared<httpserver::Session>(
+        kValidIdA, clock->current, clock->current + std::chrono::seconds{60});
+    ASSERT_TRUE(storage->put(longIdle));
+    const std::size_t shard = storage->shardIndexFor(kValidIdA);
+
+    httpserver::SessionManager manager(cfg, storage);
+    clock->advance(std::chrono::seconds{15});
+    ASSERT_LT(clock->current, longIdle->expiresAt());
+
+    std::shared_ptr<httpserver::Session> replacement;
+    for (int attempt = 0; attempt < 2048 && !replacement; ++attempt) {
+        replacement = manager.createSession();
+    }
+    ASSERT_NE(replacement, nullptr);
+    EXPECT_EQ(storage->shardIndexFor(replacement->id()), shard);
+    EXPECT_EQ(manager.activeSessions(), 1U);
+    EXPECT_EQ(storage->activeSessions(), 1U);
+    EXPECT_EQ(storage->get(kValidIdA), nullptr);
+}
+
+TEST(SessionManagerTest, CounterConsistencyGuardsAgainstExternalStorageMutations) {
+    auto clock = std::make_shared<FakeClock>();
+    auto storage = std::make_shared<httpserver::MemorySessionStorage>();
+    httpserver::SessionConfig cfg;
+    cfg.ttl = std::chrono::seconds{10};
+    cfg.maxLifetime = std::chrono::seconds{30};
+    cfg.maxSessions = 2;
+    cfg.clock = [clock]() { return clock->operator()(); };
+
+    httpserver::SessionManager manager(cfg, storage);
+    EXPECT_EQ(manager.activeSessions(), 0U);
+
+    // 1. External put() after construction must not cause underflow on destroy or bypass maxSessions.
+    auto ext1 = std::make_shared<httpserver::Session>(
+        kValidIdA, clock->current, clock->current + cfg.ttl);
+    auto ext2 = std::make_shared<httpserver::Session>(
+        kValidIdB, clock->current, clock->current + cfg.ttl);
+    ASSERT_TRUE(storage->put(ext1));
+    EXPECT_EQ(manager.activeSessions(), 1U);
+    ASSERT_TRUE(storage->put(ext2));
+    EXPECT_EQ(manager.activeSessions(), 2U);
+    EXPECT_EQ(manager.createSession(), nullptr);
+
+    // Destroying externally inserted entries must never underflow activeSessions().
+    EXPECT_TRUE(manager.destroySession(ext1));
+    EXPECT_EQ(manager.activeSessions(), 1U);
+    EXPECT_EQ(storage->activeSessions(), 1U);
+
+    // Sweeping remaining externally inserted entry after expiry must reach 0 cleanly without underflow.
+    clock->advance(cfg.ttl);
+    EXPECT_EQ(manager.sweepShard(storage->shardIndexFor(kValidIdB), clock->current, 8), 1U);
+    EXPECT_EQ(manager.activeSessions(), 0U);
+    EXPECT_EQ(storage->activeSessions(), 0U);
+
+    // 2. External erase() after managed create must not permanently drift or wedge maxSessions.
+    auto managed1 = manager.createSession();
+    auto managed2 = manager.createSession();
+    ASSERT_NE(managed1, nullptr);
+    ASSERT_NE(managed2, nullptr);
+    EXPECT_EQ(manager.activeSessions(), 2U);
+    EXPECT_EQ(manager.createSession(), nullptr);
+
+    ASSERT_TRUE(storage->erase(managed1->id()));
+    EXPECT_EQ(storage->activeSessions(), 1U);
+    EXPECT_EQ(manager.activeSessions(), 1U);
+
+    auto replacement = manager.createSession();
+    ASSERT_NE(replacement, nullptr);
+    EXPECT_EQ(manager.activeSessions(), 2U);
+    EXPECT_EQ(storage->activeSessions(), 2U);
 }
 
 TEST(SessionMiddlewareTest, LazyLoadsValidCookieAndEmitsAtMostOneSetCookie) {

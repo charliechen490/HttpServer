@@ -9,14 +9,14 @@ HTTP 本身无状态，跨请求的用户登录态需要服务端 Session 承载
 
 ### 概念：Session、64 分片无嵌套锁存储与 RFC 6265 Cookie
 
-- **Session**（[`Session`](../api/session.md#session)）：跨多个 HTTP 请求持久化的服务端用户状态，与单条网络 [Connection](01-overview-and-reactor.md#connection-and-connid) 概念独立。ID 与创建时间不可变；过期时间戳用无锁原子毫秒数存储（基于 `steady_clock`）；键值表与销毁标记由对象内部独立 `std::mutex` 保护，销毁后拒绝一切写入。
-- **[`SessionStorage`](../api/session.md#sessionstorage) 与 [`MemorySessionStorage`](../api/session.md#memorysessionstorage)**：默认内存实现采用 64 个缓存行对齐（`alignas(64)`）的读写锁分片，消除伪共享。严格遵守无嵌套锁纪律：持有分片锁期间绝不获取单个 [`Session`](../api/session.md#session) 的锁，过期检查只读无锁原子时间戳。插入采用 `try_emplace` 语义，永不覆盖已有项。
+- **Session**（[`Session`](../api/session.md#session)）：跨多个 HTTP 请求持久化的服务端用户状态，与单条网络 [Connection](01-overview-and-reactor.md#connection-and-connid) 概念独立。ID、创建时间与单会话键值字节上限不可变；过期时间戳用无锁原子毫秒数存储（基于 `steady_clock`）；键值表、字节计数与销毁标记由对象内部独立 `std::mutex` 保护，超配写入被拒绝且不破坏已有键值，销毁时立即清空内部数据且 `get()` / `snapshotData()` 均返回空。
+- **[`SessionStorage`](../api/session.md#sessionstorage) 与 [`MemorySessionStorage`](../api/session.md#memorysessionstorage)**：默认内存实现采用 64 个缓存行对齐（`alignas(64)`）的读写锁分片，消除伪共享。严格遵守无嵌套锁纪律：持有分片锁期间绝不获取单个 [`Session`](../api/session.md#session) 的锁，过期检查只读无锁原子时间戳与不可变创建时间。插入采用 `try_emplace` 语义，永不覆盖已有项。
 - **[`SessionManager`](../api/session.md#sessionmanager)**：按 [`SessionConfig`](../api/session.md#sessionconfig) 管理完整生命周期：
   - 使用 OpenSSL 3 `RAND_priv_bytes(32)` 生成 64 字符小写十六进制 Session ID（失败返回 `std::nullopt`，绝不回退弱随机数）。
-  - 通过原子 CAS 预占全局 `maxSessions` 配额（满载时对目标分片执行一次淘汰重试）。
-  - 读时结合空闲 `ttl` 与绝对 `maxLifetime` 执行 ABA 安全的惰性淘汰。
+  - 通过原子 CAS 预占全局 `maxSessions` 配额（满载时对目标分片执行一次淘汰重试），并结合饱和扣减与静默期校准防止外部存储操作导致计数下溢或漂移。
+  - 读时与后台分片巡检统一结合空闲 `ttl`（`expiresAt`）与绝对 `maxLifetime` 判定过期，执行 ABA 安全惰性淘汰或按需/定时回收。
   - 当剩余寿命不足 `ttl / 2` 且有效剩余 `>= 1s` 时，经 CAS 门控滑动续期并补发一次 `Set-Cookie`。
-  - [Main Loop](01-overview-and-reactor.md#main-loop-and-sub-loop) 低频限量调用 `sweepNextShards()` 增量回收过期内存，不引入额外后台线程。
+  - [Main Loop](01-overview-and-reactor.md#main-loop-and-sub-loop) 低频限量调用 `sweepNextShards()` 增量回收空闲或超过 `maxLifetime` 的过期会话，不引入额外后台线程。
   - 登录提权时通过 `regenerateId()` 轮换 ID：先校验旧会话存储归属与空闲/绝对过期（过期则 ABA 安全淘汰）并预占新配额（满额直接失败且保留旧会话），再重新校验并移除旧 ID、归还旧槽位，然后单独锁旧 Session 快照数据并标毁，最后插入新 Session（若写入失败则归还预占槽位），全程无嵌套锁，防御会话固定攻击。
 - **严格 Cookie 与惰性中间件**：[`CookieConfig`](../api/session.md#cookieconfig) 校验要求 `SameSite=None` 必须开启 `secure = true`；[`parseSessionCookie`](../api/session.md#parsesessioncookie) 遍历全部 `Cookie` 头并精确匹配名称、拒绝同名重复与非法十六进制值。全局 [`SessionMiddleware`](../api/session.md#sessionmiddleware) 仅在收到合法有效 Cookie 时惰性加载 Session，绝不为匿名请求创建 Session，并在洋葱回溯阶段依据 [`RequestContext`](../api/http.md#requestcontext) 的单一 [`CookieAction`](../api/http.md#cookieaction) 至多输出一条 `Set-Cookie`。
 
