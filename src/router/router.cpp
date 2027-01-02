@@ -1,5 +1,6 @@
 #include "httpserver/router/router.h"
 
+#include "common/error_utils.h"
 #include "httpserver/http/url_codec.h"
 
 #include <algorithm>
@@ -9,11 +10,7 @@
 namespace httpserver {
 namespace {
 
-void setError(std::string* errorOut, std::string message) {
-    if (errorOut != nullptr) {
-        *errorOut = std::move(message);
-    }
-}
+using detail::setError;
 
 enum class SegmentKind : std::uint8_t {
     kStatic = 0,

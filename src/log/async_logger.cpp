@@ -1,5 +1,6 @@
 #include "httpserver/log/async_logger.h"
 
+#include "common/error_utils.h"
 #include "http/ascii_utils.h"
 
 #include <cerrno>
@@ -9,7 +10,6 @@
 #include <ctime>
 #include <fcntl.h>
 #include <sys/syscall.h>
-#include <type_traits>
 #include <unistd.h>
 
 namespace httpserver {
@@ -19,21 +19,6 @@ inline constexpr std::size_t kMinBufferSize = 256;
 inline constexpr std::size_t kMinLineBytes = 64;
 inline constexpr std::size_t kMaxAllowedLineBytes = 8192;
 inline constexpr std::size_t kMaxRecycleBuffers = 2;
-
-std::string_view formatErrText(int err, char* buf, std::size_t len) noexcept {
-    if (len == 0) {
-        return {};
-    }
-    buf[0] = '\0';
-    const auto res = ::strerror_r(err, buf, len);
-    if constexpr (std::is_same_v<decltype(res), char* const>) {
-        return res != nullptr ? std::string_view(res) : std::string_view("unknown error");
-    } else if constexpr (std::is_same_v<decltype(res), const char* const>) {
-        return res != nullptr ? std::string_view(res) : std::string_view("unknown error");
-    } else {
-        return res == 0 ? std::string_view(buf) : std::string_view("unknown error");
-    }
-}
 
 bool writeAll(int fd, const char* data, std::size_t len, int& errOut) noexcept {
     std::size_t written = 0;
@@ -273,28 +258,20 @@ AsyncLogger::~AsyncLogger() {
 
 bool AsyncLogger::validateConfig(std::string* errorOut) const {
     if (config_.bufferSize < kMinBufferSize) {
-        if (errorOut != nullptr) {
-            *errorOut = "AsyncLogger bufferSize must be >= 256 bytes";
-        }
+        detail::setError(errorOut, "AsyncLogger bufferSize must be >= 256 bytes");
         return false;
     }
     if (config_.maxPendingBuffers == 0) {
-        if (errorOut != nullptr) {
-            *errorOut = "AsyncLogger maxPendingBuffers must be >= 1";
-        }
+        detail::setError(errorOut, "AsyncLogger maxPendingBuffers must be >= 1");
         return false;
     }
     if (config_.flushInterval.count() <= 0) {
-        if (errorOut != nullptr) {
-            *errorOut = "AsyncLogger flushInterval must be > 0";
-        }
+        detail::setError(errorOut, "AsyncLogger flushInterval must be > 0");
         return false;
     }
     if (config_.maxLineBytes < kMinLineBytes || config_.maxLineBytes > kMaxAllowedLineBytes ||
         config_.maxLineBytes >= config_.bufferSize) {
-        if (errorOut != nullptr) {
-            *errorOut = "AsyncLogger maxLineBytes must be in [64, 8192] and < bufferSize";
-        }
+        detail::setError(errorOut, "AsyncLogger maxLineBytes must be in [64, 8192] and < bufferSize");
         return false;
     }
     return true;
@@ -303,10 +280,9 @@ bool AsyncLogger::validateConfig(std::string* errorOut) const {
 bool AsyncLogger::start(std::string* errorOut) {
     std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
     if (started_ || stopped_) {
-        if (errorOut != nullptr) {
-            *errorOut = stopped_ ? "AsyncLogger cannot restart after stop"
-                                 : "AsyncLogger already started";
-        }
+        detail::setError(errorOut,
+                         stopped_ ? "AsyncLogger cannot restart after stop"
+                                  : "AsyncLogger already started");
         return false;
     }
     if (!validateConfig(errorOut)) {
@@ -325,11 +301,8 @@ bool AsyncLogger::start(std::string* errorOut) {
     if (!config_.filePath.empty()) {
         fd = ::open(config_.filePath.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
         if (fd < 0) {
-            if (errorOut != nullptr) {
-                char errBuf[128]{};
-                *errorOut = "failed to open log file: ";
-                *errorOut += formatErrText(errno, errBuf, sizeof(errBuf));
-            }
+            const int err = errno;
+            detail::setError(errorOut, "failed to open log file: " + detail::errnoToString(err));
             return false;
         }
         ownsFd = true;
@@ -365,9 +338,7 @@ bool AsyncLogger::start(std::string* errorOut) {
         if (ownsFd) {
             ::close(fd);
         }
-        if (errorOut != nullptr) {
-            *errorOut = "failed to start AsyncLogger flush thread";
-        }
+        detail::setError(errorOut, "failed to start AsyncLogger flush thread");
         return false;
     }
 }
@@ -492,7 +463,7 @@ void AsyncLogger::emitThrottledErrorAlert(int err, std::uint64_t droppedCount) n
     lastErrorAlertTime_ = now;
 
     char errBuf[128]{};
-    const std::string_view errText = formatErrText(err, errBuf, sizeof(errBuf));
+    const std::string_view errText = detail::formatErrno(err, errBuf, sizeof(errBuf));
     char alert[256]{};
     const int n = std::snprintf(
         alert,

@@ -708,6 +708,7 @@ public:
 - **`create(config, errorOut)`**：校验目录与字节预算上限，失败返回空指针并填充 `errorOut`。
 - `makeHandler()` 和 `makeFixedFileHandler(relativePath)` 生成持有内部共享状态的 `Handler`，在调用方释放 `StaticFileHandler` 句柄后仍可提供 `GET`/`HEAD` 文件服务。
 - `makeHandler()` 和 `handleRequest(ctx)` 对通配路由参数执行一次百分号解码。`makeFixedFileHandler(relativePath)` 和 `handleFixedFile(ctx, relativePath)` 接受字面相对路径，文件名中的 `%` 和空格按原样匹配。
-- 两类路径共用路径段校验，并通过逐段 `openat(O_NOFOLLOW)` 防止符号链接 TOCTOU。末段用 `O_NONBLOCK` 防 FIFO 阻塞，并用 `fstat(S_ISREG)` 校验文件类型。目录与不存在路径统一返回 `404`。服务通过 `read()` 从已打开的描述符读取文件内容。
+- 两类路径共用路径段校验，并通过逐段 `openat(O_NOFOLLOW)` 防止符号链接 TOCTOU。末段用 `O_NONBLOCK` 防 FIFO 阻塞，并用 `fstat(S_ISREG)` 校验文件类型。目录、不存在路径以及权限受限（`EACCES` / `EPERM`）统一返回 `404 Not Found`，不产生 `500` 或 `status5xx` 污染。
+- 正常 `GET`/`HEAD` 响应会基于文件修改时间与字节大小输出弱 `ETag`（`W/"<mtime>-<size>"`）。当请求携带匹配的 `If-None-Match`（支持单值弱/强标签比较、逗号分隔列表、多头及 `*`）时，`GET` 与 `HEAD` 均直接返回 `304 Not Modified`（携带 `ETag`，不读取文件正文且无响应体）；未匹配时按常规流程通过 `read()` 返回 `200 OK` 与完整正文。
 
 相关概念：[挂载于 Worker Pool 的安全静态文件服务](../learn/04-concurrency-and-shutdown.md#static-file-security)。

@@ -1,3 +1,4 @@
+#include "http/static_file_internal.h"
 #include "httpserver/http/static_file_handler.h"
 #include "httpserver/net/server.h"
 #include "http_test_helpers.h"
@@ -9,6 +10,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <string>
 #include <sys/stat.h>
@@ -184,6 +186,138 @@ TEST(StaticFileIntegrationTest, ServesStaticFilesOnWorkerPoolConcurrentlyAndSafe
     EXPECT_TRUE(allOk.load(std::memory_order_acquire));
 
     ASSERT_TRUE(waitUntilActiveConnectionsZero(server, std::chrono::seconds(2)));
+    server.stop();
+    server.wait();
+    EXPECT_EQ(server.metricsSnapshot().outstandingWorkerTasks, 0U);
+}
+
+int integrationEpermOpenAtHook(int dirFd, const char* name, int flags) noexcept {
+    if (name != nullptr &&
+        (std::strcmp(name, "acl_dir") == 0 || std::strcmp(name, "acl_file.txt") == 0)) {
+        errno = EPERM;
+        return -1;
+    }
+    return ::openat(dirFd, name, flags);
+}
+
+std::string extractHeaderValue(const std::string& headerBlock, std::string_view lowerName) {
+    const std::string needle = std::string(lowerName) + ": ";
+    const std::size_t pos = headerBlock.find(needle);
+    if (pos == std::string::npos) {
+        return {};
+    }
+    const std::size_t valStart = pos + needle.size();
+    const std::size_t valEnd = headerBlock.find("\r\n", valStart);
+    if (valEnd == std::string::npos) {
+        return {};
+    }
+    return headerBlock.substr(valStart, valEnd - valStart);
+}
+
+TEST(StaticFileIntegrationTest, SupportsWeakEtag304ConditionalCachingAndEpermUniform404) {
+    TempDir root;
+    ASSERT_TRUE(root.valid());
+    ASSERT_TRUE(root.writeFile("assets/doc.txt", "version-1-body"));
+    ASSERT_TRUE(root.writeFile("acl_dir/secret.txt", "restricted-dir"));
+    ASSERT_TRUE(root.writeFile("acl_file.txt", "restricted-file"));
+
+    const fs::path docPath = root.path() / "assets/doc.txt";
+    struct timespec ts[2] = {};
+    ts[0].tv_sec = 1700010000;
+    ts[1].tv_sec = 1700010000;
+    ts[1].tv_nsec = 250000000;
+    ASSERT_EQ(::utimensat(AT_FDCWD, docPath.c_str(), ts, 0), 0) << std::strerror(errno);
+
+    StaticFileConfig staticCfg;
+    staticCfg.rootDir = root.path().string();
+    std::string staticErr;
+    auto staticHandler = StaticFileHandler::create(staticCfg, &staticErr);
+    ASSERT_NE(staticHandler, nullptr) << staticErr;
+
+    ServerConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 0;
+    cfg.ioThreads = 1;
+    cfg.workerThreads = 2;
+    cfg.maxOutstandingTasks = 32;
+    cfg.drainTimeout = std::chrono::milliseconds(500);
+    cfg.shutdownTimeout = std::chrono::milliseconds(500);
+
+    Server server(cfg);
+    ASSERT_TRUE(server.Get("/static/*filepath", staticHandler->makeHandler(),
+                           ExecMode::kWorkerPool));
+    staticHandler.reset();
+
+    httpserver::detail::ScopedStaticFileSyscallHooks epermHook(&integrationEpermOpenAtHook);
+
+    ASSERT_TRUE(server.start());
+    const std::uint16_t port = server.boundPort();
+
+    {
+        ScopedFd fd(connectLoopback(port));
+        ASSERT_GE(fd.fd, 0);
+        std::string carry;
+        RawHttpResponse resp;
+
+        // 1. Initial GET returns 200 OK with weak ETag.
+        ASSERT_TRUE(sendAll(fd.fd, "GET /static/assets/doc.txt HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+        ASSERT_TRUE(readHttpResponse(fd.fd, carry, true, resp));
+        EXPECT_NE(resp.headerBlock.find("200 OK"), std::string::npos);
+        EXPECT_EQ(resp.body, "version-1-body");
+        const std::string etag = extractHeaderValue(resp.headerBlock, "etag");
+        EXPECT_EQ(etag, "W/\"1700010000.250000000-14\"");
+
+        // 2. Conditional GET with matching comma-separated If-None-Match returns 304 without body.
+        ASSERT_TRUE(sendAll(
+            fd.fd,
+            "GET /static/assets/doc.txt HTTP/1.1\r\nHost: localhost\r\n"
+            "If-None-Match: \"stale\", " +
+                etag + "\r\n\r\n"));
+        ASSERT_TRUE(readHttpResponse(fd.fd, carry, false, resp));
+        EXPECT_NE(resp.headerBlock.find("304 Not Modified"), std::string::npos);
+        EXPECT_EQ(extractHeaderValue(resp.headerBlock, "etag"), etag);
+        EXPECT_EQ(resp.headerBlock.find("content-length:"), std::string::npos);
+        EXPECT_TRUE(carry.empty());
+
+        // 3. Conditional HEAD with wildcard '*' returns 304 without body on same keep-alive socket.
+        ASSERT_TRUE(sendAll(
+            fd.fd,
+            "HEAD /static/assets/doc.txt HTTP/1.1\r\nHost: localhost\r\n"
+            "If-None-Match: *\r\n\r\n"));
+        ASSERT_TRUE(readHttpResponse(fd.fd, carry, false, resp));
+        EXPECT_NE(resp.headerBlock.find("304 Not Modified"), std::string::npos);
+        EXPECT_EQ(extractHeaderValue(resp.headerBlock, "etag"), etag);
+        EXPECT_EQ(resp.headerBlock.find("content-length:"), std::string::npos);
+        EXPECT_TRUE(carry.empty());
+
+        // 4. Conditional GET with mismatched ETag returns 200 OK with full body (proves clean framing).
+        ASSERT_TRUE(sendAll(
+            fd.fd,
+            "GET /static/assets/doc.txt HTTP/1.1\r\nHost: localhost\r\n"
+            "If-None-Match: W/\"other-tag\"\r\n\r\n"));
+        ASSERT_TRUE(readHttpResponse(fd.fd, carry, true, resp));
+        EXPECT_NE(resp.headerBlock.find("200 OK"), std::string::npos);
+        EXPECT_EQ(extractHeaderValue(resp.headerBlock, "etag"), etag);
+        EXPECT_EQ(resp.body, "version-1-body");
+
+        // 5. EPERM on directory traversal and leaf file both map to uniform 404 without 5xx metrics.
+        for (const std::string_view p : {"/static/acl_dir/secret.txt", "/static/acl_file.txt"}) {
+            const std::string req =
+                "GET " + std::string(p) + " HTTP/1.1\r\nHost: localhost\r\n\r\n";
+            ASSERT_TRUE(sendAll(fd.fd, req));
+            ASSERT_TRUE(readHttpResponse(fd.fd, carry, true, resp));
+            EXPECT_NE(resp.headerBlock.find("404 Not Found"), std::string::npos) << p;
+            EXPECT_EQ(resp.body, "404 Not Found\n") << p;
+        }
+    }
+
+    ASSERT_TRUE(waitUntilActiveConnectionsZero(server, std::chrono::seconds(2)));
+    const auto snap = server.metricsSnapshot();
+    EXPECT_EQ(snap.status2xx, 2U);
+    EXPECT_EQ(snap.status3xx, 2U);
+    EXPECT_EQ(snap.status4xx, 2U);
+    EXPECT_EQ(snap.status5xx, 0U);
+
     server.stop();
     server.wait();
     EXPECT_EQ(server.metricsSnapshot().outstandingWorkerTasks, 0U);
