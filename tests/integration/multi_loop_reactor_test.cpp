@@ -229,6 +229,57 @@ TEST(MultiLoopReactorTest, FailsFastOnNofileAndThresholdInvariants) {
     }
 }
 
+TEST(MultiLoopReactorTest, FailsFastOnNonPositiveListenBacklogAndNegativeTimeouts) {
+    for (int invalidBacklog : {0, -1, -128}) {
+        httpserver::ServerConfig cfg = makeMultiLoopConfig(1);
+        cfg.listenBacklog = invalidBacklog;
+        httpserver::Server server(cfg);
+        std::string err;
+        EXPECT_FALSE(server.start(&err)) << "listenBacklog=" << invalidBacklog;
+        EXPECT_NE(err.find("listenBacklog"), std::string::npos) << err;
+    }
+
+    struct NegativeTimeoutCase {
+        const char* name;
+        std::chrono::milliseconds httpserver::ServerConfig::* field;
+    };
+    const NegativeTimeoutCase cases[] = {
+        {"drainTimeout", &httpserver::ServerConfig::drainTimeout},
+        {"handshakeTimeout", &httpserver::ServerConfig::handshakeTimeout},
+        {"headerTimeout", &httpserver::ServerConfig::headerTimeout},
+        {"bodyTimeout", &httpserver::ServerConfig::bodyTimeout},
+        {"idleTimeout", &httpserver::ServerConfig::idleTimeout},
+        {"shutdownTimeout", &httpserver::ServerConfig::shutdownTimeout},
+        {"writeStallTimeout", &httpserver::ServerConfig::writeStallTimeout},
+    };
+    for (const auto& tc : cases) {
+        httpserver::ServerConfig cfg = makeMultiLoopConfig(1);
+        cfg.*(tc.field) = std::chrono::milliseconds(-1);
+        httpserver::Server server(cfg);
+        std::string err;
+        EXPECT_FALSE(server.start(&err)) << "field=" << tc.name;
+        EXPECT_NE(err.find(tc.name), std::string::npos) << err;
+    }
+
+    // Zero timeouts and listenBacklog == 1 remain valid boundary values.
+    {
+        httpserver::ServerConfig cfg = makeMultiLoopConfig(1);
+        cfg.listenBacklog = 1;
+        cfg.drainTimeout = std::chrono::milliseconds(0);
+        cfg.handshakeTimeout = std::chrono::milliseconds(0);
+        cfg.headerTimeout = std::chrono::milliseconds(0);
+        cfg.bodyTimeout = std::chrono::milliseconds(0);
+        cfg.idleTimeout = std::chrono::milliseconds(0);
+        cfg.shutdownTimeout = std::chrono::milliseconds(0);
+        cfg.writeStallTimeout = std::chrono::milliseconds(0);
+        httpserver::Server server(cfg);
+        std::string err;
+        ASSERT_TRUE(server.start(&err)) << err;
+        server.stop();
+        server.wait();
+    }
+}
+
 TEST(MultiLoopReactorTest, RecoversFromRealEmfileExhaustionViaAcceptBackoff) {
     NofileRestoreGuard restore;
     ASSERT_TRUE(restore.active);
