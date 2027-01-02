@@ -124,6 +124,9 @@ private:
     ConnId nextConnId_ = kFirstConnId;
     std::size_t nextSubLoopIndex_ = 0;
 
+    // Declared before connections_ so it outlives all Connection instances.
+    Buffer responseScratchBuffer_;
+
     std::unordered_map<ConnId, ConnectionSlot> connections_;
     TimerMap timers_;
     std::vector<ConnId> deferredContinuations_;

@@ -34,6 +34,10 @@ public:
         closeHandler_ = std::move(handler);
     }
 
+    void setSharedResponseScratchBuffer(Buffer* shared) noexcept {
+        sharedResponseScratchBuffer_ = shared;
+    }
+
     // --- Inbound / outbound wire controls ---
 
     void pushInbound(std::string_view data) {
@@ -316,6 +320,11 @@ public:
         }
     }
 
+    Buffer& responseScratchBuffer() noexcept override {
+        return sharedResponseScratchBuffer_ != nullptr ? *sharedResponseScratchBuffer_
+                                                       : ownedResponseScratchBuffer_;
+    }
+
 private:
     std::string inboundWire_;
     std::string outboundWire_;
@@ -351,6 +360,8 @@ private:
     std::vector<detail::WorkerTask> submittedTasks_;
 
     std::function<void()> closeHandler_;
+    Buffer ownedResponseScratchBuffer_;
+    Buffer* sharedResponseScratchBuffer_ = nullptr;
 };
 
 } // namespace httpserver::test_util

@@ -2147,4 +2147,95 @@ TEST(ConnectionUnitTest, Tls12DrainingOutputDisablesReadInterestOnNormalProgress
     EXPECT_TRUE(client.receivedCloseNotify());
 }
 
+TEST(ConnectionUnitTest, SharedLoopScratchBufferStaysIsolatedAcrossConnectionsAndShrinksAfterLargeResponse) {
+    ServerConfig cfg;
+    cfg.perRoundWriteBudget = 256 * 1024;
+    const std::string largeBody(80 * 1024, 'L');
+
+    PlainConnectionHarness h1(cfg);
+    ASSERT_TRUE(h1.router.Get("/large", [&largeBody](RequestContext& ctx) {
+        ctx.response.setStatus(HttpStatus::kOk);
+        ctx.response.setBody(largeBody);
+    }));
+    ASSERT_TRUE(h1.router.Post("/echo", [](RequestContext& ctx) {
+        ctx.response.setStatus(HttpStatus::kOk);
+        ctx.response.setBody(std::string(ctx.request.body()));
+    }));
+    h1.init();
+
+    PlainConnectionHarness h2(cfg);
+    ASSERT_TRUE(h2.router.Get("/small", [](RequestContext& ctx) {
+        ctx.response.setStatus(HttpStatus::kOk);
+        ctx.response.setBody("ok");
+    }));
+    h2.init();
+
+    // Both connections share one per-loop scratch buffer, matching EventLoop ownership.
+    httpserver::Buffer sharedScratch;
+    h1.host->setSharedResponseScratchBuffer(&sharedScratch);
+    h2.host->setSharedResponseScratchBuffer(&sharedScratch);
+    h1.conn->start();
+    h2.conn->start();
+
+    // 1. Connection 1 sends an 80 KiB response (> Buffer::kShrinkThreshold); scratch must
+    // be emptied and shrunk back to kInitialSize immediately on return.
+    h1.host->pushInbound("GET /large HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    h1.conn->handleEvent(kEventRead);
+    EXPECT_EQ(h1.host->takeOutbound(),
+              "HTTP/1.1 200 OK\r\n"
+              "connection: keep-alive\r\n"
+              "content-length: 81920\r\n"
+              "\r\n" +
+                  largeBody);
+    EXPECT_TRUE(sharedScratch.empty());
+    EXPECT_LE(sharedScratch.capacity(), httpserver::Buffer::kShrinkThreshold);
+
+    // 2. Connection 2 immediately reuses the same scratch buffer with zero bleed.
+    h2.host->pushInbound("GET /small HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    h2.conn->handleEvent(kEventRead);
+    EXPECT_EQ(h2.host->takeOutbound(),
+              "HTTP/1.1 200 OK\r\n"
+              "connection: keep-alive\r\n"
+              "content-length: 2\r\n"
+              "\r\n"
+              "ok");
+    EXPECT_TRUE(sharedScratch.empty());
+
+    // 3. Connection 1 handles Expect: 100-continue and then malformed 400 error.
+    h1.host->pushInbound(
+        "POST /echo HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n");
+    h1.conn->handleEvent(kEventRead);
+    EXPECT_EQ(h1.host->takeOutbound(), "HTTP/1.1 100 Continue\r\n\r\n");
+
+    h1.host->pushInbound("hello");
+    h1.conn->handleEvent(kEventRead);
+    EXPECT_EQ(h1.host->takeOutbound(),
+              "HTTP/1.1 200 OK\r\n"
+              "connection: keep-alive\r\n"
+              "content-length: 5\r\n"
+              "\r\n"
+              "hello");
+
+    h1.host->pushInbound("GET /bad HTTP/1.1\r\n\r\n");
+    h1.conn->handleEvent(kEventRead);
+    EXPECT_EQ(h1.host->takeOutbound(),
+              "HTTP/1.1 400 Bad Request\r\n"
+              "connection: close\r\n"
+              "content-length: 11\r\n"
+              "\r\n"
+              "Bad Request");
+    EXPECT_TRUE(h1.host->writeShutdown());
+    EXPECT_TRUE(sharedScratch.empty());
+
+    // 4. Connection 2 still sends a clean response after Connection 1's error close.
+    h2.host->pushInbound("GET /small HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    h2.conn->handleEvent(kEventRead);
+    EXPECT_EQ(h2.host->takeOutbound(),
+              "HTTP/1.1 200 OK\r\n"
+              "connection: keep-alive\r\n"
+              "content-length: 2\r\n"
+              "\r\n"
+              "ok");
+}
+
 } // namespace

@@ -63,6 +63,11 @@ public:
 
     // Async offload submission (production adapter fills task.originLoop).
     virtual bool submitWorkerTask(WorkerTask&& task) noexcept = 0;
+
+    // Per-loop reusable response serialization scratch buffer.
+    // Single-threaded and non-reentrant within the owning EventLoop; callers
+    // must retrieveAll() via RAII guard before returning.
+    virtual Buffer& responseScratchBuffer() noexcept = 0;
 };
 
 } // namespace httpserver::detail

@@ -103,6 +103,9 @@ private:
     void driveOutbound(bool allowFastPath);
     std::size_t flushWireOutput(std::size_t budget);
     void processAppInput(bool peerClosed);
+    bool serializeAndSend(const HttpResponse& response,
+                          HttpMethod requestMethod,
+                          bool keepAlive);
     bool finalizeAndSendResponse(HttpResponse& response,
                                  HttpMethod requestMethod,
                                  bool requestKeepAlive,

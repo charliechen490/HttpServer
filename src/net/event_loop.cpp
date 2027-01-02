@@ -146,6 +146,10 @@ public:
         return loop_.workerPool_->trySubmit(std::move(task));
     }
 
+    Buffer& responseScratchBuffer() noexcept override {
+        return loop_.responseScratchBuffer_;
+    }
+
 private:
     EventLoop& loop_;
     ConnId id_;

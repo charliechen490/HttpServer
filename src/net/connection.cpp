@@ -18,6 +18,11 @@ void tightenDeadline(std::optional<Connection::Clock::time_point>& target,
     }
 }
 
+struct BufferResetGuard {
+    Buffer& buffer;
+    ~BufferResetGuard() noexcept { buffer.retrieveAll(); }
+};
+
 } // namespace
 
 Connection::Connection(ConnId id,
@@ -304,6 +309,16 @@ void Connection::handleRead() {
     }
 }
 
+bool Connection::serializeAndSend(const HttpResponse& response,
+                                  HttpMethod requestMethod,
+                                  bool keepAlive) {
+    Buffer& scratch = host_->responseScratchBuffer();
+    scratch.retrieveAll();
+    BufferResetGuard resetGuard{scratch};
+    response.serializeTo(scratch, requestMethod, keepAlive);
+    return send(scratch.readableView());
+}
+
 bool Connection::finalizeAndSendResponse(HttpResponse& response,
                                          HttpMethod requestMethod,
                                          bool requestKeepAlive,
@@ -321,9 +336,7 @@ bool Connection::finalizeAndSendResponse(HttpResponse& response,
     const bool shouldClose =
         peerClosed || !requestKeepAlive || response.closeConnection() || draining;
 
-    Buffer serialized;
-    response.serializeTo(serialized, requestMethod, !shouldClose);
-    if (send(serialized.readableView())) {
+    if (serializeAndSend(response, requestMethod, !shouldClose)) {
         loopMetrics_.recordResponse(respStatus);
     }
     if (closed_) {
@@ -390,9 +403,7 @@ void Connection::processAppInput(bool peerClosed) {
                 // FIFO outbound queue so it never jumps ahead of a prior pipelined response.
                 HttpResponse continueResp;
                 continueResp.setStatus(HttpStatus::kContinue);
-                Buffer continueBuf;
-                continueResp.serializeTo(continueBuf, parser_.request().method(), true);
-                send(continueBuf.readableView());
+                serializeAndSend(continueResp, parser_.request().method(), true);
                 if (closed_) {
                     return;
                 }
@@ -902,9 +913,7 @@ void Connection::sendErrorAndClose(HttpStatus status, HttpMethod requestMethod) 
     resp.setStatus(status);
     resp.setCloseConnection(true);
     resp.setBody(std::string(defaultReasonPhrase(status)));
-    Buffer serialized;
-    resp.serializeTo(serialized, requestMethod, false);
-    if (send(serialized.readableView())) {
+    if (serializeAndSend(resp, requestMethod, false)) {
         loopMetrics_.recordResponse(status);
     }
     if (!closed_) {
