@@ -43,6 +43,17 @@ TEST(SessionIntegrationTest, FailFastOnSameSiteNoneWithoutSecure) {
     EXPECT_FALSE(server.start());
 }
 
+TEST(SessionIntegrationTest, FailFastOnZeroMaxSessionDataBytes) {
+    httpserver::SessionConfig scfg;
+    scfg.maxSessionDataBytes = 0;
+
+    httpserver::ServerConfig config;
+    config.sessionManager = std::make_shared<httpserver::SessionManager>(scfg);
+
+    httpserver::Server server(config);
+    EXPECT_FALSE(server.start());
+}
+
 TEST(SessionIntegrationTest, ConcurrentSameUserOpsSweepCapAndCleanShutdown) {
     httpserver::SessionConfig scfg;
     scfg.ttl = std::chrono::seconds{30};
@@ -514,6 +525,51 @@ TEST(SessionIntegrationTest, MainLoopSweepRecoversFromThrowingSessionClock) {
     }
     EXPECT_TRUE(readFailed.load());
     EXPECT_EQ(server.metricsSnapshot().activeSessions, 0U);
+}
+
+TEST(SessionIntegrationTest, MainLoopSweepEvictsMaxLifetimeExpiredSessionBeforeIdleExpiry) {
+    using Clock = httpserver::Session::Clock;
+    const auto fakeEpoch = Clock::now() - std::chrono::hours{1};
+    std::atomic<std::chrono::milliseconds::rep> elapsedMs{0};
+    auto storage = std::make_shared<httpserver::MemorySessionStorage>();
+
+    httpserver::SessionConfig scfg;
+    scfg.ttl = std::chrono::milliseconds{80};
+    scfg.maxLifetime = std::chrono::milliseconds{100};
+    scfg.sweepShardsPerSecond = 1000 * httpserver::MemorySessionStorage::kShardCount;
+    scfg.clock = [fakeEpoch, &elapsedMs]() noexcept {
+        return fakeEpoch + std::chrono::milliseconds{elapsedMs.load()};
+    };
+
+    // Pre-populate a session whose idle expiresAt is far in the future,
+    // so only absolute maxLifetime triggers eviction.
+    const std::string sid(64, 'c');
+    auto session = std::make_shared<httpserver::Session>(
+        sid, fakeEpoch, fakeEpoch + std::chrono::hours{1});
+    ASSERT_TRUE(storage->put(session));
+
+    auto manager = std::make_shared<httpserver::SessionManager>(scfg, storage);
+    httpserver::ServerConfig config;
+    config.ioThreads = 0;
+    config.sessionManager = manager;
+    httpserver::Server server(config);
+    ASSERT_TRUE(server.start());
+
+    const auto waitFor = [](auto ready) {
+        const auto deadline = Clock::now() + std::chrono::seconds{3};
+        while (!ready() && Clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{5});
+        }
+        return ready();
+    };
+
+    elapsedMs.store(scfg.maxLifetime.count());
+    EXPECT_TRUE(waitFor([&]() { return server.metricsSnapshot().activeSessions == 0U; }));
+    EXPECT_EQ(storage->activeSessions(), 0U);
+    EXPECT_EQ(storage->get(sid), nullptr);
+
+    server.stop();
+    server.wait();
 }
 
 } // namespace
