@@ -65,7 +65,8 @@ public:
     // strictly after WorkerPool::join() completes.
     void requestFinalExit() noexcept;
 
-    // Thread-safe cross-thread task, result, and connection handoff (no atomic wakeup dedupe).
+    // Thread-safe cross-thread task, result, and connection handoff.
+    // Coalesces eventfd wakeups on empty -> non-empty queue transitions (notifying after unlock).
     void postTask(Task task) noexcept;
     void postWorkerResult(WorkerResult&& result) noexcept;
     void postIncomingConnection(PendingConnection&& pending) noexcept;
@@ -74,6 +75,9 @@ public:
     Clock::time_point drainDeadline() const noexcept {
         return draining_ ? drainDeadline_ : sharedState_->drainDeadline();
     }
+
+    // Internal inspection accessor for deterministic wakeup-coalescing unit tests.
+    int wakeupFdForTest() const noexcept { return wakeupFd_.get(); }
 
 private:
     using TimerMap = std::multimap<Clock::time_point, ConnId>;
@@ -88,6 +92,10 @@ private:
     class EventLoopConnectionHost;
 
     // Loop-thread-only helpers invoked exclusively via EventLoopConnectionHost.
+    bool isPendingQueueEmptyLocked() const noexcept {
+        return pendingTasks_.empty() && pendingWorkerResults_.empty() &&
+               pendingConnections_.empty();
+    }
     void eraseSlotTimer(ConnectionSlot& slot) noexcept;
     void updateConnectionTimer(ConnId id, Clock::time_point deadline);
     void cancelConnectionTimer(ConnId id) noexcept;

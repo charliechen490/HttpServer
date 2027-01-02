@@ -153,6 +153,12 @@ public:
     std::size_t closeWireCalls() const noexcept { return closeWireCalls_; }
     std::size_t discardWireCalls() const noexcept { return discardWireCalls_; }
     std::size_t totalDiscardedBytes() const noexcept { return totalDiscardedBytes_; }
+    const char* lastWriteDataPtr() const noexcept { return lastWriteDataPtr_; }
+    std::size_t writeWireCalls() const noexcept { return writeWireCalls_; }
+    void resetWriteObservation() noexcept {
+        lastWriteDataPtr_ = nullptr;
+        writeWireCalls_ = 0;
+    }
 
     // --- ConnectionHost interface ---
 
@@ -186,6 +192,8 @@ public:
         if (data.empty()) {
             return out;
         }
+        lastWriteDataPtr_ = data.data();
+        ++writeWireCalls_;
         if (wireClosed_) {
             out.err = EBADF;
             return out;
@@ -351,6 +359,8 @@ private:
     std::size_t closeWireCalls_ = 0;
     std::size_t discardWireCalls_ = 0;
     std::size_t totalDiscardedBytes_ = 0;
+    const char* lastWriteDataPtr_ = nullptr;
+    std::size_t writeWireCalls_ = 0;
 
     bool draining_ = false;
     Clock::time_point drainDeadline_{};

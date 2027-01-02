@@ -22,7 +22,8 @@ public:
     static constexpr std::size_t kShrinkThreshold = 65536;
     static constexpr std::size_t kReadvExtraBufSize = 65536;
 
-    explicit Buffer(std::size_t initialSize = kInitialSize);
+    Buffer() noexcept = default;
+    explicit Buffer(std::size_t initialSize);
 
     std::size_t readableBytes() const noexcept { return writerIndex_ - readerIndex_; }
     std::size_t writableBytes() const noexcept { return storage_.size() - writerIndex_; }
@@ -43,6 +44,10 @@ public:
     void retrieveAll() noexcept;
 
     void ensureWritableBytes(std::size_t len);
+    char* writableData() noexcept {
+        return storage_.empty() ? nullptr : storage_.data() + writerIndex_;
+    }
+    void commitWrite(std::size_t len) noexcept;
     void swap(Buffer& other) noexcept;
 
     // Scatter-read from fd using a stack-allocated 64 KiB extra buffer.

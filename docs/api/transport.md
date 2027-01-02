@@ -216,6 +216,7 @@ public:
     virtual TransportStep state() const noexcept = 0;
     virtual std::size_t pendingInboundBytes() const noexcept = 0;
     virtual std::size_t pendingOutboundBytes() const noexcept = 0;
+    virtual bool supportsDirectWireWrite() const noexcept;
 };
 ```
 
@@ -226,6 +227,7 @@ public:
 - `writePlaintext()` / `flushOutbound()`：写入应用明文并向 `wireOutput` 推进加密/输出。
 - `initiateShutdown()`：将本端优雅关闭信号排入有序出站流。
 - `state()` / `pendingInboundBytes()` / `pendingOutboundBytes()`：无副作用只读快照与待处理字节记账，供背压水位与写上限校验使用。
+- `supportsDirectWireWrite()`：仅当传输层无需字节变换且尚未排入本端关闭时返回 `true`（默认返回 `false`，TLS 恒为 `false`），允许 Connection 在出站队列为空时将明文响应直接写出至套接字并仅将未写完尾字节入队。
 
 相关概念：[无 socket Transport 与 TransportStep 契约](../learn/03-transport-and-tls.md#socket-free-transport)。
 
@@ -253,9 +255,10 @@ public:
     TransportStep state() const noexcept override;
     std::size_t pendingInboundBytes() const noexcept override;
     std::size_t pendingOutboundBytes() const noexcept override;
+    bool supportsDirectWireWrite() const noexcept override;
 };
 ```
 
-明文 TCP 直通 `Transport` 实现，零 OpenSSL 内存开销。`onWireInput()` 将 `wireInput` 字节直接移入 `appInput`，`writePlaintext()` 直接追加至 `wireOutput`，`needsClosingWireDiscard` 恒为 `false`。
+明文 TCP 直通 `Transport` 实现，零 OpenSSL 内存开销。`onWireInput()` 将 `wireInput` 字节直接移入 `appInput`，`writePlaintext()` 直接追加至 `wireOutput`，`needsClosingWireDiscard` 恒为 `false`；在未调用 `initiateShutdown()` 前 `supportsDirectWireWrite()` 返回 `true`。
 
 相关概念：[无 socket Transport 与 TransportStep 契约](../learn/03-transport-and-tls.md#socket-free-transport)。
