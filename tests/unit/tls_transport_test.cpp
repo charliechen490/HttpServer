@@ -255,6 +255,11 @@ TEST(TlsTransportTest, ValidatesTlsContextConfigurationAndOptions) {
     EXPECT_EQ(mode & SSL_MODE_ENABLE_PARTIAL_WRITE, 0L);
     EXPECT_EQ(mode & SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER, 0L);
 
+    // Non-interactive password callback MUST be installed on the underlying SSL_CTX.
+    SSL_CTX* rawCtx = SSL_get_SSL_CTX(ssl);
+    ASSERT_NE(rawCtx, nullptr);
+    EXPECT_NE(SSL_CTX_get_default_passwd_cb(rawCtx), nullptr);
+
     // Lazy 16 KiB inflight chunk must NOT be allocated before first write.
     EXPECT_FALSE(tls->hasInflightChunkAllocated());
     const TransportStep initial = tls->state();
@@ -270,6 +275,26 @@ TEST(TlsTransportTest, ValidatesTlsContextConfigurationAndOptions) {
     EXPECT_EQ(early.status, TransportStatus::kError);
     EXPECT_EQ(early.phase, TransportPhase::kHandshaking);
     EXPECT_FALSE(tls->hasInflightChunkAllocated());
+}
+
+TEST(TlsTransportTest, RejectsEncryptedPrivateKeyWithoutInteractivePrompt) {
+    TempTlsCertFiles certs;
+    ASSERT_TRUE(certs.valid());
+
+    TlsConfig cfg;
+    cfg.certChainFile = certs.certPath();
+    cfg.privateKeyFile = certs.encryptedKeyPath();
+
+    std::string err;
+    const auto start = std::chrono::steady_clock::now();
+    auto ctx = TlsContext::create(cfg, &err);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+
+    EXPECT_EQ(ctx, nullptr);
+    EXPECT_FALSE(err.empty());
+    EXPECT_NE(err.find("SSL_CTX_use_PrivateKey_file"), std::string::npos) << err;
+    EXPECT_NE(err.find("passphrase"), std::string::npos) << err;
+    EXPECT_LT(elapsed, std::chrono::seconds(2));
 }
 
 TEST(TlsTransportTest, HandshakesWithOneByteFragmentationOnTls12AndTls13) {

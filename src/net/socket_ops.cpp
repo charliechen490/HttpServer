@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cstring>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <string>
 #include <sys/eventfd.h>
 #include <sys/resource.h>
@@ -80,7 +81,10 @@ UniqueFd acceptNonBlocking(int listenFd, int& outErrno) {
         outErrno = errno;
         return {};
     }
-    return UniqueFd(connFd);
+    UniqueFd fd(connFd);
+    int nodelay = 1;
+    (void)::setsockopt(fd.get(), IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    return fd;
 }
 
 ssize_t sendNoSignal(int fd, const void* data, std::size_t len, int& outErrno) {

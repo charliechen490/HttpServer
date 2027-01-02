@@ -38,7 +38,7 @@ struct TlsConfig {
 
 创建共享 `TlsContext` 与开启 HTTPS 服务所需的配置。
 
-- `certChainFile` / `privateKeyFile`：PEM 证书链与私钥路径，两者均必填且必须匹配。
+- `certChainFile` / `privateKeyFile`：PEM 证书链与未加密私钥路径，两者均必填且必须匹配；不支持带口令加密的 PEM 私钥（初始化时会立即非阻塞失败）。
 - `maxProtocolVersion`：可选最高 TLS 版本；未设置时沿用系统 OpenSSL 3 默认上限。
 - `maxTlsInputBytes`：单连接待解密 TLS 密文缓冲硬上限（默认 256 KiB）。
 - `tlsWriteHeadroom`：为 TLS 记录封装与 `close_notify` 预留的出站字节余量（默认 64 KiB）。
@@ -100,7 +100,7 @@ public:
 
 不可变、线程安全的共享 TLS 上下文，隐藏全部 OpenSSL 内部类型，不可拷贝、不可移动。
 
-- **`create(config, errorOut)`**：强制设置最低版本 TLS 1.2、加载完整证书链与私钥并校验证书与私钥匹配；任一步失败返回空指针，并将诊断信息写入 `errorOut`。
+- **`create(config, errorOut)`**：强制设置最低版本 TLS 1.2、安装非交互空口令回调（拒绝带口令保护的加密 PEM 私钥而不阻塞等待 `/dev/tty`）、加载完整证书链与私钥并校验证书与私钥匹配；任一步失败返回空指针，并将诊断信息写入 `errorOut`。
 - **`createTransport(limits)`**：为单条 Connection 构造独立的 OpenSSL 3 Memory BIO `Transport` 实例；可从多个 Sub Loop 并发调用。
 
 相关概念：[Memory BIO TLS 1.2/1.3 与关闭语义](../learn/03-transport-and-tls.md#memory-bio-tls)。
