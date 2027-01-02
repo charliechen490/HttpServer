@@ -65,7 +65,7 @@ bool registerOffloadedRoute(httpserver::Server& server) {
   - 启动期校验 `rootDir` 可作为目录打开，且单文件大小不超过 [`kMaxAllowedStaticFileBytes`](../api/http.md#kmaxallowedstaticfilebytes)（2 MiB）并留足 `headerHeadroom` 不突破 `maxWriteBufferBytes`。
   - 接收 [`Router`](../api/router-and-middleware.md#router) 原样透传的 `*filepath` 参数，执行一次严格路径解码，拒绝目录穿越与非法字节。
   - 逐段调用 `openat(O_NOFOLLOW)` 防全链路符号链接 TOCTOU，末段附带 `O_NONBLOCK` 防止打开 FIFO 阻塞 Worker Pool 线程。
-  - 通过 `fstat(S_ISREG)` 确认为常规文件后封顶读入内存，统一经 [`HttpResponse`](../api/http.md#httpresponse) 与 [Transport](03-transport-and-tls.md#socket-free-transport) 发送，兼容明文与 HTTPS。目录与不存在路径统一返回 `404` 以隐藏目录结构。
+  - 通过 `fstat(S_ISREG)` 确认为常规文件后基于文件修改时间与字节大小生成弱 `ETag`：若请求携带匹配的 `If-None-Match`（单值、逗号列表或 `*`），`GET`/`HEAD` 直接返回无包体的 `304 Not Modified`（零正文磁盘读）；否则封顶读入内存并统一经 [`HttpResponse`](../api/http.md#httpresponse) 与 [Transport](03-transport-and-tls.md#socket-free-transport) 发送，兼容明文与 HTTPS。目录、不存在路径以及 `EACCES`/`EPERM` 权限拒绝统一返回 `404` 以隐藏目录结构且不污染 `5xx` 指标。
   - 同时提供 `makeHandler()`（通配路径如 `/static/*filepath`）与 `makeFixedFileHandler()`（固定文件如 `index.html`）。
 
 ### 示例

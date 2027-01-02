@@ -1,4 +1,6 @@
+#include "common/error_utils.h"
 #include "httpserver/log/async_logger.h"
+#include "net/socket_ops.h"
 #include "temp_dir_helper.h"
 
 #include <gtest/gtest.h>
@@ -338,6 +340,26 @@ TEST(AsyncLoggerTest, HandlesDevFullEnospcWithoutSpinningAndThrottlesStderrAlert
     }
     EXPECT_EQ(alertCount, 1U) << stderrOut;
     EXPECT_NE(stderrOut.find(std::to_string(ENOSPC)), std::string::npos) << stderrOut;
+}
+
+TEST(AsyncLoggerTest, SharesInternalErrnoAndErrorHelpersWithNetworkLayer) {
+    char buf[128]{};
+    const std::string_view permView = httpserver::detail::formatErrno(EPERM, buf, sizeof(buf));
+    EXPECT_FALSE(permView.empty());
+    EXPECT_EQ(httpserver::detail::errnoToString(EPERM), permView);
+    EXPECT_EQ(httpserver::detail::socket_ops::errnoToString(EPERM), permView);
+    EXPECT_EQ(httpserver::detail::socket_ops::errnoToString(ENOENT),
+              httpserver::detail::errnoToString(ENOENT));
+
+    // Edge cases: zero-length or null buffer returns empty view safely without crashing.
+    EXPECT_TRUE(httpserver::detail::formatErrno(EPERM, buf, 0).empty());
+    EXPECT_TRUE(httpserver::detail::formatErrno(EPERM, nullptr, sizeof(buf)).empty());
+
+    // setError handles both null and non-null outputs.
+    httpserver::detail::setError(nullptr, "ignored");
+    std::string out;
+    httpserver::detail::setError(&out, "custom error");
+    EXPECT_EQ(out, "custom error");
 }
 
 } // namespace

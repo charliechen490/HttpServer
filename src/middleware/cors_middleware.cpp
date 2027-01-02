@@ -1,5 +1,6 @@
 #include "httpserver/middleware/cors_middleware.h"
 
+#include "common/error_utils.h"
 #include "http/ascii_utils.h"
 
 #include <algorithm>
@@ -12,13 +13,8 @@ namespace httpserver {
 namespace {
 
 using detail::forEachCommaToken;
+using detail::setError;
 using detail::trimOws;
-
-void setError(std::string* errorOut, std::string message) {
-    if (errorOut != nullptr) {
-        *errorOut = std::move(message);
-    }
-}
 
 bool validateList(const std::vector<std::string>& items,
                   std::string_view listName,

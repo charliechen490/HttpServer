@@ -83,6 +83,7 @@ add_executable(httpserver_integration_tests ${HTTPSERVER_INTEGRATION_TEST_SOURCE
 target_include_directories(httpserver_integration_tests
     PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${CMAKE_SOURCE_DIR}/src"
 )
 target_link_libraries(httpserver_integration_tests
     PRIVATE

@@ -1,15 +1,14 @@
 #include "net/socket_ops.h"
 
+#include "common/error_utils.h"
+
 #include <arpa/inet.h>
-#include <array>
 #include <cerrno>
-#include <cstring>
 #include <netinet/in.h>
 #include <string>
 #include <sys/eventfd.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
-#include <type_traits>
 #include <unistd.h>
 
 namespace httpserver::detail::socket_ops {
@@ -191,13 +190,7 @@ void notifyEventFd(int fd) noexcept {
 }
 
 std::string errnoToString(int err) {
-    std::array<char, 256> buf{};
-    auto rc = ::strerror_r(err, buf.data(), buf.size());
-    if constexpr (std::is_pointer_v<decltype(rc)>) {
-        return rc != nullptr ? std::string(rc) : ("errno " + std::to_string(err));
-    } else {
-        return rc == 0 ? std::string(buf.data()) : ("errno " + std::to_string(err));
-    }
+    return detail::errnoToString(err);
 }
 
 } // namespace httpserver::detail::socket_ops
