@@ -105,25 +105,6 @@ bool parsePatternSegments(std::string_view pattern,
 
 } // namespace
 
-std::vector<Router::RawSegment> Router::splitRawPathSegments(std::string_view rawPath) {
-    std::vector<RawSegment> segments;
-    if (rawPath == "/") {
-        return segments;
-    }
-
-    std::size_t pos = 1;
-    while (pos <= rawPath.size()) {
-        const std::size_t slash = rawPath.find('/', pos);
-        if (slash == std::string_view::npos) {
-            segments.push_back(RawSegment{rawPath.substr(pos), pos});
-            break;
-        }
-        segments.push_back(RawSegment{rawPath.substr(pos, slash - pos), pos});
-        pos = slash + 1;
-    }
-    return segments;
-}
-
 Router::Router() : root_(std::make_unique<Node>()) {}
 Router::~Router() = default;
 Router::Router(Router&&) noexcept = default;
@@ -408,33 +389,37 @@ RouteMatch Router::finalizeTerminal(const Node& node,
 }
 
 RouteMatch Router::matchRecursive(const Node& node,
-                                  const std::vector<RawSegment>& segments,
-                                  std::size_t segIdx,
                                   std::string_view rawPath,
+                                  std::size_t segOffset,
                                   std::size_t methodIdx,
                                   HttpMethod method,
                                   std::vector<RawCapture>& captures) {
-    if (segIdx == segments.size()) {
+    if (segOffset == std::string_view::npos) {
         return finalizeTerminal(node, methodIdx, method, captures);
     }
 
-    const RawSegment& curSeg = segments[segIdx];
+    const std::size_t slash = rawPath.find('/', segOffset);
+    const std::string_view curSeg = (slash == std::string_view::npos)
+                                        ? rawPath.substr(segOffset)
+                                        : rawPath.substr(segOffset, slash - segOffset);
+    const std::size_t nextOffset =
+        (slash == std::string_view::npos) ? std::string_view::npos : (slash + 1);
 
     // 1. Static segment (highest priority).
-    const auto it = node.findStaticChildIter(curSeg.text);
-    if (it != node.staticChildren.end() && it->key == curSeg.text) {
+    const auto it = node.findStaticChildIter(curSeg);
+    if (it != node.staticChildren.end() && it->key == curSeg) {
         RouteMatch sub = matchRecursive(
-            *it->child, segments, segIdx + 1, rawPath, methodIdx, method, captures);
+            *it->child, rawPath, nextOffset, methodIdx, method, captures);
         if (sub.kind != MatchKind::kNotFound) {
             return sub;
         }
     }
 
     // 2. Parameter segment (:name) - never matches an empty segment.
-    if (node.paramChild != nullptr && !curSeg.text.empty()) {
-        captures.push_back(RawCapture{node.paramChild->paramName, curSeg.text, false});
+    if (node.paramChild != nullptr && !curSeg.empty()) {
+        captures.push_back(RawCapture{node.paramChild->paramName, curSeg, false});
         RouteMatch sub = matchRecursive(
-            *node.paramChild, segments, segIdx + 1, rawPath, methodIdx, method, captures);
+            *node.paramChild, rawPath, nextOffset, methodIdx, method, captures);
         if (sub.kind != MatchKind::kNotFound) {
             return sub;
         }
@@ -443,7 +428,7 @@ RouteMatch Router::matchRecursive(const Node& node,
 
     // 3. Final wildcard segment (*filepath) - must capture >= 1 byte verbatim.
     if (node.wildcardChild != nullptr && node.wildcardChild->hasAnyMethod()) {
-        const std::string_view remainder = rawPath.substr(curSeg.startOffset);
+        const std::string_view remainder = rawPath.substr(segOffset);
         if (!remainder.empty()) {
             captures.push_back(RawCapture{node.wildcardChild->paramName, remainder, true});
             RouteMatch sub = finalizeTerminal(*node.wildcardChild, methodIdx, method, captures);
@@ -473,9 +458,9 @@ RouteMatch Router::match(HttpMethod method, std::string_view rawPath) const {
         return result;
     }
 
-    const std::vector<RawSegment> segments = splitRawPathSegments(rawPath);
+    const std::size_t initialOffset = (rawPath.size() == 1) ? std::string_view::npos : 1;
     std::vector<RawCapture> captures;
-    return matchRecursive(*root_, segments, 0, rawPath, *methodIdxOpt, method, captures);
+    return matchRecursive(*root_, rawPath, initialOffset, *methodIdxOpt, method, captures);
 }
 
 } // namespace httpserver

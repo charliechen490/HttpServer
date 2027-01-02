@@ -116,18 +116,11 @@ private:
             std::string_view key) const noexcept;
     };
 
-    struct RawSegment {
-        std::string_view text;
-        std::size_t startOffset = 0;
-    };
-
     struct RawCapture {
         std::string_view name;
         std::string_view rawValue;
         bool isWildcard = false;
     };
-
-    static std::vector<RawSegment> splitRawPathSegments(std::string_view rawPath);
 
     static RouteMatch finalizeTerminal(const Node& node,
                                        std::size_t methodIdx,
@@ -135,9 +128,8 @@ private:
                                        const std::vector<RawCapture>& captures);
 
     static RouteMatch matchRecursive(const Node& node,
-                                     const std::vector<RawSegment>& segments,
-                                     std::size_t segIdx,
                                      std::string_view rawPath,
+                                     std::size_t segOffset,
                                      std::size_t methodIdx,
                                      HttpMethod method,
                                      std::vector<RawCapture>& captures);

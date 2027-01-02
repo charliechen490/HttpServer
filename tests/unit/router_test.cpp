@@ -315,4 +315,55 @@ TEST(RouterTest, FreezeFailsFastWhenWorkerRoutesLackWorkerThreads) {
     }
 }
 
+TEST(RouterTest, PathCursorPreservesEmptySegmentsDoubleSlashesAndDeepBacktracking) {
+    Router router;
+    ASSERT_TRUE(router.Get("//", tagHandler("double-slash")));
+    ASSERT_TRUE(router.Get("/a//b", tagHandler("empty-middle")));
+    ASSERT_TRUE(router.Get("/a/:mid/b", tagHandler("param-middle")));
+    ASSERT_TRUE(router.Get("/a/:mid/c/", tagHandler("param-trailing")));
+    ASSERT_TRUE(router.Get("/static/*filepath", tagHandler("static-wild")));
+    ASSERT_TRUE(router.Get("/deep/s1/s2/end", tagHandler("deep-static")));
+    ASSERT_TRUE(router.Post("/deep/:p1/:p2/alt", tagHandler("deep-param")));
+    ASSERT_TRUE(router.Get("/deep/*rest", tagHandler("deep-wild")));
+    router.freeze();
+
+    // Exact empty-segment static routes do not collide with :param or single-slash forms.
+    EXPECT_EQ(invokeMatched(router.match(HttpMethod::kGet, "//")), "double-slash");
+    EXPECT_EQ(router.match(HttpMethod::kGet, "/").kind, MatchKind::kNotFound);
+    EXPECT_EQ(invokeMatched(router.match(HttpMethod::kGet, "/a//b")), "empty-middle");
+    EXPECT_EQ(router.match(HttpMethod::kGet, "/a//c/").kind, MatchKind::kNotFound);
+
+    const RouteMatch mid = router.match(HttpMethod::kGet, "/a/x/b");
+    EXPECT_EQ(invokeMatched(mid), "param-middle");
+    EXPECT_EQ(mid.params.get("mid"), "x");
+
+    const RouteMatch trailing = router.match(HttpMethod::kGet, "/a/x/c/");
+    EXPECT_EQ(invokeMatched(trailing), "param-trailing");
+    EXPECT_EQ(trailing.params.get("mid"), "x");
+    EXPECT_EQ(router.match(HttpMethod::kGet, "/a/x/c").kind, MatchKind::kNotFound);
+
+    // "/static//" has remainder "/" (>= 1 byte) while "/static/" has empty remainder.
+    EXPECT_EQ(router.match(HttpMethod::kGet, "/static/").kind, MatchKind::kNotFound);
+    const RouteMatch wildSlash = router.match(HttpMethod::kGet, "/static//");
+    EXPECT_EQ(invokeMatched(wildSlash), "static-wild");
+    EXPECT_EQ(wildSlash.params.get("filepath"), "/");
+
+    // Multi-level backtracking from static -> param -> wildcard preserves exact cursor offsets.
+    EXPECT_EQ(invokeMatched(router.match(HttpMethod::kGet, "/deep/s1/s2/end")), "deep-static");
+
+    const RouteMatch backToParam = router.match(HttpMethod::kPost, "/deep/s1/s2/alt");
+    EXPECT_EQ(invokeMatched(backToParam), "deep-param");
+    EXPECT_EQ(backToParam.params.get("p1"), "s1");
+    EXPECT_EQ(backToParam.params.get("p2"), "s2");
+
+    const RouteMatch backToWild = router.match(HttpMethod::kGet, "/deep/s1/s2/miss/tail");
+    EXPECT_EQ(invokeMatched(backToWild), "deep-wild");
+    EXPECT_EQ(backToWild.params.get("rest"), "s1/s2/miss/tail");
+
+    // Terminal static mismatch stops at 405 instead of backtracking to wildcard.
+    const RouteMatch terminal405 = router.match(HttpMethod::kDelete, "/deep/s1/s2/end");
+    EXPECT_EQ(terminal405.kind, MatchKind::kMethodNotAllowed);
+    EXPECT_EQ(terminal405.allowHeader, "GET, HEAD");
+}
+
 } // namespace
