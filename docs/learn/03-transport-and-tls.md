@@ -9,7 +9,7 @@
 
 ### 概念：连续 Buffer 与分层流控
 
-- **[`Buffer`](../api/net.md#buffer)**：维护读写游标的连续字节缓冲区，严格区分可写边界 `size()` 与底层分配容量 `capacity()`。写空间不足时优先将可读数据前移复用；当缓冲读空且容量超过 `kShrinkThreshold`（64 KiB）时通过 `swap` 强制归还堆内存。
+- **[`Buffer`](../api/net.md#buffer)**：维护读写游标的连续字节缓冲区，严格区分可写边界 `size()` 与底层分配容量 `capacity()`，默认构造采用惰性分配（零堆占用，首次读写到数据时按 `kInitialSize` 分配），并通过 `writableData()` / `commitWrite()` 支持零中转拷贝直写。写空间不足时优先将可读数据前移复用；当缓冲读空且容量超过 `kShrinkThreshold`（64 KiB）时通过 `swap` 强制归还堆内存。
 - **聚散读与预算守恒**：`readFd()` 借助栈上 64 KiB 临时块执行 `readv()`，严格将双 `iovec` 总长度封顶在 `maxBytes` 内。当剩余预算为 `0` 时直接返回 [`ReadFdResult`](../api/net.md#readfdresult) 且 `budgetZero == true`，不调用 `readv()`，避免把零长读取误判为对端 EOF。
 - **读写预算与高低水位**：[`ServerConfig`](../api/net.md#serverconfig) 为每条 Connection 提供 `perRoundReadBudget`、`perRoundWriteBudget`、入站软高低水位（`readHighWaterMark` / `readLowWaterMark`）以及应用输入与出站写缓冲硬上限（`maxAppInputBytes`、`maxWriteBufferBytes`）。当当前报文或 TLS 状态机仍需更多入站字节才能前进时，软高水位不会死锁式暂停读事件，而是依赖硬上限兜底。
 

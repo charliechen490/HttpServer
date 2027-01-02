@@ -22,6 +22,7 @@ TEST(PlainTransportTest, PassesInboundBytesThroughViaSwapAndAppend) {
     EXPECT_FALSE(initial.needsOutboundFlush);
     EXPECT_EQ(transport.pendingInboundBytes(), 0U);
     EXPECT_EQ(transport.pendingOutboundBytes(), 0U);
+    EXPECT_TRUE(transport.supportsDirectWireWrite());
 
     Buffer wireIn;
     Buffer appIn;
@@ -80,6 +81,7 @@ TEST(PlainTransportTest, WritesPlaintextAndTransitionsPhaseOnEofAndShutdown) {
     const TransportStep postEofWrite = transport.writePlaintext("still-writable", wireOut);
     EXPECT_EQ(postEofWrite.status, TransportStatus::kOk);
     EXPECT_EQ(postEofWrite.phase, TransportPhase::kPeerClosedWritable);
+    EXPECT_TRUE(transport.supportsDirectWireWrite());
 
     wireIn.append("discard-me");
     const TransportStep d1 = transport.discardWireInput(wireIn);
@@ -111,6 +113,7 @@ TEST(PlainTransportTest, WritesPlaintextAndTransitionsPhaseOnEofAndShutdown) {
     const TransportStep rejected = transport.writePlaintext("nope", wireOut);
     EXPECT_EQ(rejected.status, TransportStatus::kClosed);
     EXPECT_EQ(rejected.phase, TransportPhase::kLocalShutdownQueued);
+    EXPECT_FALSE(transport.supportsDirectWireWrite());
 }
 
 } // namespace

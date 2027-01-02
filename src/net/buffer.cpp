@@ -9,8 +9,7 @@
 
 namespace httpserver {
 
-Buffer::Buffer(std::size_t initialSize)
-    : storage_(std::max<std::size_t>(initialSize, 1)) {}
+Buffer::Buffer(std::size_t initialSize) : storage_(initialSize) {}
 
 std::string_view Buffer::readableView() const noexcept {
     if (empty()) {
@@ -78,6 +77,10 @@ void Buffer::ensureWritableBytes(std::size_t len) {
     readerIndex_ = 0;
     writerIndex_ = readable;
     storage_.resize(newSize);
+}
+
+void Buffer::commitWrite(std::size_t len) noexcept {
+    writerIndex_ += std::min(len, writableBytes());
 }
 
 void Buffer::swap(Buffer& other) noexcept {

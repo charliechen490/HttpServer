@@ -4,6 +4,9 @@
 
 #include <cerrno>
 #include <cstddef>
+#include <cstring>
+#include <limits>
+#include <new>
 #include <string>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -57,23 +60,46 @@ void writeAll(int fd, const std::string& data) {
     }
 }
 
-TEST(BufferTest, StartsWithFourKiBAndNoPrependReserve) {
+TEST(BufferTest, DefaultConstructsLazilyWithZeroHeapAllocation) {
     httpserver::Buffer buf;
     EXPECT_EQ(buf.readableBytes(), 0U);
     EXPECT_EQ(buf.prependableBytes(), 0U);
-    EXPECT_EQ(buf.writableBytes(), httpserver::Buffer::kInitialSize);
-    EXPECT_EQ(buf.size(), httpserver::Buffer::kInitialSize);
-    EXPECT_GE(buf.capacity(), httpserver::Buffer::kInitialSize);
+    EXPECT_EQ(buf.writableBytes(), 0U);
+    EXPECT_EQ(buf.size(), 0U);
+    EXPECT_EQ(buf.capacity(), 0U);
+    EXPECT_EQ(buf.writableData(), nullptr);
     EXPECT_TRUE(buf.empty());
     EXPECT_TRUE(buf.readableView().empty());
+
+    // Zero-length operations and retrieveAll must not trigger heap allocation.
+    buf.append("", 0);
+    buf.append(std::string_view{});
+    buf.ensureWritableBytes(0);
+    buf.retrieve(0);
+    buf.retrieveAll();
+    EXPECT_EQ(buf.size(), 0U);
+    EXPECT_EQ(buf.capacity(), 0U);
+
+    // Explicit initialSize=0 also remains lazy, while non-zero pre-allocates.
+    httpserver::Buffer explicitZero(0);
+    EXPECT_EQ(explicitZero.size(), 0U);
+    EXPECT_EQ(explicitZero.capacity(), 0U);
+
+    httpserver::Buffer preallocated(128);
+    EXPECT_EQ(preallocated.size(), 128U);
+    EXPECT_EQ(preallocated.writableBytes(), 128U);
+    EXPECT_NE(preallocated.writableData(), nullptr);
 }
 
-TEST(BufferTest, AppendRetrieveAndCompactionReuseWithoutReallocation) {
+TEST(BufferTest, FirstWriteAllocatesDefaultInitialCapacityAndCompactsWithoutReallocation) {
     httpserver::Buffer buf;
-    const std::size_t initialCapacity = buf.capacity();
+    ASSERT_EQ(buf.capacity(), 0U);
 
     const std::string first(3000, 'A');
     buf.append(first);
+    EXPECT_EQ(buf.size(), httpserver::Buffer::kInitialSize);
+    EXPECT_GE(buf.capacity(), httpserver::Buffer::kInitialSize);
+    const std::size_t initialCapacity = buf.capacity();
     EXPECT_EQ(buf.readableBytes(), 3000U);
     EXPECT_EQ(buf.writableBytes(), 1096U);
     EXPECT_EQ(buf.readableView(), first);
@@ -91,6 +117,33 @@ TEST(BufferTest, AppendRetrieveAndCompactionReuseWithoutReallocation) {
     EXPECT_EQ(buf.prependableBytes(), 0U);
     EXPECT_EQ(buf.readableBytes(), 3500U);
     EXPECT_EQ(buf.readableView(), std::string(500, 'A') + second);
+}
+
+TEST(BufferTest, DirectWritableSliceSupportsZeroCopyWriteAndClampsCommit) {
+    httpserver::Buffer buf;
+    buf.ensureWritableBytes(16);
+    ASSERT_GE(buf.writableBytes(), 16U);
+    ASSERT_NE(buf.writableData(), nullptr);
+
+    const std::string msg = "direct-slice-io!";
+    std::memcpy(buf.writableData(), msg.data(), msg.size());
+    buf.commitWrite(msg.size());
+    EXPECT_EQ(buf.readableView(), msg);
+
+    // Overflowing commitWrite is clamped to remaining writableBytes without UB.
+    const std::size_t remainingWritable = buf.writableBytes();
+    buf.commitWrite(remainingWritable + 9999);
+    EXPECT_EQ(buf.writableBytes(), 0U);
+    EXPECT_EQ(buf.readableBytes(), msg.size() + remainingWritable);
+}
+
+TEST(BufferTest, EnsureWritableBytesGuardsAgainstSizeOverflow) {
+    httpserver::Buffer buf;
+    buf.append("abc");
+    EXPECT_THROW(
+        buf.ensureWritableBytes(std::numeric_limits<std::size_t>::max()),
+        std::bad_alloc);
+    EXPECT_EQ(buf.readableView(), "abc");
 }
 
 TEST(BufferTest, GrowsWhenNeededWithoutExceedingSizeInvariant) {
@@ -136,6 +189,7 @@ TEST(BufferTest, ReadFdZeroBudgetGuardDoesNotReportEof) {
     EXPECT_FALSE(res.eof);
     EXPECT_EQ(res.bytesRead, 0U);
     EXPECT_EQ(res.err, 0);
+    EXPECT_EQ(buf.capacity(), 0U);
 }
 
 TEST(BufferTest, ReadFdHandlesSingleExtraBufIovecWhenWritableIsZero) {
@@ -214,6 +268,32 @@ TEST(BufferTest, ReadFdReportsTrueEofWhenPeerCloses) {
     EXPECT_TRUE(res.eof);
     EXPECT_EQ(res.bytesRead, 0U);
     EXPECT_EQ(res.err, 0);
+    EXPECT_EQ(buf.capacity(), 0U);
+}
+
+TEST(BufferTest, ReadFdLazilyAllocatesOnFirstDataRead) {
+    FdPair pair;
+    ASSERT_GE(pair.reader(), 0);
+
+    httpserver::Buffer buf;
+    ASSERT_EQ(buf.capacity(), 0U);
+
+    // EAGAIN on an empty lazy buffer must not allocate heap storage.
+    const httpserver::ReadFdResult wouldBlock = buf.readFd(pair.reader(), 1024);
+    EXPECT_EQ(wouldBlock.bytesRead, 0U);
+    EXPECT_FALSE(wouldBlock.eof);
+    EXPECT_TRUE(wouldBlock.err == EAGAIN || wouldBlock.err == EWOULDBLOCK);
+    EXPECT_EQ(buf.capacity(), 0U);
+
+    const std::string payload = "lazy-first-read";
+    writeAll(pair.writer(), payload);
+
+    const httpserver::ReadFdResult res = buf.readFd(pair.reader(), 1024);
+    EXPECT_EQ(res.err, 0);
+    EXPECT_FALSE(res.eof);
+    EXPECT_EQ(res.bytesRead, payload.size());
+    EXPECT_EQ(buf.readableView(), payload);
+    EXPECT_EQ(buf.size(), httpserver::Buffer::kInitialSize);
 }
 
 } // namespace

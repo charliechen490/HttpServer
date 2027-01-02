@@ -187,7 +187,8 @@ public:
     static constexpr std::size_t kShrinkThreshold = 65536;
     static constexpr std::size_t kReadvExtraBufSize = 65536;
 
-    explicit Buffer(std::size_t initialSize = kInitialSize);
+    Buffer() noexcept = default;
+    explicit Buffer(std::size_t initialSize);
 
     std::size_t readableBytes() const noexcept;
     std::size_t writableBytes() const noexcept;
@@ -205,6 +206,8 @@ public:
     void retrieveAll() noexcept;
 
     void ensureWritableBytes(std::size_t len);
+    char* writableData() noexcept;
+    void commitWrite(std::size_t len) noexcept;
     void swap(Buffer& other) noexcept;
 
     ReadFdResult readFd(int fd, std::size_t maxBytes);
@@ -213,9 +216,11 @@ public:
 
 连续字节缓冲区，严格区分可写区大小 `size()` 与底层容量 `capacity()`，不含固定 prepend 区。
 
-- **`readableView()`**：临时只读视图；任何修改方法（`append`、`retrieve`、`retrieveAll`、`ensureWritableBytes`、`readFd`、`swap`）都会使此前借用的视图失效。
+- **惰性分配**：默认构造 `Buffer()` 不分配堆内存（`size() == 0`、`capacity() == 0`、`writableData() == nullptr`），首次写入或读取到非零字节时按至少 `kInitialSize`（4 KiB）分配；`Buffer(initialSize)` 按显式指定大小预分配。
+- **`readableView()`**：临时只读视图；任何修改方法（`append`、`retrieve`、`retrieveAll`、`ensureWritableBytes`、`commitWrite`、`readFd`、`swap`）都会使此前借用的视图失效。
+- **直接可写切片**：`ensureWritableBytes(len)` 保证至少 `len` 字节连续可写空间后，可通过 `writableData()` 直接写入目标区间并调用 `commitWrite(written)` 推进写游标（越界长度会被安全截断至 `writableBytes()`），消除额外中转拷贝。
 - **自动前移与缩容**：空间不足时优先复用前段空闲区；`retrieve()` / `retrieveAll()` 读空且容量超过 `kShrinkThreshold`（64 KiB）时通过 `swap` 归还堆内存。
-- **`readFd(fd, maxBytes)`**：使用 64 KiB 栈上辅助缓冲执行有界 `readv()`；`maxBytes == 0` 时直接返回 `ReadFdResult{.budgetZero = true}`，不触发系统调用。
+- **`readFd(fd, maxBytes)`**：使用 64 KiB 栈上辅助缓冲执行有界 `readv()`；`maxBytes == 0` 时直接返回 `ReadFdResult{.budgetZero = true}`，不触发系统调用；空缓冲遇到 `EAGAIN` 或直接 EOF 时不触发堆分配。
 
 相关概念：[用户态 Buffer、单轮预算与背压](../learn/03-transport-and-tls.md#user-space-buffer)。
 

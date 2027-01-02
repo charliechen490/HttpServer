@@ -689,6 +689,83 @@ bool Connection::send(std::string_view data) {
     }
 
     const bool wasEmpty = (total == 0);
+    if (wasEmpty && transport_->supportsDirectWireWrite()) {
+        std::size_t totalSent = 0;
+        std::size_t remainingBudget = roundWriteBudgetRemaining_;
+        while (!closed_ && remainingBudget > 0 && totalSent < data.size()) {
+            const std::size_t toSend = std::min(data.size() - totalSent, remainingBudget);
+            const WireWriteResult res = host_->writeWire(data.substr(totalSent, toSend));
+            if (res.bytesWritten > 0) {
+                const std::size_t sent = std::min(res.bytesWritten, toSend);
+                totalSent += sent;
+                remainingBudget -= sent;
+                loopMetrics_.totalBytesOut.add(static_cast<std::uint64_t>(sent));
+                continue;
+            }
+            if (res.wouldBlock) {
+                break;
+            }
+            closeNow();
+            return true;
+        }
+
+        if (closed_) {
+            return true;
+        }
+
+        if (totalSent <= roundWriteBudgetRemaining_) {
+            roundWriteBudgetRemaining_ -= totalSent;
+        } else {
+            roundWriteBudgetRemaining_ = 0;
+        }
+
+        if (totalSent == data.size()) {
+            writeStallDeadline_.reset();
+            disableWriting();
+            if (closed_) {
+                return true;
+            }
+            if (state_ == State::kDrainingOutput) {
+                const TransportStep step = transport_->state();
+                if (step.phase == TransportPhase::kLocalShutdownQueued) {
+                    enterClosingAfterOutputDrained();
+                } else if (step.needsOutboundFlush) {
+                    scheduleContinuation();
+                } else if (step.wireReadNeed == WireReadNeed::kForWrite && !peerHalfClosed_) {
+                    updateEpollEvents(epollEvents_ | kEventRead | kEventRdHup);
+                    if (!closed_) {
+                        syncTimer();
+                    }
+                } else {
+                    closeNow();
+                }
+                return true;
+            }
+            updateProtocolTimers(host_->now());
+            return true;
+        }
+
+        const TransportStep step =
+            transport_->writePlaintext(data.substr(totalSent), wireOutputBuffer_);
+        if (step.status == TransportStatus::kError) {
+            closeNow();
+            return true;
+        }
+        if (step.status == TransportStatus::kClosed) {
+            return false;
+        }
+
+        idleDeadline_.reset();
+        if ((totalSent > 0 || !writeStallDeadline_) && writeStallTimeout_.count() > 0) {
+            writeStallDeadline_ = host_->now() + writeStallTimeout_;
+        }
+        enableWriting();
+        if (!closed_) {
+            syncTimer();
+        }
+        return true;
+    }
+
     const TransportStep step = transport_->writePlaintext(data, wireOutputBuffer_);
     if (step.status == TransportStatus::kError) {
         closeNow();
