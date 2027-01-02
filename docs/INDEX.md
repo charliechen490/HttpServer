@@ -39,7 +39,7 @@
 - `tests/temp_dir_helper.h`：单元测试和集成测试共用的临时目录，离开作用域时递归清理日志、FIFO 和文件夹等测试文件。
 - `scripts/gen-dev-cert.sh`：本地自签 ECDSA P-256 证书生成脚本（默认输出 `.dev-certs/`）。
 - `scripts/smoke-benchmarks.sh`：压测脚本与 CLI 防呆快速冒烟验证。
-- `benchmarks/`：裸机只读预检（`preflight.sh`）、6 场景压测套件（`run-benchmarks.sh`、`scripts/`）与报告模板（`REPORT_TEMPLATE.md`）。
+- `benchmarks/`：裸机只读预检（`preflight.sh`）、6 场景压测套件（`run-benchmarks.sh`、`scripts/`）、同机 ABBA 热路径对照脚本（`compare-hotpath.sh`）与报告模板（`REPORT_TEMPLATE.md`）。
 - `.github/workflows/ci.yml`：Ubuntu 24.04 CI 流水线。
 
 ## 4. 只读参考仓库（按需查阅）
